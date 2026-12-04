@@ -1,824 +1,281 @@
-"""Tests for app.domain.shared_services.conversation.api (ApiMixin)."""
+"""Legacy conversation contracts exercised against the single active runtime.
+
+These tests keep the historical discovery path while using the authenticated
+Responses gateway and SQL receipts. They do not resurrect ApiMixin or its loop.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import json
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
-from app.domain.shared_services.conversation.api import (
-    ApiMixin,
-    _make_ai_response_cache_key,
-)
-from app.domain.shared_services.conversation.context import ConversationContext
+from app.application.agent_runtime.chat import runtime_chat_payload
+from app.infrastructure.billing import model_usage as ledger
+from app.infrastructure.xiaox.model_gateway import MODEL_PATH
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_xiaox_model_gateway import gateway as gateway
+from tests.test_application.test_xiaox_model_gateway import post
 
 
-def _setup_shared_0():
-    from app.application.agent_orchestrator.context_window_manager import (
-        ContextCompressionResult,
-        reset_context_window_manager,
-    )
-
-    reset_context_window_manager()
-    svc = _ConcreteApi()
-    mock_provider = MagicMock()
-    mock_provider.provider_id = "openai_compatible"
-    mock_provider._adapter = SimpleNamespace(provider_name="xcauto", model_name="xcauto-account")
-    mock_provider.chat_completion = AsyncMock(
-        return_value={
-            "choices": [{"message": {"content": "hi"}}],
-            "model": "xcauto-account",
-            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
-        }
-    )
-    return (ContextCompressionResult, reset_context_window_manager, svc, mock_provider)
-
-
-# ---------------------------------------------------------------------------
-# Helper: concrete subclass since ApiMixin is abstract-ish
-# ---------------------------------------------------------------------------
-class _ConcreteApi(ApiMixin):
-    def __init__(self):
-        self.api_key = "test-key"
-        self.api_url = "https://api.example.com/v1/chat/completions"
-        self.model = "test-model"
-        self.confirmation_service = MagicMock()
-        self.confirmation_service.get_pending_intent.return_value = None
-        self.confirmation_service.check_and_build_prompt.return_value = {
-            "status": "ok",
-            "missing_slots": [],
-        }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("requested,expected", [(None, 1024), (512, 512), (2000, None)])
-async def test_conversation_default_output_fits_route_and_explicit_overflow_still_fails(
-    monkeypatch, requested, expected
-):
-    from app.application.agent_orchestrator import context_window_manager as windows
-
-    provider = SimpleNamespace(
-        provider_id="test",
-        model_name="small-output",
-        model_info={"context_window": 16384, "max_output_tokens": 1024},
-        chat_completion=AsyncMock(return_value={"choices": [{"message": {"content": "收到"}}]}),
-    )
-    manager = windows.ContextWindowManager()
-    compression = AsyncMock(wraps=manager.compress)
-    monkeypatch.setattr(manager, "compress", compression)
-    monkeypatch.setattr(windows, "get_context_window_manager", lambda: manager)
-    monkeypatch.setattr(
-        "app.infrastructure.llm.providers.registry.get_active_provider", lambda **_: provider
-    )
-    result = await _ConcreteApi().call_llm_api(
-        [{"role": "user", "content": "你好，请只回复收到"}],
-        **({"max_tokens": requested} if requested is not None else {}),
-    )
+@pytest.mark.parametrize("requested, expected", [(None, 1024), (512, 512), (2000, None)])
+def test_conversation_output_budget_uses_qualified_route(gateway, requested, expected):
+    client, store, calls, _, app = gateway
+    route = replace(app.state.xiaox_model_route, max_output_tokens=1024)
+    app.state.xiaox_model_route = route
+    store.binding.metadata["runtime_config"] = route.runtime_identity()
+    result = post(client, **({"max_output_tokens": requested} if requested is not None else {}))
     if expected is None:
-        assert result["error"]["reason"] == "model_output_limit_exceeded"
-        provider.chat_completion.assert_not_awaited()
+        assert result.status_code == 400
+        assert calls == [] and not store.binding.metadata.get("model_requests")
+        assert ledger.get_model_wallet("71")["balance_units"] == 100
     else:
-        assert result["choices"][0]["message"]["content"] == "收到"
-        assert provider.chat_completion.await_args.kwargs["max_tokens"] == expected
-        assert compression.await_args.kwargs["output_tokens"] == expected
+        assert result.status_code == 200 and len(calls) == 1
+        submitted = json.loads(calls[0].content)
+        assert submitted["model"] == route.model
+        assert submitted["max_output_tokens"] == expected
+        assert store.run.llm_calls[0].provider_id == route.provider_id
+
+
+@pytest.mark.parametrize("field", ["input", "instructions", "tools", "text"])
+def test_oversized_context_is_rejected_before_provider_or_billing(gateway, field):
+    client, store, calls, _, _ = gateway
+    content = "1" * 128000
+    value = {
+        "input": content,
+        "instructions": content,
+        "tools": [
+            {"type": "function", "name": "mcp__xcmax__capability_search", "description": content}
+        ],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "reply",
+                "schema": {"type": "object", "description": content},
+            }
+        },
+    }[field]
+    result = post(client, max_output_tokens=30, **{field: value})
+    assert result.status_code == 400
+    assert "context" in result.json()["detail"].lower()
+    assert calls == [] and not store.binding.metadata.get("model_requests")
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "window, output, status", [(16384, 1024, 400), (32000, 1024, 200), (32000, 20000, 400)]
+)
+def test_same_input_uses_selected_capacity_and_actual_output_reserve(
+    gateway, stream, window, output, status
+):
+    client, store, calls, reply, app = gateway
+    route = replace(app.state.xiaox_model_route, context_window=window, max_output_tokens=output)
+    app.state.xiaox_model_route = route
+    store.binding.metadata["runtime_config"] = route.runtime_identity()
+    original = "1" * 80000
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        if stream:
+            event = json.dumps({"type": "response.completed", "response": reply})
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=f"data: {event}\n\n"
+            )
+        return httpx.Response(200, json=reply)
+
+    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), **kwargs
+    )
+    result = post(client, input=original, stream=stream, max_output_tokens=output)
+    assert result.status_code == status
+    if status == 200:
+        assert len(calls) == 1
+        assert calls[0]["input"] == original and calls[0]["max_output_tokens"] == output
+        assert ledger.get_model_wallet("71")["balance_units"] == 98
+    else:
+        assert calls == [] and not store.binding.metadata.get("model_requests")
+        assert ledger.get_model_wallet("71")["balance_units"] == 100
+
+
+@pytest.mark.parametrize(
+    "kind, field",
+    [
+        ("reasoning", "encrypted_content"),
+        ("compaction", "encrypted_content"),
+        ("input_image", "image_url"),
+        ("input_file", "file_data"),
+    ],
+)
+@pytest.mark.parametrize("large_text", [False, True])
+def test_opaque_input_is_preserved_without_hiding_oversized_text(gateway, kind, field, large_text):
+    client, store, calls, _, _ = gateway
+    opaque = {"type": kind, field: "a" * 150000}
+    history = (
+        [opaque]
+        if kind in {"reasoning", "compaction"}
+        else [{"type": "message", "role": "user", "content": [opaque]}]
+    )
+    history.append({"role": "user", "content": "1" * (128000 if large_text else 10)})
+    result = post(client, input=history)
+    if large_text:
+        assert result.status_code == 400 and calls == []
+        assert not store.binding.metadata.get("model_requests")
+        assert ledger.get_model_wallet("71")["balance_units"] == 100
+    else:
+        assert result.status_code == 200 and len(calls) == 1
+        assert json.loads(calls[0].content)["input"] == history
+
+
+@pytest.mark.parametrize("kind", [["compaction"], {"type": "compaction"}])
+def test_malformed_type_cannot_exempt_large_input_from_text_budget(gateway, kind):
+    client, store, calls, _, _ = gateway
+    result = post(client, input=[{"type": kind, "encrypted_content": "1" * 128000}])
+    assert result.status_code == 400 and "context" in result.json()["detail"].lower()
+    assert calls == [] and not store.binding.metadata.get("model_requests")
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
+
+
+@pytest.mark.parametrize("with_media", [False, True])
+@pytest.mark.parametrize("large_text", [False, True])
+def test_prompt_variables_respect_text_budget_and_preserve_original_payload(
+    gateway, with_media, large_text
+):
+    client, store, calls, _, _ = gateway
+    variables = {"question": "1" * (128000 if large_text else 10)}
+    if with_media:
+        variables.update(
+            image={"type": "input_image", "image_url": "data:image/png;base64," + "a" * 150000},
+            file={"type": "input_file", "file_data": "a" * 150000, "filename": "input.pdf"},
+        )
+    prompt = {"id": "pmpt-audit", "variables": variables}
+    result = post(client, prompt=prompt)
+    if large_text:
+        assert result.status_code == 400 and "context" in result.json()["detail"].lower()
+        assert calls == [] and not store.binding.metadata.get("model_requests")
+        assert ledger.get_model_wallet("71")["balance_units"] == 100
+    else:
+        assert result.status_code == 200 and len(calls) == 1
+        assert json.loads(calls[0].content)["prompt"] == prompt
+
+
+def test_authorized_fallback_preserves_text_budget_and_original_input(gateway, monkeypatch):
+    from app.infrastructure.xiaox import model_gateway
+    from tests.test_application.test_xiaox_model_gateway_settlement import authorize_backup
+
+    client, store, calls, reply, app = gateway
+    primary, backup = authorize_backup(app, store)
+
+    async def no_wait(*args):
+        return True
+
+    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
+
+    def limited(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        return (
+            httpx.Response(429)
+            if body["model"] == primary.model
+            else httpx.Response(200, json={**reply, "model": backup.model})
+        )
+
+    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(limited), **kwargs
+    )
+    result = post(client, input="1" * 80000)
+    assert result.status_code == 200
+    assert [item["model"] for item in calls] == [primary.model, backup.model]
+    assert all(item["input"] == "1" * 80000 for item in calls)
+    assert all(item["max_output_tokens"] == primary.max_output_tokens for item in calls)
+    requests = list(store.binding.metadata["model_requests"].values())
+    assert [item["state"] for item in requests] == ["failed", "completed"]
+    assert len({item["request_group"] for item in requests}) == 1
+    assert store.run.metadata["runtime_effective_model_route"] == backup.identity
+    assert ledger.get_model_wallet("71")["balance_units"] == 98
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_model_usage_is_queryable_after_sql_reopen(gateway, trusted_actor, stream):
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from app.mod_sdk.employee_specialized_tools import TOOL_REGISTRY
+    from tests.test_application.test_xiaox_binding import make_binding
+
+    client, _, calls, _, app = gateway
+    actor = trusted_actor(user_id=71)
+    route = app.state.xiaox_model_route
+    store, run, grant = make_binding(actor, runtime_config=route.runtime_identity())
+    app.state.xiaox_binding_store = store
+    app.state.xiaox_run_id = run.run_id
+    response = client.post(
+        MODEL_PATH,
+        headers={"authorization": f"Bearer {grant.model_token}"},
+        json={"model": route.model, "input": "test", "stream": stream},
+    )
+    assert response.status_code == 200 and len(calls) == 1
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    saved = reopened.get(run.run_id)
+    assert len(saved.run.llm_calls) == 1
+    receipt = saved.run.llm_calls[0]
+    assert (receipt.provider_id, receipt.model) == (route.provider_id, route.model)
+    assert (receipt.prompt_tokens, receipt.completion_tokens, receipt.total_tokens) == (
+        1500,
+        500,
+        2000,
+    )
+    summary = asyncio.run(
+        TOOL_REGISTRY["query_local_token_usage"](
+            {"user_id": "71", "run_id": run.run_id}, actor.context
+        )
+    )
+    assert summary["ok"] is True
+    assert summary["usage_summary"] == {
+        "total_calls": 1,
+        "prompt_tokens": 1500,
+        "completion_tokens": 500,
+        "total_tokens": 2000,
+        "cost_units": 2,
+    }
+    assert summary["groups"][route.model]["total_tokens"] == 2000
+    assert ledger.get_model_wallet("71")["balance_units"] == 98
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested_model", [None, "tiny"])
-async def test_budget_uses_selected_provider_or_explicit_model(monkeypatch, requested_model):
-    from app.application.agent_orchestrator.context_window_manager import (
-        reset_context_window_manager,
+@pytest.mark.parametrize("state", ["completed", "waiting_user", "waiting_approval", "blocked"])
+async def test_compatibility_chat_keeps_canonical_response_fields(monkeypatch, state):
+    from app.domain.shared_services.conversation.manager import AIConversationService
+
+    original = runtime_chat_payload(
+        {
+            "ok": state == "completed",
+            "execution_state": state,
+            "run_id": "original-run",
+            "output": "请提供客户名称" if state == "waiting_user" else "本轮真实答复",
+            "needs_user_input": state == "waiting_user",
+            "pending_approval": state == "waiting_approval",
+            "clarification": {"question": "请提供客户名称", "missing_slots": ["customer_name"]},
+            "business_receipts": [{"id": "receipt-1", "status": state}],
+        },
+        conversation_id="original-conversation",
     )
-    from app.infrastructure.llm import model_context_windows as windows
-    from app.infrastructure.llm.instrumented_provider import InstrumentedProvider
-    from app.infrastructure.llm.model_admission import RateLimitedProvider
-
-    reset_context_window_manager()
-    monkeypatch.setattr(windows, "load_catalog", lambda: {"models": {"tiny": 100, "large": 128000}})
-    service = _ConcreteApi()
-    service.model = "large"
-    inner = SimpleNamespace(
-        provider_id="openai_compatible",
-        is_configured=True,
-        _adapter=SimpleNamespace(model_name="large" if requested_model else "tiny"),
-        chat_completion=AsyncMock(),
+    app = SimpleNamespace(process_chat=Mock(return_value=original))
+    monkeypatch.setattr("app.application.get_ai_chat_app_service", lambda: app)
+    service = AIConversationService.__new__(AIConversationService)
+    context = {"conversation_id": "original-conversation", "file_context": {"name": "input.csv"}}
+    result = await service.chat("owner", "当前请求", context, "web")
+    app.process_chat.assert_called_once_with(
+        "owner", "当前请求", context, "web", {"name": "input.csv"}
     )
-    selected = InstrumentedProvider(RateLimitedProvider(inner))
-    with patch(
-        "app.infrastructure.llm.providers.registry.get_active_provider", return_value=selected
-    ):
-        result = await service.call_llm_api(
-            [{"role": "user", "content": "x" * 400}],
-            max_tokens=30,
-            **({"model": requested_model} if requested_model else {}),
-        )
-    assert result["error"]["code"] == "context_window_exceeded"
-    inner.chat_completion.assert_not_called()
-    reset_context_window_manager()
-
-
-# ---------------------------------------------------------------------------
-# _make_ai_response_cache_key
-# ---------------------------------------------------------------------------
-class TestMakeAiResponseCacheKey:
-    def test_deterministic_key(self):
-        key1 = _make_ai_response_cache_key("hello", "ctx1")
-        key2 = _make_ai_response_cache_key("hello", "ctx1")
-        assert key1 == key2
-
-    def test_different_messages_different_keys(self):
-        key1 = _make_ai_response_cache_key("hello", "ctx1")
-        key2 = _make_ai_response_cache_key("world", "ctx1")
-        assert key1 != key2
-
-    def test_different_contexts_different_keys(self):
-        key1 = _make_ai_response_cache_key("hello", "ctx1")
-        key2 = _make_ai_response_cache_key("hello", "ctx2")
-        assert key1 != key2
-
-    def test_case_insensitive(self):
-        key1 = _make_ai_response_cache_key("Hello", "")
-        key2 = _make_ai_response_cache_key("hello", "")
-        assert key1 == key2
-
-    def test_whitespace_stripped(self):
-        key1 = _make_ai_response_cache_key("  hello  ", "")
-        key2 = _make_ai_response_cache_key("hello", "")
-        assert key1 == key2
-
-
-# ---------------------------------------------------------------------------
-# _call_ai_offline
-# ---------------------------------------------------------------------------
-class TestCallAiOffline:
-    @pytest.mark.asyncio
-    async def test_with_known_intent(self):
-        svc = _ConcreteApi()
-        svc.add_to_history = MagicMock()
-        ctx = ConversationContext(user_id="u1", metadata={})
-
-        result = await svc._call_ai_offline("hello", ctx, {"final_intent": "create_order"})
-        assert result["action"] == "offline_response"
-        assert "create_order" in result["text"]
-
-    @pytest.mark.asyncio
-    async def test_with_unknown_intent(self):
-        svc = _ConcreteApi()
-        svc.add_to_history = MagicMock()
-        ctx = ConversationContext(user_id="u1", metadata={})
-
-        result = await svc._call_ai_offline("hello", ctx, {"final_intent": "unk"})
-        assert result["action"] == "offline_response"
-        assert "离线模式" in result["text"]
-
-    @pytest.mark.asyncio
-    async def test_with_primary_intent_fallback(self):
-        svc = _ConcreteApi()
-        svc.add_to_history = MagicMock()
-        ctx = ConversationContext(user_id="u1", metadata={})
-
-        result = await svc._call_ai_offline("hello", ctx, {"primary_intent": "query_products"})
-        assert result["action"] == "offline_response"
-        assert "query_products" in result["text"]
-
-
-# ---------------------------------------------------------------------------
-# _maybe_attach_kitten_web
-# ---------------------------------------------------------------------------
-class TestMaybeAttachKittenWeb:
-    def test_no_kitten_analyzer_returns_unchanged(self):
-        svc = _ConcreteApi()
-        ctx = ConversationContext(
-            user_id="u1",
-            metadata={"request_context": {}},
-        )
-        result = {"text": "hello", "data": {}}
-        out = svc._maybe_attach_kitten_web(ctx, result)
-        assert "web_search_results" not in out.get("data", {})
-
-    def test_attaches_web_search_results(self):
-        svc = _ConcreteApi()
-        ctx = ConversationContext(
-            user_id="u1",
-            metadata={
-                "request_context": {
-                    "kitten_analyzer": True,
-                    "kitten_web_search": True,
-                    "web_search_results": [{"title": "test"}],
-                    "web_search_meta": {"count": 1},
-                    "web_search_error": None,
-                }
-            },
-        )
-        result = {"text": "hello", "data": {}}
-        out = svc._maybe_attach_kitten_web(ctx, result)
-        assert out["data"]["web_search_results"] == [{"title": "test"}]
-        assert out["data"]["web_search_meta"] == {"count": 1}
-
-    def test_attaches_web_search_error(self):
-        svc = _ConcreteApi()
-        ctx = ConversationContext(
-            user_id="u1",
-            metadata={
-                "request_context": {
-                    "kitten_analyzer": True,
-                    "kitten_web_search": True,
-                    "web_search_results": [],
-                    "web_search_error": "timeout",
-                }
-            },
-        )
-        result = {"text": "hello", "data": {}}
-        out = svc._maybe_attach_kitten_web(ctx, result)
-        assert out["data"]["web_search_error"] == "timeout"
-
-    def test_creates_data_dict_if_missing(self):
-        svc = _ConcreteApi()
-        ctx = ConversationContext(
-            user_id="u1",
-            metadata={
-                "request_context": {
-                    "kitten_analyzer": True,
-                    "kitten_web_search": True,
-                    "web_search_results": [{"title": "test"}],
-                }
-            },
-        )
-        result = {"text": "hello"}
-        out = svc._maybe_attach_kitten_web(ctx, result)
-        assert "data" in out
-        assert out["data"]["web_search_results"] == [{"title": "test"}]
-
-
-# ---------------------------------------------------------------------------
-# _execute_or_generate_response
-# ---------------------------------------------------------------------------
-class TestExecuteOrGenerateResponse:
-    @pytest.mark.asyncio
-    async def test_missing_slots_returns_slot_fill(self):
-        svc = _ConcreteApi()
-        svc.confirmation_service.get_pending_intent.return_value = None
-        svc.confirmation_service.check_and_build_prompt.return_value = {
-            "status": "missing_slots",
-            "question": "请提供客户名称",
-            "missing_slots": ["customer_name"],
-            "pending_data": {"intent": "create_order"},
-        }
-
-        ctx = ConversationContext(user_id="u1", metadata={})
-        result = await svc._execute_or_generate_response(
-            "下单", {"final_intent": "create_order", "slots": {}}, ctx, "u1"
-        )
-        assert result["action"] == "slot_fill"
-        assert "missing_slots" in result["data"]
-
-    @pytest.mark.asyncio
-    async def test_tool_key_returns_tool_call(self):
-        svc = _ConcreteApi()
-        svc.confirmation_service.get_pending_intent.return_value = None
-        svc.confirmation_service.check_and_build_prompt.return_value = {
-            "status": "ok",
-            "missing_slots": [],
-        }
-        svc._check_habit_suggestion = MagicMock(return_value=None)
-
-        ctx = ConversationContext(user_id="u1", metadata={})
-        result = await svc._execute_or_generate_response(
-            "查询产品",
-            {"final_intent": "query_products", "slots": {}, "tool_key": "products"},
-            ctx,
-            "u1",
-        )
-        assert result["action"] == "tool_call"
-        assert result["data"]["tool_key"] == "products"
-
-    @pytest.mark.asyncio
-    async def test_offline_mode_calls_offline(self):
-        svc = _ConcreteApi()
-        svc.confirmation_service.get_pending_intent.return_value = None
-        svc.confirmation_service.check_and_build_prompt.return_value = {
-            "status": "ok",
-            "missing_slots": [],
-        }
-        svc.add_to_history = MagicMock()
-
-        ctx = ConversationContext(user_id="u1", metadata={})
-        result = await svc._execute_or_generate_response(
-            "你好",
-            {"final_intent": "greeting", "slots": {}, "ai_mode": "offline"},
-            ctx,
-            "u1",
-        )
-        assert result["action"] == "offline_response"
-
-    @pytest.mark.asyncio
-    async def test_online_mode_calls_ai(self):
-        svc = _ConcreteApi()
-        svc.confirmation_service.get_pending_intent.return_value = None
-        svc.confirmation_service.check_and_build_prompt.return_value = {
-            "status": "ok",
-            "missing_slots": [],
-        }
-        svc.add_to_history = MagicMock()
-        svc._metadata_cache_hash = MagicMock(return_value="hash")
-        svc._build_context_prompt = MagicMock(return_value="")
-
-        with patch.object(svc, "call_llm_api", new_callable=AsyncMock) as mock_llm:
-            mock_llm.return_value = {
-                "choices": [{"message": {"content": "AI reply"}}],
-                "usage": {"total_tokens": 10},
-                "_xcagi_trace": {
-                    "provider_id": "openai_compatible",
-                    "provider": "xcauto",
-                    "model": "xcauto-account",
-                    "total_tokens": 10,
-                    "latency_ms": 12.0,
-                },
-            }
-            ctx = ConversationContext(user_id="u1", metadata={}, conversation_history=[])
-            result = await svc._execute_or_generate_response(
-                "你好",
-                {"final_intent": "greeting", "slots": {}},
-                ctx,
-                "u1",
-            )
-        assert result["action"] == "ai_response"
-        assert result["text"] == "AI reply"
-        assert result["data"]["provider"] == "xcauto"
-        assert result["data"]["model"] == "xcauto-account"
-        assert result["data"]["llm_trace"]["provider_id"] == "openai_compatible"
-
-    @pytest.mark.asyncio
-    async def test_online_mode_fallback_on_empty_response(self):
-        svc = _ConcreteApi()
-        svc.confirmation_service.get_pending_intent.return_value = None
-        svc.confirmation_service.check_and_build_prompt.return_value = {
-            "status": "ok",
-            "missing_slots": [],
-        }
-        svc.add_to_history = MagicMock()
-        svc._metadata_cache_hash = MagicMock(return_value="hash")
-        svc._build_context_prompt = MagicMock(return_value="")
-
-        with (
-            patch("app.domain.shared_services.conversation.api._ai_response_cache") as mock_cache,
-            patch.object(svc, "call_llm_api", new_callable=AsyncMock, return_value={"choices": []}),
-        ):
-            mock_cache.get.return_value = None
-            ctx = ConversationContext(user_id="u1", metadata={}, conversation_history=[])
-            result = await svc._execute_or_generate_response(
-                "你好",
-                {"final_intent": "greeting", "slots": {}},
-                ctx,
-                "u1",
-            )
-        assert result["action"] == "fallback"
-        assert "联系人工客服" not in result["text"]
-        assert "业务对象和期望结果" in result["text"]
-
-
-# ---------------------------------------------------------------------------
-# _build_tool_call_response
-# ---------------------------------------------------------------------------
-class TestBuildToolCallResponse:
-    def test_known_tool_key(self):
-        svc = _ConcreteApi()
-        svc._check_habit_suggestion = MagicMock(return_value=None)
-        result = svc._build_tool_call_response(
-            "products",
-            {"unit_name": "TestCo"},
-            {"final_intent": "query_products"},
-            "u1",
-            {"status": "ok", "missing_slots": []},
-        )
-        assert result["action"] == "tool_call"
-        assert "查询" in result["text"]
-
-    def test_unknown_tool_key(self):
-        svc = _ConcreteApi()
-        svc._check_habit_suggestion = MagicMock(return_value=None)
-        result = svc._build_tool_call_response(
-            "custom_tool",
-            {},
-            {"final_intent": "custom"},
-            "u1",
-            {"status": "ok", "missing_slots": []},
-        )
-        assert result["action"] == "tool_call"
-        assert "custom_tool" in result["text"]
-
-    def test_habit_suggestion_appended(self):
-        svc = _ConcreteApi()
-        svc._check_habit_suggestion = MagicMock(return_value="建议：上次您查询了产品A")
-        result = svc._build_tool_call_response(
-            "products",
-            {},
-            {"final_intent": "query_products"},
-            "u1",
-            {"status": "ok", "missing_slots": []},
-        )
-        assert "建议" in result["text"]
-
-
-# ---------------------------------------------------------------------------
-# call_llm_api
-# ---------------------------------------------------------------------------
-class TestCallLlmApi:
-    @pytest.mark.asyncio
-    async def test_returns_none_when_no_provider(self):
-        svc = _ConcreteApi()
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=None,
-        ):
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_returns_result_from_provider(self):
-        svc = _ConcreteApi()
-        mock_provider = MagicMock()
-        mock_provider.provider_id = "openai_compatible"
-        mock_provider._adapter = SimpleNamespace(
-            provider_name="xcauto", model_name="xcauto-account"
-        )
-        mock_provider.chat_completion = AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "hi"}}],
-                "model": "xcauto-account",
-                "usage": {
-                    "prompt_tokens": 2,
-                    "completion_tokens": 3,
-                    "total_tokens": 5,
-                },
-            }
-        )
-
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch(
-                "app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"
-            ) as notify,
-        ):
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-        assert result is not None
-        assert result["choices"][0]["message"]["content"] == "hi"
-        assert result["_xcagi_trace"]["provider_id"] == "openai_compatible"
-        assert result["_xcagi_trace"]["provider"] == "xcauto"
-        assert result["_xcagi_trace"]["model"] == "xcauto-account"
-        assert result["_xcagi_trace"]["total_tokens"] == 5
-        assert svc._last_llm_trace == result["_xcagi_trace"]
-        notify.assert_called_once()
-        assert notify.call_args.kwargs["model"] == "xcauto-account"
-        assert notify.call_args.kwargs["token_count"] == 5
-
-    @pytest.mark.asyncio
-    async def test_handles_exception(self):
-        svc = _ConcreteApi()
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            side_effect=ConnectionError("provider error"),
-        ):
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-        assert result is None
-
-
-# ---------------------------------------------------------------------------
-# ContextWindowManager 集成测试（验证 call_llm_api 与 CWM 的衔接）
-# ---------------------------------------------------------------------------
-class TestContextWindowManagerIntegration:
-    """验证 ``call_llm_api`` 正确接入 ContextWindowManager。"""
-
-    @pytest.mark.asyncio
-    async def test_call_llm_api_invokes_context_window_manager(self):
-        """``call_llm_api`` 调用了 ContextWindowManager.compress。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            reset_context_window_manager,
-        )
-
-        reset_context_window_manager()
-        svc = _ConcreteApi()
-        mock_provider = MagicMock()
-        mock_provider.provider_id = "openai_compatible"
-        mock_provider._adapter = SimpleNamespace(
-            provider_name="xcauto", model_name="xcauto-account"
-        )
-        mock_provider.chat_completion = AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "hi"}}],
-                "model": "xcauto-account",
-                "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
-            }
-        )
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
-            patch(
-                "app.application.agent_orchestrator.context_window_manager.get_context_window_manager"
-            ) as mock_get_cwm,
-        ):
-            mock_cwm = MagicMock()
-            mock_cwm.compress = AsyncMock(
-                return_value=MagicMock(
-                    messages=[{"role": "user", "content": "hi"}],
-                    strategy="noop",
-                    pre_message_count=1,
-                    post_message_count=1,
-                    pre_estimated_tokens=1,
-                    post_estimated_tokens=1,
-                    tokens_saved=0,
-                    summary_llm_call=None,
-                    compression_latency_ms=0.1,
-                )
-            )
-            mock_get_cwm.return_value = mock_cwm
-            await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        mock_cwm.compress.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_call_llm_api_trace_contains_compression_fields(self):
-        """``_xcagi_trace`` 含压缩元数据字段。"""
-        ContextCompressionResult, reset_context_window_manager, svc, mock_provider = (
-            _setup_shared_0()
-        )
-        # 构造一个真实的 compression result（noop）
-        compression = ContextCompressionResult(
-            messages=[{"role": "user", "content": "hi"}],
-            strategy="noop",
-            pre_message_count=1,
-            post_message_count=1,
-            pre_estimated_tokens=1,
-            post_estimated_tokens=1,
-            tokens_saved=0,
-            summary_llm_call=None,
-            compression_latency_ms=0.5,
-        )
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
-            patch(
-                "app.application.agent_orchestrator.context_window_manager.get_context_window_manager"
-            ) as mock_get_cwm,
-        ):
-            mock_cwm = MagicMock()
-            mock_cwm.compress = AsyncMock(return_value=compression)
-            mock_get_cwm.return_value = mock_cwm
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        assert result is not None
-        trace = result["_xcagi_trace"]
-        assert trace["compression_strategy"] == "noop"
-        assert trace["pre_compression_message_count"] == 1
-        assert trace["post_compression_message_count"] == 1
-        assert trace["tokens_saved"] == 0
-        assert trace["context_window_manager_version"] == "2.1.0"
-        assert trace["compression_latency_ms"] == 0.5
-
-    @pytest.mark.asyncio
-    async def test_call_llm_api_no_compression_when_under_budget(self):
-        """预算内（noop）时 trace 正确反映无压缩。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            reset_context_window_manager,
-        )
-
-        reset_context_window_manager()
-        svc = _ConcreteApi()
-        mock_provider = MagicMock()
-        mock_provider.provider_id = "openai_compatible"
-        mock_provider._adapter = SimpleNamespace(
-            provider_name="xcauto", model_name="xcauto-account"
-        )
-        mock_provider.chat_completion = AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "hi"}}],
-                "model": "xcauto-account",
-                "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
-            }
-        )
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch(
-                "app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"
-            ) as mock_notify,
-        ):
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        assert result is not None
-        trace = result["_xcagi_trace"]
-        assert trace["compression_strategy"] == "noop"
-        assert trace["tokens_saved"] == 0
-        # noop 时不触发额外的压缩通知
-        assert mock_notify.call_count == 1  # 只有主调用 roundtrip 通知
-
-    @pytest.mark.asyncio
-    async def test_call_llm_api_compression_saves_tokens_notifies_neuro(self):
-        """压缩节省 token 时额外通知 NeuroBus。"""
-        ContextCompressionResult, reset_context_window_manager, svc, mock_provider = (
-            _setup_shared_0()
-        )
-        compression = ContextCompressionResult(
-            messages=[{"role": "user", "content": "hi"}],
-            strategy="summarize",
-            pre_message_count=20,
-            post_message_count=5,
-            pre_estimated_tokens=600,
-            post_estimated_tokens=100,
-            tokens_saved=500,
-            summary_llm_call=None,
-            compression_latency_ms=15.0,
-        )
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch(
-                "app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"
-            ) as mock_notify,
-            patch(
-                "app.application.agent_orchestrator.context_window_manager.get_context_window_manager"
-            ) as mock_get_cwm,
-        ):
-            mock_cwm = MagicMock()
-            mock_cwm.compress = AsyncMock(return_value=compression)
-            mock_get_cwm.return_value = mock_cwm
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        assert result is not None
-        trace = result["_xcagi_trace"]
-        assert trace["compression_strategy"] == "summarize"
-        assert trace["tokens_saved"] == 500
-        # 主调用 + 压缩通知 = 2 次
-        assert mock_notify.call_count == 2
-        # 第二次通知是压缩通知
-        second_call = mock_notify.call_args_list[1]
-        assert second_call.kwargs["model"] == "context-window-manager"
-        assert second_call.kwargs["token_count"] == 500
-
-
-# ---------------------------------------------------------------------------
-# token 用量持久化到本地账本（record_model_usage）
-# ---------------------------------------------------------------------------
-class TestTokenUsagePersisted:
-    """验证统一模型路由会把 token 用量写入账本。"""
-
-    @pytest.mark.asyncio
-    async def test_call_llm_api_persists_token_usage(self):
-        """call_llm_api 调用后 record_model_usage 被调用，参数含真实 token。"""
-        svc = _ConcreteApi()
-        mock_provider = MagicMock()
-        mock_provider.provider_id = "openai_compatible"
-        mock_provider._adapter = SimpleNamespace(provider_name="b.ai", model_name="MiniMax-M3")
-        mock_provider.chat_completion = AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "hi"}}],
-                "model": "MiniMax-M3",
-                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
-            }
-        )
-
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
-            patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_record,
-        ):
-            await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        mock_record.assert_called_once()
-        kwargs = mock_record.call_args.kwargs
-        assert kwargs["prompt_tokens"] == 10
-        assert kwargs["completion_tokens"] == 20
-        assert kwargs["total_tokens"] == 30
-        assert kwargs["model"] == "MiniMax-M3"
-        assert kwargs["provider"] == "b.ai"
-        assert kwargs["source"] == "conversation_service"
-
-    @pytest.mark.asyncio
-    async def test_call_llm_api_record_failure_does_not_break(self):
-        """record_model_usage 抛异常不影响主流程。"""
-        svc = _ConcreteApi()
-        mock_provider = MagicMock()
-        mock_provider.provider_id = "openai_compatible"
-        mock_provider._adapter = SimpleNamespace(provider_name="b.ai", model_name="MiniMax-M3")
-        mock_provider.chat_completion = AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "hi"}}],
-                "model": "MiniMax-M3",
-                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
-            }
-        )
-
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
-            patch(
-                "app.infrastructure.billing.model_usage.record_model_usage",
-                side_effect=OSError("ledger write failed"),
-            ),
-        ):
-            result = await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        # 主流程不受影响，result 正常返回
-        assert result is not None
-        assert result["choices"][0]["message"]["content"] == "hi"
-
-    @pytest.mark.asyncio
-    async def test_end_to_end_token_usage_queryable(self, tmp_path, monkeypatch):
-        """端到端：call_llm_api 写入账本 → query_local_token_usage 能查到。"""
-        # 用临时账本路径，避免污染真实账本
-        ledger = tmp_path / "test_ledger.json"
-        monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(ledger))
-
-        svc = _ConcreteApi()
-        mock_provider = MagicMock()
-        mock_provider.provider_id = "openai_compatible"
-        mock_provider._adapter = SimpleNamespace(provider_name="b.ai", model_name="MiniMax-M3")
-        mock_provider.chat_completion = AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "hi"}}],
-                "model": "MiniMax-M3",
-                "usage": {"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300},
-            }
-        )
-
-        with (
-            patch(
-                "app.infrastructure.llm.providers.registry.get_active_provider",
-                return_value=mock_provider,
-            ),
-            patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
-        ):
-            await svc.call_llm_api([{"role": "user", "content": "hi"}])
-
-        # 用 query_local_token_usage 查询（直接 await，已在 event loop 中）
-        from app.mod_sdk.employee_specialized_tools import TOOL_REGISTRY
-
-        fn = TOOL_REGISTRY["query_local_token_usage"]
-        result = await fn({}, {})
-
-        assert result["ok"] is True
-        assert result["usage_summary"]["total_tokens"] == 300
-        assert result["usage_summary"]["prompt_tokens"] == 100
-        assert result["usage_summary"]["completion_tokens"] == 200
-        assert result["usage_summary"]["total_calls"] == 1
-        # 按 model 分组应有 MiniMax-M3
-        assert "MiniMax-M3" in result["groups"]
-        assert result["groups"]["MiniMax-M3"]["total_tokens"] == 300
-
-
-# ---------------------------------------------------------------------------
-# _call_ai (cached + LLM integration)
-# ---------------------------------------------------------------------------
-class TestCallAi:
-    @pytest.mark.asyncio
-    async def test_returns_cached_response(self):
-        svc = _ConcreteApi()
-        svc.add_to_history = MagicMock()
-        svc._metadata_cache_hash = MagicMock(return_value="hash")
-        svc.model = "test-model"
-
-        with patch("app.domain.shared_services.conversation.api._ai_response_cache") as mock_cache:
-            mock_cache.get.return_value = "cached reply"
-            ctx = ConversationContext(user_id="u1", metadata={})
-            result = await svc._call_ai("hello", ctx, {"final_intent": "greeting"})
-        assert result["action"] == "ai_response"
-        assert result["text"] == "cached reply"
-        assert result["data"]["cached"] is True
-
-    @pytest.mark.asyncio
-    async def test_returns_fallback_on_no_choices(self):
-        svc = _ConcreteApi()
-        svc.add_to_history = MagicMock()
-        svc._metadata_cache_hash = MagicMock(return_value="hash")
-        svc._build_context_prompt = MagicMock(return_value="")
-        svc.model = "test-model"
-
-        with (
-            patch("app.domain.shared_services.conversation.api._ai_response_cache") as mock_cache,
-            patch.object(svc, "call_llm_api", new_callable=AsyncMock, return_value=None),
-        ):
-            mock_cache.get.return_value = None
-            ctx = ConversationContext(user_id="u1", metadata={}, conversation_history=[])
-            result = await svc._call_ai("hello", ctx, {"final_intent": "greeting"})
-        assert result["action"] == "fallback"
-        assert "联系人工客服" not in result["text"]
+    assert result["text"] == original["response"] == result["message"]
+    assert result["action"] == original["data"]["action"]
+    assert result["data"] == original["data"]
+    assert result["success"] is (state == "completed")
+    assert result["needs_user_input"] is (state == "waiting_user")
+    assert result["requires_confirmation"] is (state == "waiting_approval")
+    assert result["execution_state"] == state and result["run_id"] == "original-run"

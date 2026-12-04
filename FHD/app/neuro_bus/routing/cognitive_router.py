@@ -6,7 +6,7 @@
 - Conscious (<200ms-5s): LLM 慎思（Phase 2 升级）
 
 支持 shadow/canary/full 灰度模式（复用 policy_router 逻辑）。
-路由决策写入 routing_decisions.jsonl，供 online_learner 在线学习。
+路由观察写入宿主 SQL；训练资格由原任务的独立结果和决策归因确定。
 
 Phase 1：接通 MLP v2 到生产意图识别路径，让学到的策略真实生效。
 """
@@ -119,11 +119,7 @@ class CognitiveRouter:
         success: bool,
         confidence: float = 0.0,
     ) -> None:
-        """记录路由决策的结果（反馈闭环）。
-
-        online_learner 通过 routing_decisions.jsonl 消费这些样本：
-        reward = sla_hit * 0.6 + success * 0.4
-        """
+        """记录路由自身的结果；这些自报观察不是独立业务训练标签。"""
         try:
             append_routing_decision(
                 trace_id=trace_id,

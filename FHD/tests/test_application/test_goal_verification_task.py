@@ -59,6 +59,97 @@ def test_checkpoint_and_settled_progress_survive_a_new_sql_repository(review_tas
     assert recovered.metadata["runtime_goal_contract"] == original.metadata["runtime_goal_contract"]
 
 
+@pytest.mark.parametrize(
+    "run_status", ["completed", "succeeded", "failed", "timed_out", "cancelled", "rejected"]
+)
+@pytest.mark.parametrize("kind", ["resume", "compensate"])
+def test_canonical_terminal_run_cannot_reopen_review_or_business_repair(
+    review_task, run_status, kind
+):
+    state = review_task
+    if kind == "resume":
+        report = _review(state, status="unavailable", error_code="goal_verification_timeout")
+    else:
+        report = _review(state, status="needs_work")
+        report["review"]["goals"][0].update(status="unmet", evidence_ids=[])
+        report["report_digest"] = canonical_digest(
+            {key: value for key, value in report.items() if key != "report_digest"}
+        )
+    _finish(state, report)
+    observed = state.repository.get(state.run_id)
+
+    def decision(run):
+        return (
+            checkpoint.resumable_verification(run, [], respect_backoff=False)
+            if kind == "resume"
+            else checkpoint.compensable_verification(run, [])
+        )
+
+    assert decision(observed)
+    observed.status = run_status
+    saved = copy.deepcopy(observed)
+    assert not decision(observed)
+    assert observed == saved
+
+
+@pytest.mark.parametrize("mutation", ["missing", "different"])
+def test_batch_checkpoint_cannot_drop_or_replace_original_hierarchy_identity(review_task, mutation):
+    state = review_task
+    state.store.update(
+        state.run_id, lambda _run, metadata: metadata.update(active_phase="execution")
+    )
+    state.store.revise_hierarchy(
+        state.run_id,
+        {
+            "expected_version": 0,
+            "reason": "核对层级身份与原持久核验批次的绑定",
+            "nodes": [
+                {
+                    "node_id": "pending",
+                    "goal": "核对术语说明",
+                    "kind": "composite",
+                    "covers": ["original"],
+                }
+            ],
+        },
+        generation=state.generation,
+    )
+    job = checkpoint.begin_verification(
+        state.store, state.run_id, generation=state.generation, rows=[], output=state.output
+    )
+    assert job["hierarchy_digest"]
+    progress = {
+        "state": "requesting",
+        "input": checkpoint.review_input_identity(job),
+        "batch_id": "batch-0",
+        "batch_checkpoint": {"input": checkpoint.review_input_identity(job), "reports": []},
+    }
+    checkpoint.save_verification_progress(
+        state.store,
+        state.run_id,
+        job_id=job["job_id"],
+        generation=state.generation,
+        progress=progress,
+    )
+    invalid = copy.deepcopy(progress)
+    if mutation == "missing":
+        invalid["batch_checkpoint"]["input"].pop("hierarchy_digest")
+    else:
+        invalid["batch_checkpoint"]["input"]["hierarchy_digest"] = "0" * 64
+    with pytest.raises(XiaoxBindingError, match="核验批次不属于原任务输入"):
+        checkpoint.save_verification_progress(
+            state.store,
+            state.run_id,
+            job_id=job["job_id"],
+            generation=state.generation,
+            progress=invalid,
+        )
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
+    retained = reopened.get(state.run_id).run.metadata[JOB_KEY]
+    assert retained["progress"] == progress
+    assert retained["batch_checkpoint"]["input"]["hierarchy_digest"] == job["hierarchy_digest"]
+
+
 @pytest.mark.parametrize("control", ["cancel", "pause", "revoke_actor", "replace_generation"])
 def test_late_review_cannot_override_original_control_or_authority(review_task, control):
     from app.db.models.user import User
@@ -88,6 +179,26 @@ def test_late_review_cannot_override_original_control_or_authority(review_task, 
     assert after.metadata.get("runtime_goal_verification") is None
     assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
     assert after.status == before.status and after.status != "completed"
+
+
+@pytest.mark.parametrize("run_status", ["failed", "timed_out", "succeeded"])
+def test_late_progress_cannot_change_a_canonical_terminal_review_checkpoint(
+    review_task, run_status
+):
+    state = review_task
+    state.store.update(state.run_id, lambda run, _metadata: setattr(run, "status", run_status))
+    before = state.repository.get(state.run_id)
+    with pytest.raises(XiaoxBindingError):
+        checkpoint.save_verification_progress(
+            state.store,
+            state.run_id,
+            job_id=state.job["job_id"],
+            generation=state.generation,
+            progress={"state": "response_received", "response": {"id": "late-response"}},
+        )
+    after = state.repository.get(state.run_id)
+    assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
+    assert after.status == before.status == run_status
 
 
 @pytest.mark.parametrize("review_task", ["conversation"], indirect=True)
@@ -164,6 +275,7 @@ def test_recovery_reopens_original_file_bytes_even_when_metadata_is_unchanged(
     artifact_type,
 ):
     from app.application.agent_orchestrator.artifact_files import artifact_path, store_run_file
+    from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
 
     state = review_task
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "artifact-data"))
@@ -193,9 +305,12 @@ def test_recovery_reopens_original_file_bytes_even_when_metadata_is_unchanged(
                 "verified": True,
                 "artifacts": [artifact],
                 "verification": {
+                    "status": "verified",
                     "accepted": True,
                     "steps": [
                         {
+                            "status": "verified",
+                            "accepted": True,
                             "checks": [
                                 {
                                     "source": "run_artifact",
@@ -206,13 +321,16 @@ def test_recovery_reopens_original_file_bytes_even_when_metadata_is_unchanged(
                                         "sha256": artifact["metadata"]["sha256"],
                                     },
                                 }
-                            ]
+                            ],
                         }
                     ],
                 },
             },
         }
     ]
+    assert verified_receipt_artifacts(rows)[0]["artifact_id"] == artifact["artifact_id"]
+    [checked] = verified_receipt_artifacts(rows)
+    assert checked["artifact_id"] == artifact["artifact_id"]
     checkpoint.verify_artifact_bytes(rows)
     frozen = copy.deepcopy(rows)
     artifact_path("original_child", artifact["artifact_id"]).write_bytes(
@@ -437,6 +555,7 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
         return "原请求已完成并核对原业务回执。"
 
     state.script = script
+    state.inventory_kind = kind
     state.review = lambda prompt: fixture_goal_review(
         prompt,
         kind=kind,
@@ -500,7 +619,9 @@ def test_receipt_committed_between_snapshot_and_cas_invalidates_old_verdict(
     )
     original_update = state.store.update
 
-    def race(run_id, mutation):
+    def race(run_id, mutation, **kwargs):
+        if kwargs.get("skip_unchanged"):
+            return original_update(run_id, mutation, **kwargs)
         # A different SQL writer publishes evidence after finish read the old
         # snapshot, before its CAS loop reads the current parent version.
         independent.update(
@@ -510,7 +631,7 @@ def test_receipt_committed_between_snapshot_and_cas_invalidates_old_verdict(
             ),
         )
         monkeypatch.setattr(state.store, "update", original_update)
-        return original_update(run_id, mutation)
+        return original_update(run_id, mutation, **kwargs)
 
     monkeypatch.setattr(state.store, "update", race)
     with pytest.raises(XiaoxBindingError) as changed:

@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import secrets
@@ -32,6 +33,8 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 CODEX_SDK_VERSION = "0.171.0"
 CODEX_RUNTIME_VERSION = "0.171.0"
 _PROVIDER = "xcmax_gateway"
+
+logger = logging.getLogger(__name__)
 
 
 class XiaoxTransportError(RuntimeError):
@@ -128,6 +131,51 @@ def _deny_runtime_approval(method: str, _params: dict | None) -> dict:
     if method == "mcpServer/elicitation/request":
         return {"action": "decline", "content": None}
     return {}  # No affirmative authorization for an unknown server request.
+
+
+def _event_turn(payload: dict[str, Any], thread_id: str, turn_id: str = "") -> str:
+    """Validate every declared identity before attaching the host's scope.
+
+    SDK 0.171 routes known and unknown notices by one selected turn identity.
+    Product adapters must reject conflicting fields instead of masking them
+    with the currently selected thread/turn. This never schedules or retries.
+    """
+    if payload.get("threadId") != thread_id:
+        raise XiaoxTransportError(
+            "xiaox_scope_mismatch",
+            "Runtime event belongs to a different thread",
+            outcome_unknown=True,
+        )
+    identities = [payload["turnId"]] if "turnId" in payload else []
+    if "turn" in payload:
+        turn = payload["turn"]
+        identities.append(turn.get("id") if isinstance(turn, dict) else None)
+    if not identities or any(
+        not isinstance(value, str) or not value.strip() for value in identities
+    ):
+        raise XiaoxTransportError(
+            "xiaox_invalid_event", "Runtime event has no valid turn identity", outcome_unknown=True
+        )
+    if any(value != (turn_id or identities[0]) for value in identities):
+        raise XiaoxTransportError(
+            "xiaox_scope_mismatch",
+            "Runtime event belongs to a different turn",
+            outcome_unknown=True,
+        )
+    item_ids = [payload["itemId"]] if "itemId" in payload else []
+    if "item" in payload:
+        item = payload["item"]
+        item_ids.append(item.get("id") if isinstance(item, dict) else None)
+    if item_ids and (
+        any(not isinstance(value, str) or not value.strip() for value in item_ids)
+        or any(value != item_ids[0] for value in item_ids)
+    ):
+        raise XiaoxTransportError(
+            "xiaox_invalid_event",
+            "Runtime event has conflicting item identity",
+            outcome_unknown=True,
+        )
+    return str(identities[0])
 
 
 def _close_sdk_client(client: Any, job: WindowsRuntimeJob | None = None) -> None:
@@ -377,11 +425,14 @@ class XiaoxTransport:
                 if type(exc).__name__ == "TransportClosedError"
                 else "xiaox_request_failed"
             )
+            logger.warning(
+                "Xiaox runtime call failed: %s: %s", type(exc).__name__, exc, exc_info=True
+            )
             raise XiaoxTransportError(
                 code, "Xiaox runtime request failed", outcome_unknown=outcome_unknown
             ) from None
 
-    def _thread_params(self, instructions: str) -> dict:
+    def _thread_params(self, instructions: str | None) -> dict:
         if self._client is None or self.thread_id:
             raise XiaoxTransportError(
                 "xiaox_session_invalid", "Open one thread per runtime session"
@@ -392,7 +443,7 @@ class XiaoxTransport:
             "modelProvider": _PROVIDER,
             "approvalPolicy": "never",
             "sandbox": "read-only",
-            "developerInstructions": instructions,
+            **({"developerInstructions": instructions} if instructions is not None else {}),
         }
 
     def _binding(self, thread_id: str) -> dict:
@@ -472,7 +523,9 @@ class XiaoxTransport:
         _write_private(self.runtime_dir / "binding.json", json.dumps(self._binding(self.thread_id)))
         return self.thread_id
 
-    async def resume_thread(self, thread_id: str, *, developer_instructions: str = "") -> str:
+    async def resume_thread(
+        self, thread_id: str, *, developer_instructions: str | None = None
+    ) -> str:
         params = self._thread_params(developer_instructions)
         try:
             binding = json.loads((self.runtime_dir / "binding.json").read_text(encoding="utf-8"))
@@ -550,6 +603,12 @@ class XiaoxTransport:
                         client.turn_start, self.thread_id, [], params, outcome_unknown=True
                     )
                 self.turn_id = result.turn.id
+                if not isinstance(self.turn_id, str) or not self.turn_id.strip():
+                    raise XiaoxTransportError(
+                        "xiaox_invalid_event",
+                        "Runtime started an invalid turn",
+                        outcome_unknown=True,
+                    )
                 yield {
                     "method": "turn/started",
                     "thread_id": self.thread_id,
@@ -576,12 +635,7 @@ class XiaoxTransport:
                         payload = payload.model_dump(by_alias=True, mode="json", exclude_unset=True)
                     else:
                         payload = dict(payload.params)
-                    if payload.get("threadId", self.thread_id) != self.thread_id:
-                        raise XiaoxTransportError(
-                            "xiaox_scope_mismatch",
-                            "Runtime event belongs to a different thread",
-                            outcome_unknown=True,
-                        )
+                    _event_turn(payload, self.thread_id, self.turn_id)
                     if notice.method == "turn/started":
                         continue
                     event = {
@@ -592,6 +646,8 @@ class XiaoxTransport:
                     }
                     if isinstance(payload.get("item"), dict):
                         event["item_id"] = payload["item"].get("id")
+                    elif "itemId" in payload:
+                        event["item_id"] = payload["itemId"]
                     if notice.method == "turn/completed":
                         turn = payload.get("turn", {})
                         if turn.get("id") != self.turn_id or turn.get("status") not in {
@@ -637,6 +693,7 @@ class XiaoxTransport:
             raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
         self._streaming = True
         compact_turn = ""
+        compact_item_seen = False
         client = self._client
         completed = False
         # 0.171 routes every turn-scoped notice away from next_notification().
@@ -646,37 +703,40 @@ class XiaoxTransport:
         subscription = client.register_goal_operation(self.thread_id)
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
-                await self._call(client.thread_compact, self.thread_id)
+                await self._call(client.thread_compact, self.thread_id, outcome_unknown=True)
                 while True:
                     notice = await self._call(
                         client.next_goal_notification,
                         subscription,
                         timeout=self.config.turn_timeout_seconds,
+                        outcome_unknown=True,
                     )
                     payload = notice.payload
                     if hasattr(payload, "model_dump"):
                         payload = payload.model_dump(by_alias=True, mode="json")
                     else:
                         payload = dict(payload.params)
-                    if payload.get("threadId") != self.thread_id:
-                        continue
+                    compact_turn = _event_turn(payload, self.thread_id, compact_turn)
                     if (
                         notice.method == "item/completed"
                         and payload.get("item", {}).get("type") == "contextCompaction"
                     ):
-                        compact_turn = payload.get("turnId", "")
+                        compact_item_seen = True
                     if notice.method == "turn/completed":
                         turn = payload.get("turn", {})
-                        if turn.get("status") != "completed":
+                        if turn.get("status") != "completed" or not compact_item_seen:
                             raise XiaoxTransportError(
-                                "xiaox_compaction_failed", "Runtime compaction did not complete"
+                                "xiaox_compaction_failed",
+                                "Runtime compaction did not complete",
+                                outcome_unknown=True,
                             )
-                        if compact_turn and turn.get("id") == compact_turn:
-                            completed = True
-                            return {"thread_id": self.thread_id, "turn_id": compact_turn}
+                        completed = True
+                        return {"thread_id": self.thread_id, "turn_id": compact_turn}
         except TimeoutError:
             raise XiaoxTransportError(
-                "xiaox_timeout", "Runtime compaction completion was not observed"
+                "xiaox_timeout",
+                "Runtime compaction completion was not observed",
+                outcome_unknown=True,
             ) from None
         finally:
             self._streaming = False
@@ -730,3 +790,73 @@ def verify_packaged_runtime() -> None:
 
         asyncio.run(initialize())
     print(f"[frozen-runtime-probe] Xiaox SDK/CLI {CODEX_RUNTIME_VERSION} initialize OK")
+
+
+def execute_queued_runtime(repository: Any, execution: Any, owner: str) -> dict[str, Any]:
+    import copy
+    import logging
+
+    from app.application.agent_runtime.gateway import _failure
+    from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+    from app.infrastructure.xiaox.queued_runtime import (
+        _ClaimedRuntimeRepository,
+        _execute_queued_runtime,
+        _return_queue_result,
+    )
+    from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+    logger = logging.getLogger(__name__)
+    try:
+        result = _execute_queued_runtime(repository, execution, owner)
+    except XiaoxBindingError as exc:
+        code, message = exc.code, str(exc)
+        result = _failure(code, message, run_id=execution.run_id)
+        result["execution_state"] = code if code in {"paused", "cancelled"} else "blocked"
+        if code == "reconciliation_required":
+            result.update(execution_state="unknown", reconciliation_required=True)
+
+        def blocked(run: Any, metadata: dict[str, Any]) -> None:
+            if run.status in AGENT_TERMINAL_STATES:
+                return
+            if run.status != "paused":
+                run.status = "blocked"
+                run.error = message
+                run.final_output["xiaox_result"] = copy.deepcopy(result)
+            key = (run.metadata.get("_xiaox_queued_request") or {}).get("request_key", "")
+            if key in (run.metadata.get("runtime_requests") or {}):
+                _return_queue_result(run, key, result)
+            if result.get("reconciliation_required"):
+                run.metadata.update(
+                    non_retryable=True, recovery={"state": "manual_reconciliation_required"}
+                )
+            metadata.update(revoked=True, coordinator_active=False, close_reason=code)
+
+        XiaoxBindingStore(_ClaimedRuntimeRepository(repository, execution, owner)).update(
+            execution.run_id, blocked
+        )
+    from app.application.agent_orchestrator.resume_transaction import unresolved_effects
+    from app.db.models.agent import AgentRunRecord
+
+    claimed = _ClaimedRuntimeRepository(repository, execution, owner)
+    with claimed.transaction() as db:
+        record = db.get(AgentRunRecord, execution.run_id)
+        current = claimed._record_to_run(record) if record is not None else None
+        if current is not None:
+            unresolved_effects(db, current, clear_confirmed=True)
+    try:
+        run = repository.get(execution.run_id)
+    except RECOVERABLE_ERRORS:
+        logger.warning("queued runtime receipt could not be read for chat history", exc_info=True)
+        return result
+    if run is not None:
+        context = run.metadata.get("runtime_context") or {}
+        pending = run.metadata.get("_xiaox_queued_request") or {}
+        original = (run.metadata.get("runtime_requests") or {}).get(pending.get("request_key"), {})
+        if context.get("session_id") or context.get("conversation_id"):
+            from app.application.ai_chat.conversation_history import reconcile_queued_chat_reply
+
+            reconcile_queued_chat_reply(
+                context, str(original.get("turn_id") or ""), run.run_id, run=run
+            )
+    return result

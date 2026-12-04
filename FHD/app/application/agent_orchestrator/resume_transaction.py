@@ -305,6 +305,7 @@ def retry_and_enqueue(
 
     queue = SQLAlchemyTaskExecutionRepository(session_factory=runs._session_factory)
     queue._ensure_schema()
+    reason = "verified_completed_receipts" if verification_lease_token else "explicit_retry"
     with runs.transaction() as db:
         execution = (
             db.query(AgentTaskExecutionRecord)
@@ -366,17 +367,29 @@ def retry_and_enqueue(
         if error := safe_continuation_error(run):
             raise ApprovalGrantError(error)
         if verification_lease_token:
+            from app.application.agent_orchestrator.stale_run_reconciler import _owns_current_task
             from app.application.agent_orchestrator.task_execution_models import _task_id_of
             from app.application.agent_orchestrator.task_models import tenant_id_of_run
             from app.application.agent_orchestrator.verification_recovery import (
                 VERIFICATION_RECOVERY_KEY,
                 verification_can_finalize,
+                verification_can_resume_checkpoint,
             )
             from app.domain.task_lifecycle.control import SessionBook
+            from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
             from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 
             recovery = run.metadata.get(VERIFICATION_RECOVERY_KEY) or {}
             now = time.time() if verification_time is None else verification_time
+            resume_checkpoint = verification_can_resume_checkpoint(run)
+            if resume_checkpoint and (
+                execution is None
+                or int(execution.execution_count or 0) >= DEFAULT_MAX_ATTEMPTS
+                or execution.execution_count
+                != (run.metadata.get("interrupted") or {}).get("execution_count")
+                or not _owns_current_task(db, runs, run, allow_parked=True)
+            ):
+                raise ApprovalGrantError("原检查点执行次数或任务控制权已变化，不能继续")
             if (
                 execution is None
                 or recovery.get("lease_token") != verification_lease_token
@@ -388,7 +401,7 @@ def retry_and_enqueue(
                 or runtime_context
                 or authenticated_binding is not None
                 or authenticated_actor_binding is not None
-                or not verification_can_finalize(run)
+                or not (verification_can_finalize(run) or resume_checkpoint)
                 or validate_actor_context(run.metadata.get("runtime_context") or {}) is not None
             ):
                 raise ApprovalGrantError("原回执或授权未满足自动最终确认条件")
@@ -396,12 +409,14 @@ def retry_and_enqueue(
             # cannot clear an outstanding effect, nor renew a login/approval.
             if SessionBook(db).get("agent", tenant_id_of_run(run), run.run_id).get("effects"):
                 raise ApprovalGrantError("原任务仍有未结清副作用，核验只能更新观察")
+            if resume_checkpoint:
+                reason = "verified_checkpoint_receipts"
             run.metadata[VERIFICATION_RECOVERY_KEY] = {
                 **recovery,
                 "status": "queued",
                 "lease_until": 0,
                 "next_attempt_at": 0,
-                "reason_code": "verified_completed_receipts",
+                "reason_code": reason,
             }
         else:
             if unresolved_effects(db, run, clear_confirmed=True):
@@ -427,7 +442,7 @@ def retry_and_enqueue(
         prepare_safe_continuation(
             run,
             requested_by=principal_id,
-            reason="verified_completed_receipts" if verification_lease_token else "explicit_retry",
+            reason=reason,
         )
         runs.save_in_session(db, run, allow_safe_retry=True)
         queue.enqueue_in_session(db, run, requested_by=principal_id, retryable=True)

@@ -331,7 +331,7 @@ vi.mock('@/stores/mods', () => ({
   }),
 }))
 vi.mock('@/api/chat', () => ({
-  default: { sendChatStream: mockSendChatStream, getConversation: mockGetConversation },
+  default: { sendChatStream: mockSendChatStream, getConversation: mockGetConversation, reconcileTurn: vi.fn(), recallMessage: vi.fn() },
   parseChatStreamErrorResponse: mockParseChatStreamErrorResponse,
 }))
 vi.mock('@/api/products', () => ({
@@ -1710,5 +1710,148 @@ describe('useChatOrchestration coverage – buildTaskCompletedDescription / extr
       expect.objectContaining({ shipmentDownloadUrl: '/api/shipment/download/doc4.pdf' }),
       expect.any(Object),
     )
+  })
+})
+
+describe('useChatOrchestration coverage – remaining helpers', () => {
+  it('covers exposed computed properties and action wrappers', async () => {
+    const api = createApi('helpers-session')
+    expect(api.lastMessage.value).toBeNull()
+    expect(Array.isArray(api.historySessions.value)).toBe(true)
+    expect(typeof api.generateSessionId()).toBe('string')
+    api.scrollToBottom()
+    api.setTtsEnabled(true)
+    api.setTtsEnabled(false)
+    api.toggleTaskExpanded('t1')
+    api.setTaskFilter('all')
+    api.jumpToTaskMessage('t1')
+    api.openAssistantFloatFromTaskPanel()
+    await api.retryModelOnly('重试消息', 'turn-1')
+    await api.confirmDestructive('确认写入', 'turn-2')
+    api.showHistoryPanel()
+    api.clearHistorySessions()
+    api.stopReply()
+    api.cancelTask()
+    expect(api.isStartPrintMessage('开始打印')).toBe(true)
+    await api.handleAutoAction('unknown_action')
+    await api.syncSessionMessages('helpers-session')
+    await api.retryModelOnly('重试消息', 'turn-1')
+    await api.confirmDestructive('确认写入', 'turn-2')
+
+    const { useApprovalMode } = await import('./useApprovalMode')
+    const { nextTick } = await import('vue')
+    const approval = useApprovalMode()
+    approval.setEnabled(true)
+    approval.setMode('auto')
+    api.messages.value.push({
+      role: 'ai',
+      time: '',
+      content: '等待确认',
+      agentRunTrace: { run_id: 'run-waiting-approval', status: 'waiting', terminal: false } as never,
+    })
+    await nextTick()
+    expect(api.lastMessage.value?.role).toBe('ai')
+    approval.setEnabled(false)
+    approval.setMode('manual')
+  })
+
+  it('covers reconcileTurnMessage and recallUserMessage edge branches', async () => {
+    const { default: chatApi } = await import('@/api/chat')
+    const reconcileTurnMock = vi.mocked(chatApi.reconcileTurn)
+    const api = createApi('reconcile-recall-session')
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '缺少本轮编号，无法核对。' })
+    expect(await api.recallUserMessage(0)).toEqual({ ok: false, message: '只能撤回自己发送的消息。', text: '' })
+
+    api.messages.value.push({
+      role: 'user',
+      time: '',
+      content: '本地未同步消息',
+    })
+    expect(await api.recallUserMessage(0)).toEqual({ ok: true, text: '本地未同步消息' })
+
+    api.messages.value.push({
+      role: 'ai',
+      time: '',
+      content: '失败卡片',
+      turnId: 'turn-reconcile-1',
+      workflowAction: 'unknown',
+      execution: { idempotencyKey: 'turn-reconcile-1', intent: 'chat_turn', committed: false, effect: 'unknown' },
+    })
+    reconcileTurnMock.mockResolvedValueOnce({ success: false, message: '服务暂不可用' })
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '服务暂不可用' })
+
+    reconcileTurnMock.mockResolvedValueOnce({
+      success: true,
+      execution: { idempotency_key: 'turn-reconcile-1', intent: 'chat_turn', committed: false, effect: 'none', records: 0 },
+    })
+    expect(await api.reconcileTurnMessage(0)).toEqual({
+      ok: false,
+      message: '本轮幂等记录不足以确认业务结果，请在原任务中核对。',
+    })
+
+    reconcileTurnMock.mockResolvedValueOnce({
+      success: true,
+      execution: { idempotency_key: 'turn-reconcile-1', intent: 'chat_turn', committed: true, effect: 'created', records: 1 },
+    })
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: true })
+
+    reconcileTurnMock.mockRejectedValueOnce(new Error('network'))
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '核对失败，请稍后重试。' })
+
+    const recallMock = vi.mocked(chatApi.recallMessage)
+    api.messages.value = [{
+      role: 'user',
+      time: '',
+      content: '已保存消息',
+      serverMessageId: 42,
+      persistence: { status: 'saved', id: 'server:42' },
+    } as never]
+    recallMock.mockResolvedValueOnce({ success: false, message: '撤回失败' })
+    expect(await api.recallUserMessage(0)).toEqual({ ok: false, text: '已保存消息', message: '撤回失败' })
+
+    recallMock.mockResolvedValueOnce({ success: true, rolled_back: true })
+    expect(await api.recallUserMessage(0)).toEqual({
+      ok: true,
+      text: '已保存消息',
+      message: '已撤回相关业务操作。',
+    })
+
+    api.messages.value = [{
+      role: 'user',
+      time: '',
+      content: '已保存消息2',
+      serverMessageId: 43,
+      persistence: { status: 'saved', id: 'server:43' },
+    } as never]
+    recallMock.mockRejectedValueOnce(new Error('network'))
+    expect(await api.recallUserMessage(0)).toEqual({
+      ok: false,
+      text: '已保存消息2',
+      message: '撤回结果未确认，请先核对对话和业务记录。',
+    })
+
+    await api.syncSessionMessages({ required: true })
+    api.isExecuting.value = true
+    await expect(api.syncSessionMessages({ required: true })).rejects.toThrow('当前会话正在处理，请稍后重试')
+    api.isExecuting.value = false
+  })
+
+  it('covers mount/unmount lifecycle, retryModelOnly, confirmDestructive, and historySessions map', async () => {
+    const { defineComponent, ref } = await import('vue')
+    const { mount } = await import('@vue/test-utils')
+    const sessionId = ref('lifecycle-session')
+    let api!: ReturnType<typeof useChatOrchestration>
+    const Host = defineComponent({
+      setup() {
+        api = useChatOrchestration({ sessionId })
+        return {}
+      },
+      template: '<div />',
+    })
+    const wrapper = mount(Host)
+    await api.retryModelOnly('重试', 'turn-retry-1')
+    await api.confirmDestructive('确认', 'idem-confirm-1')
+    expect(Array.isArray(api.historySessions.value)).toBe(true)
+    wrapper.unmount()
   })
 })

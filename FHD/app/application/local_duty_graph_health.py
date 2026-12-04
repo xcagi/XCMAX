@@ -112,6 +112,18 @@ def read_local_employee_manifest(employee_id: str) -> dict[str, Any] | None:
             primary = getattr(mgr, "mods_root", None)
             if primary:
                 roots = [primary]
+        # 管理端专用员工根（仅非企业平面可见）。
+        try:
+            from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+            primary_root = getattr(mgr, "mods_root", None)
+            admin_root = admin_employee_pack_root(primary_root)
+            if admin_root is not None:
+                admin_mods = os.path.dirname(str(admin_root))
+                if admin_mods and admin_mods not in roots:
+                    roots.append(admin_mods)
+        except RECOVERABLE_ERRORS:
+            pass
         for mods_root in roots:
             if not mods_root:
                 continue

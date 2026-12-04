@@ -14,9 +14,9 @@ from typing import Annotated, Any, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.application.agent_orchestrator.budget import extract_ai_cost_budget_units
 from app.application.agent_orchestrator.plan_revision import PlanRevision
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_runtime.verification_budget import extract_ai_cost_budget_units
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
 _KEY = "strategy_candidates"

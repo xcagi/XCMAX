@@ -1,4 +1,4 @@
-"""employee_runtime 本地 loader / executor / registry 集成。"""
+"""本地 pack/内存机制直测 EmployeeAgent；宿主授权回执另由 reader handoff 回归验证。"""
 
 from __future__ import annotations
 
@@ -150,12 +150,11 @@ def test_employee_override_trust(
     assert selected == (bundled_pack if use_bundle else user_pack).resolve()
     assert verify_direct_python_pack_trust(selected)[0] is trusted
     assert user_pack.is_dir()
-    from app.application.employee_runtime.executor import execute_employee_task_local
+    from app.application.employee_runtime.agent import EmployeeAgent
 
     csv_file = tmp_path / "sample.csv"
     csv_file.write_text("a,b\n1,2\n", encoding="utf-8")
-    result = execute_employee_task_local(
-        "csv-full-read-employee",
+    result = EmployeeAgent("csv-full-read-employee").run(
         "读取 CSV",
         {"file_path": str(csv_file)},
         workspace_root=str(tmp_path),
@@ -190,7 +189,7 @@ def test_execution_memory_uses_trusted_runtime_provenance(
     employee_mods_root, tmp_path, monkeypatch, ambient_tenant, declared_actor, expected_memories
 ):
     from app.application import user_memory_vector_app_service as memory_service
-    from app.application.employee_runtime.executor import execute_employee_task_local
+    from app.application.employee_runtime.agent import EmployeeAgent
     from app.application.employee_runtime.memory import EmployeeMemoryManager
     from app.domain.employee.memory_scope import MemoryScope
     from app.infrastructure.mods.package import compute_directory_hash
@@ -218,8 +217,7 @@ def test_execution_memory_uses_trusted_runtime_provenance(
     monkeypatch.setattr(memory_service, "get_user_memory_vector_ingest_app_service", lambda: ingest)
 
     with tenant_scope(ambient_tenant):
-        result = execute_employee_task_local(
-            pack_id,
+        result = EmployeeAgent(pack_id).run(
             "读取 CSV",
             {"file_path": str(source), "tenant_id": 2, "user_id": 42, "run_id": "untrusted-input"},
             user_id=41,
@@ -244,10 +242,9 @@ def test_untrusted_writable_employee_python_is_blocked(employee_mods_root, tmp_p
     _write_csv_read_pack(employee_mods_root, pack_id)
     csv_file = tmp_path / "sample.csv"
     csv_file.write_text("a,b\n1,2\n3,4\n", encoding="utf-8")
-    from app.application.employee_runtime.executor import execute_employee_task_local
+    from app.application.employee_runtime.agent import EmployeeAgent
 
-    result = execute_employee_task_local(
-        pack_id,
+    result = EmployeeAgent(pack_id).run(
         "读取 CSV",
         {"file_path": str(csv_file)},
         workspace_root=str(tmp_path),
@@ -314,3 +311,37 @@ def test_risk_gate_auto_approves_registered_high_action(monkeypatch):
     assert gate.get("ok") is True
     assert gate.get("risk_level") == "high"
     assert gate.get("decision") == "auto_approve"
+
+
+@pytest.mark.parametrize("sku, admitted", [("personal", True), ("enterprise", False)])
+def test_management_source_root_keeps_plane_and_direct_python_trust(
+    employee_mods_root, monkeypatch, sku, admitted
+):
+    from app.application.employee_runtime import loader
+    from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+    root = Path(loader.__file__).resolve().parents[3] / "mods_admin"
+    pack = root / "_employees" / "top-architect"
+    assert (pack / "manifest.json").is_file()
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", sku)
+    monkeypatch.setenv("XCAGI_ADMIN_MODS_ROOT", str(root))
+    expected = root / "_employees" if admitted else None
+    assert admin_employee_pack_root(employee_mods_root) == expected
+    assert loader.resolve_pack_dir("top-architect") == (pack if admitted else None)
+    assert loader.verify_direct_python_pack_trust(pack)[0] is admitted
+
+
+def test_configured_management_root_does_not_grant_unsigned_python_trust(
+    employee_mods_root, tmp_path, monkeypatch
+):
+    from app.application.employee_runtime import loader
+
+    root = tmp_path / "configured-admin"
+    pack = _write_csv_read_pack(root, "top-architect")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "personal")
+    monkeypatch.setenv("XCAGI_ADMIN_MODS_ROOT", str(root))
+    assert loader.resolve_pack_dir("top-architect") == pack
+    assert loader.verify_direct_python_pack_trust(pack) == (
+        False,
+        "missing_or_invalid_install_receipt",
+    )

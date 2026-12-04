@@ -12,6 +12,17 @@ from modstore_server.duty_workforce_contracts import workforce_contract_map
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods" / "_employees"
+ADMIN_EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods_admin" / "_employees"
+
+
+def _employee_dir(employee_id: str) -> Path:
+    for root in (EMPLOYEE_ROOT, ADMIN_EMPLOYEE_ROOT):
+        candidate = root / employee_id
+        if candidate.is_dir():
+            return candidate
+    return EMPLOYEE_ROOT / employee_id
+
+
 EMPLOYEES = {
     "code-validator": "code_validator",
     "delivery-receipt-officer": "delivery_receipt_officer",
@@ -31,12 +42,12 @@ EMPLOYEES = {
 
 
 def _manifest(employee_id: str) -> dict:
-    return json.loads((EMPLOYEE_ROOT / employee_id / "manifest.json").read_text(encoding="utf-8"))
+    return json.loads((_employee_dir(employee_id) / "manifest.json").read_text(encoding="utf-8"))
 
 
 def _module(employee_id: str) -> ModuleType:
     module_name = EMPLOYEES.get(employee_id) or employee_id.replace("-", "_")
-    path = EMPLOYEE_ROOT / employee_id / "backend" / "employees" / f"{module_name}.py"
+    path = _employee_dir(employee_id) / "backend" / "employees" / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(f"test_{module_name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -155,11 +166,10 @@ def test_authoritative_empty_input_is_no_effect_not_handler_failure(
 
 def test_empty_payment_ledger_is_no_effect_not_reconciled() -> None:
     manifest = json.loads(
-        (EMPLOYEE_ROOT / "payment-billing-reconciler" / "manifest.json").read_text()
+        (_employee_dir("payment-billing-reconciler") / "manifest.json").read_text()
     )
     path = (
-        EMPLOYEE_ROOT
-        / "payment-billing-reconciler"
+        _employee_dir("payment-billing-reconciler")
         / "backend"
         / "employees"
         / "payment_billing_reconciler.py"

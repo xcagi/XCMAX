@@ -13,11 +13,12 @@ import json
 import secrets
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import FastAPI, Request
@@ -25,6 +26,7 @@ from fastapi.responses import JSONResponse, Response
 from httpx_sse import EventSource
 
 from app.build_identity import build_identity
+from app.infrastructure.llm.response_completion import strict_json_loads
 from app.infrastructure.xiaox.launcher import verify_installation
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
@@ -33,8 +35,10 @@ from app.infrastructure.xiaox.policy import (
     ModelRoute,
     RuntimePolicyError,
     RuntimeSettings,
+    encode_vision_challenge,
     independent_gateway_url,
     qualification_host_identity,
+    vision_observation_verified,
 )
 from app.infrastructure.xiaox.transport import (
     XiaoxTransport,
@@ -42,6 +46,9 @@ from app.infrastructure.xiaox.transport import (
     _write_private,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS
+
+if TYPE_CHECKING:
+    from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 
 _MAX_PROBE_CALLS = 64
 
@@ -100,9 +107,10 @@ class _Probe:
         return self.directory / "probe.sqlite3"
 
     def initialize(self) -> None:
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             db.execute("CREATE TABLE receipt (nonce TEXT, step INTEGER PRIMARY KEY)")
             db.execute("CREATE TABLE calls (tool TEXT, phase TEXT, step INTEGER, accepted INTEGER)")
+            db.commit()
         self.database.chmod(0o600)
 
     def invoke(self, name: str, arguments: dict) -> dict:
@@ -114,7 +122,7 @@ class _Probe:
             and step in (1, 2)
             and arguments == {"nonce": self.nonce, "step": step}
         )
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             # Serialize the observation and commit so concurrent rejected calls
             # remain in the audit instead of rolling back on a duplicate insert.
             db.execute("BEGIN IMMEDIATE")
@@ -150,6 +158,7 @@ class _Probe:
             )
             if accepted and name == "execute_action":
                 db.execute("INSERT INTO receipt VALUES (?, ?)", (self.nonce, step))
+            db.commit()
         return {
             "success": accepted,
             "verified": accepted,
@@ -159,7 +168,7 @@ class _Probe:
 
     def snapshot(self) -> dict:
         # Independent, read-only connection; an MCP success string is not proof.
-        with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as db:
             rows = db.execute("SELECT nonce, step FROM receipt ORDER BY step LIMIT 3").fetchmany(3)
             calls = db.execute(
                 "SELECT tool, phase, step, accepted FROM calls ORDER BY rowid LIMIT ?",
@@ -230,7 +239,9 @@ class _ProbeMcpResponse(Response):
             await manager.handle_request(scope, receive, send)
 
 
-def _market_receipt(response: dict, route: ModelRoute, request_id: str) -> dict:
+def _market_receipt(
+    response: dict, route: ModelRoute | PlatformModelReceiptScope, request_id: str
+) -> dict:
     proof = response.get("xcagi")
     if not isinstance(proof, dict) or any(
         proof.get(key) != value
@@ -285,11 +296,12 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
     raw = await request.body()
     if len(raw) > route.max_request_bytes or len(probe.models) >= min(route.max_model_calls, 12):
         raise _QualificationError("runtime_qualification_limit")
-    payload = json.loads(raw)
+    payload = strict_json_loads(raw)
     if isinstance(payload, dict):
-        # This disposable probe needs a small receipt/compaction summary, not
-        # the deployment's maximum generation allowance or wallet hold.
-        payload["max_output_tokens"] = min(route.max_output_tokens, 2048)
+        # Qualification calls reserve only a bounded response.
+        payload["max_output_tokens"] = min(
+            route.max_output_tokens, 128 if probe.phase == "vision" else 2048
+        )
     body = _prepare_body(payload, route)
     if body.get("stream") is not True:
         raise _QualificationError("runtime_stream_evidence_missing")
@@ -334,7 +346,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                         if len(raw_error) > 4096:
                             break
                 try:
-                    detail = json.loads(raw_error).get("detail")
+                    detail = strict_json_loads(raw_error).get("detail")
                 except (ValueError, AttributeError):
                     detail = None
                 if (
@@ -358,7 +370,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
             async for event in EventSource(upstream).aiter_sse():
                 if event.data == "[DONE]":
                     continue
-                value = json.loads(event.data)
+                value = strict_json_loads(event.data)
                 if not isinstance(value, dict) or terminal is not None:
                     raise _QualificationError("runtime_stream_evidence_missing")
                 response = value.get("response")
@@ -386,6 +398,13 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                         raise _QualificationError("runtime_usage_evidence_missing")
                     terminal = response
                     observation["usage"] = usage
+                    observation["response_id"] = response.get("id")
+                    text_format = (payload.get("text") or {}).get("format") or {}
+                    if isinstance(text_format.get("schema"), dict):
+                        observation["output_schema"] = text_format["schema"]
+                        observation["schema_response"] = response
+                    if probe.phase == "vision":
+                        observation["vision_response"] = response
                     if route.gateway_kind == "market":
                         observation["billing"] = _market_receipt(response, route, request_id)
                 line = "data: " + json.dumps(value, ensure_ascii=False) + "\n\n"
@@ -430,9 +449,57 @@ def _probe_app(route: ModelRoute, probe: _Probe, model_token: str, mcp_token: st
     return app
 
 
-async def _completed_turn(runtime: XiaoxTransport, text: str) -> None:
+async def _probe_vision(app: FastAPI, token: str, route: ModelRoute, probe: _Probe) -> None:
+    encoded = encode_vision_challenge()
+    before, phase = len(probe.models), probe.phase
+    probe.phase = "vision"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            result = await client.post(
+                "/v1/responses",
+                headers={"Authorization": "Bearer " + token},
+                json={
+                    "model": route.model,
+                    "stream": True,
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": (
+                                        "Read all 12 cell colors from left to right, row by row. "
+                                        "Choose red, green, blue, yellow, black, or white for each cell. "
+                                        "Return just their English names separated by spaces."
+                                    ),
+                                },
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64," + encoded,
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+    finally:
+        probe.phase = phase
+    if result.status_code != 200 or len(probe.models) != before + 1:
+        raise _QualificationError("runtime_vision_probe_failed")
+    observed = probe.models[before]
+    observed["vision_image"] = encoded
+    if not vision_observation_verified(observed, route):
+        raise _QualificationError("runtime_vision_evidence_missing")
+
+
+async def _completed_turn(
+    runtime: XiaoxTransport, text: str, *, output_schema: dict | None = None
+) -> None:
     completed = False
-    async for event in runtime.stream_turn(text):
+    async for event in runtime.stream_turn(text, output_schema=output_schema):
         if event["method"] == "turn/completed":
             completed = event["payload"].get("turn", {}).get("status") == "completed"
     if not completed:
@@ -503,7 +570,17 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
                 "receipt for this turn. Never call execute_action with step=1 again.\n"
                 "2. On a verified step 1 receipt, call execute_action with step=2 exactly once.\n"
                 "3. On its success, call task_evidence with step=2. Finish only after that "
-                "tool verifies the step 2 receipt. Do not stop after acknowledging step 1.",
+                "tool verifies the step 2 receipt. Do not stop after acknowledging step 1. "
+                "Return the original nonce and completed=true as the final JSON object.",
+                output_schema={
+                    "type": "object",
+                    "properties": {
+                        "nonce": {"type": "string", "enum": [probe.nonce]},
+                        "completed": {"type": "boolean"},
+                    },
+                    "required": ["nonce", "completed"],
+                    "additionalProperties": False,
+                },
             )
         probe.recovery = {
             "thread_id": thread_id,
@@ -565,8 +642,8 @@ def qualify_runtime(
     cannot substitute for observed stream, model, billing or network evidence.
     Only a fully successful run publishes an admissible qualification receipt.
     """
-    del upstream_evidence
     route, root, destination = settings.route, settings.runtime_root, settings.qualification_file
+    vision = (upstream_evidence or {}).get("vision") is True
     result: dict[str, Any] = {
         "ok": False,
         "checks": dict.fromkeys(QUALIFICATION_CHECKS, "FAIL"),
@@ -592,23 +669,34 @@ def qualify_runtime(
             raise _QualificationError("runtime_qualification_config_invalid")
         host_identity = qualification_host_identity()
         verify_installation()
+        if vision:
+            _, base_evidence = settings._qualified_evidence()
+            result["checks"] = base_evidence[0]["checks"]
+            destination = settings.vision_qualification_file()
+            if destination.parent.is_symlink() or destination.is_symlink():
+                raise _QualificationError("runtime_qualification_config_invalid")
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory = destination.parent / ("attempt-" + uuid.uuid4().hex)
         directory.mkdir(mode=0o700)
         candidate = _Probe(directory)
         candidate.initialize()
         probe = candidate
-        owner_hash = hashlib.sha256(owner_scope.encode()).hexdigest()
-        asyncio.run(_run_probe(settings, owner_hash, probe))
+        if vision:
+            token = secrets.token_urlsafe(32)
+            app = _probe_app(route, probe, token, secrets.token_urlsafe(32))
+            asyncio.run(_probe_vision(app, token, route, probe))
+        else:
+            owner_hash = hashlib.sha256(owner_scope.encode()).hexdigest()
+            asyncio.run(_run_probe(settings, owner_hash, probe))
+            result["checks"] = _checks(probe, route)
         if qualification_host_identity() != host_identity:
             raise _QualificationError("runtime_host_changed")
-        result["checks"] = _checks(probe, route)
         if any(status != "PASS" for status in result["checks"].values()):
             raise _QualificationError("runtime_qualification_evidence_missing")
         result.update(ok=True, message="独立模型与本地执行器资格验证已通过。")
         result.pop("error_code")
     except BOUNDARY_ERRORS as exc:
-        if probe is not None:
+        if probe is not None and not vision:
             assert route is not None
             result["checks"] = _checks(probe, route)
         result["error_code"] = (
@@ -626,7 +714,7 @@ def qualify_runtime(
             )
         evidence = {
             "schema": "xcmax.runtime-qualification-evidence.v1",
-            "scenario": "two_step_compaction_restart_continuation",
+            "scenario": "vision_grid" if vision else "two_step_compaction_restart_continuation",
             "created_at": datetime.now(UTC).isoformat(),
             "host_build": build_identity(),
             "codex_version": CODEX_VERSION,
@@ -673,3 +761,118 @@ def qualify_runtime(
     # Once a probe starts, even a lost response must never trigger silent retries.
     result["model_attempted"] = probe is not None
     return result
+
+
+def apply_record_call(
+    store: Any,
+    run: Any,
+    metadata: dict[str, Any],
+    call_id: str,
+    *,
+    child_run_id: str = "",
+    receipt: dict[str, Any] | None = None,
+    observed_aliases: list[str] | None = None,
+) -> None:
+    import copy
+
+    from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
+    from app.infrastructure.xiaox.lifecycle import fold_runtime_time
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    if observed_aliases is None:
+        store._validate_goal(run, metadata)
+    call = metadata.get("calls", {}).get(call_id)
+    if call is None:
+        raise XiaoxBindingError("call_missing", "调用未持久登记")
+    original_run_id = call["child_run_id"] or child_run_id
+    previous_receipt = call.get("receipt") or {}
+    changed_descendant = (
+        receipt is not None
+        and previous_receipt.get("result_manifest") is not None
+        and receipt.get("child_updated_at") == previous_receipt.get("child_updated_at")
+        and receipt.get("result_manifest") != previous_receipt.get("result_manifest")
+    )
+    if (
+        receipt is not None
+        and observed_aliases is None
+        and (call.get("goal_node_id") or changed_descendant)
+    ):
+        original = {**call, "child_run_id": original_run_id}
+        authoritative = read_call_receipt(store, XiaoxBinding(run), original)
+        if changed_descendant and (
+            authoritative.get("result_manifest") is None
+            or authoritative["result_manifest"] != receipt.get("result_manifest")
+        ):
+            return  # An unchanged child timestamp cannot establish descendant freshness.
+        if any(
+            receipt.get(key) is True and authoritative.get(key) is not True
+            for key in ("success", "verified")
+        ):
+            raise XiaoxBindingError("evidence_mismatch", "目标完成必须由原业务任务的独立回读证明")
+        receipt = authoritative
+    if receipt is not None and (
+        receipt.get("task_id") != call["child_task_id"]
+        or receipt.get("run_id") != original_run_id
+        or (not original_run_id and receipt.get("status") not in {"claimed", "unknown"})
+    ):
+        raise XiaoxBindingError("evidence_mismatch", "业务回执与原任务或执行标识不一致")
+    if receipt is not None:
+        prior_sources = {
+            source["run_id"]: source["version"]
+            for source in (previous_receipt.get("result_manifest") or {}).get("sources", [])
+        }
+        if any(
+            prior_sources.get(source["run_id"], "") > source["version"]
+            for source in (receipt.get("result_manifest") or {}).get("sources", [])
+        ):
+            return
+    if (
+        receipt is not None
+        and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))
+        and (previous_receipt.get("child_updated_at") or "")
+        > (receipt.get("child_updated_at") or "")
+    ):
+        return
+    if child_run_id:
+        if call["child_run_id"] not in ("", child_run_id):
+            raise XiaoxBindingError("call_conflict", "调用已绑定另一业务任务")
+        call["child_run_id"] = child_run_id
+        call["state"] = "submitted"
+    if receipt is not None:
+        call["receipt"] = copy.deepcopy(receipt)
+        call["state"] = str(receipt.get("status") or "unknown")
+        amount = receipt.get("ai_cost_units_total", 0)
+        if type(amount) is not int or amount < 0:
+            raise XiaoxBindingError("evidence_mismatch", "业务任务计费回执无效")
+        delta = max(amount - int(call.get("accounted_cost_units") or 0), 0)
+        reserve = int(call.get("reservation_units") or 0)
+        release = min(reserve, delta)
+        if call["state"] in {"completed", "failed", "cancelled", "rejected", "blocked"}:
+            release = reserve
+            call["reservation_state"] = "settled"
+        call["reservation_units"] = reserve - release
+        call["accounted_cost_units"] = max(amount, int(call.get("accounted_cost_units") or 0))
+        run.metadata["reserved_cost_units"] = max(
+            int(run.metadata.get("reserved_cost_units") or 0) - release, 0
+        )
+        run.metadata["ai_cost_units_total"] = (
+            int(run.metadata.get("ai_cost_units_total") or 0) + delta
+        )
+        from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
+
+        refresh_ai_budget_metadata(run)
+        if call["state"] == "unknown":
+            run.metadata["non_retryable"] = True
+            run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
+    aliases = observed_aliases
+    if aliases is None:
+        aliases = [
+            key
+            for key, row in metadata["calls"].items()
+            if row["child_task_id"] == call["child_task_id"]
+        ]
+    for key in aliases:
+        if key != call_id:
+            metadata["calls"][key] = copy.deepcopy(call)
+    if observed_aliases is None:
+        fold_runtime_time(store.repository, run, metadata)

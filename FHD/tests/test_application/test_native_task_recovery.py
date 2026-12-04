@@ -75,12 +75,12 @@ class _ExitingCheckpointExecutor(AgentToolExecutor):
         return result
 
 
-def _run(actor, *, status="queued", completed_write=False):
+def _run(actor, *, status="queued", completed_write=False, with_id=True):
     first = WorkflowNode(
         node_id="first",
         tool_id="business_db",
         action="read",
-        params={"entity": "customers", "id": 1},
+        params={"entity": "customers", "id": 1} if with_id else {"entity": "customers"},
         risk="low",
         idempotent=True,
     )
@@ -105,7 +105,7 @@ def _run(actor, *, status="queued", completed_write=False):
                 node_id="second",
                 tool_id="business_db",
                 action="read",
-                params={"entity": "customers", "id": 2},
+                params={"entity": "customers", "id": 2} if with_id else {"entity": "customers"},
                 risk="low",
                 idempotent=True,
                 depends_on=["first"],
@@ -217,7 +217,7 @@ def test_real_executor_resumes_crashed_read_claim_under_replacement_queue_lease(
     from app.db.models.purchase_unit import PurchaseUnit
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     with actor.factory.begin() as db:
         db.add_all(
             PurchaseUnit(id=index, tenant_id=actor.tenant_id, unit_name=f"customer-{index}")
@@ -311,7 +311,7 @@ def test_read_takeover_fences_live_duplicate_and_stale_worker_completion(
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     repository, queue = _repositories(actor)
     run = repository.save(_run(actor))
     queue.enqueue(run)
@@ -368,9 +368,13 @@ def test_process_exit_real_startup_resumes_native_checkpoint_without_repeating_r
     desktop,
     crash_at,
 ):
-    actor = trusted_actor(role="admin")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(
+        role="admin", permissions=["customer.view", "product.view", "business_db.read"]
+    )
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
     repository, queue = _repositories(actor)
-    run = repository.save(_run(actor))
+    run = repository.save(_run(actor, with_id=False))
     queue.enqueue(run)
     path = os.environ["DATABASE_URL"].removeprefix("sqlite:///")
     with sqlite3.connect(path) as db:
@@ -381,11 +385,13 @@ import os, sqlite3, sys, time
 from types import SimpleNamespace
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+import app.application.customer_app_service as _customer_app_service
 from app.application.agent_orchestrator import AgentOrchestrator, SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator import task_dispatcher
 from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
 from app.application.agent_orchestrator.task_execution_sql_repository import SQLAlchemyTaskExecutionRepository
 factory = sessionmaker(bind=create_engine(os.environ["DATABASE_URL"]))
+_customer_app_service.get_customers_session = factory
 repo = SQLAlchemyAgentRunRepository(session_factory=factory)
 queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
 def execute(step, *, runtime_context):
@@ -393,7 +399,8 @@ def execute(step, *, runtime_context):
         os._exit(23)
     with sqlite3.connect(sys.argv[1]) as db:
         db.execute("INSERT INTO recovery_effects VALUES (?,?)", (step.node_id, runtime_context["idempotency_key"]))
-    return {"success": True, "data": [{"id": 1}]}
+    raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+    return {"success": True, "data": [], "total": 0, "raw": raw}
 def orchestrator(repository):
     service = AgentOrchestrator(repository=repository, tool_executor=SimpleNamespace(execute=execute))
     if sys.argv[2] == "receipt":
@@ -428,6 +435,7 @@ raise SystemExit(99)
     assert child.returncode == 23, (child.stdout.decode(), child.stderr.decode())
     interrupted = repository.get(run.run_id)
     receipt = copy.deepcopy(interrupted.steps[0].to_dict())
+    original_call = copy.deepcopy(interrupted.tool_calls[0].to_dict())
     assert receipt["status"] == "completed"
     assert interrupted.steps[1].status == ("running" if crash_at == "next_tool" else "pending")
     checkpoint_thread = interrupted.metadata["checkpoint"]["thread_id"]
@@ -452,10 +460,51 @@ raise SystemExit(99)
                 "INSERT INTO recovery_effects VALUES (?,?)",
                 (step.node_id, runtime_context["idempotency_key"]),
             )
-        return {"success": True, "data": [{"id": 2}]}
+        raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+        return {"success": True, "data": [], "total": 0, "raw": raw}
 
     stored = _finish_with_startup(monkeypatch, repository, queue, execute, run.run_id)
-    assert stored.steps[0].to_dict() == receipt
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.observation_contract import (
+        reconcile_pending_observations,
+    )
+
+    # The original execution stays byte-for-byte intact. Observation recovery
+    # may append its separate projection; validate that append before comparing.
+    reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    reconcile_pending_observations(repository=reopened)
+    stored = reopened.get(run.run_id)
+    preserved = stored.steps[0].to_dict()
+    observations = preserved["observations"]
+    assert observations[: len(receipt["observations"])] == receipt["observations"]
+    contract = original_call["metadata"]["verification_contract"]
+    assert contract["input_sha256"] == canonical_hash(original_call["params"])
+    for observation in observations[len(receipt["observations"]) :]:
+        assert (observation["run_id"], observation["task_id"], observation["source"]) == (
+            run.run_id,
+            run.metadata["task_context"]["task_id"],
+            "tool",
+        )
+        assert observation["source_id"].split(":", 1)[0] == original_call["call_id"]
+        assert {
+            "kind": "tool_receipt",
+            "run_id": run.run_id,
+            "call_id": original_call["call_id"],
+            "content_sha256": canonical_hash(original_call["output"]),
+            "contract_sha256": contract["contract_sha256"],
+        } in observation["evidence_refs"]
+    assert len({row["observation_id"] for row in observations}) == len(observations)
+    preserved["observations"] = receipt["observations"]
+    assert preserved == receipt
+    retained_call = stored.tool_calls[0].to_dict()
+    # Only the observation ACK may be cleared; the full verification report,
+    # cost, input/output, status and all original call fields remain unchanged.
+    assert "observation_pending" not in retained_call["metadata"]
+    original_call["metadata"].pop("observation_pending", None)
+    assert retained_call == original_call
+    snapshot = stored.to_dict()
+    assert reconcile_pending_observations(repository=reopened)["recovered"] == 0
+    assert reopened.get(run.run_id).to_dict() == snapshot
     assert [step.step_id for step in stored.steps] == [step.step_id for step in run.steps]
     assert stored.metadata["checkpoint"]["thread_id"] == checkpoint_thread
     with sqlite3.connect(path) as db:
@@ -485,7 +534,7 @@ def test_restart_preserves_exact_queued_approval_before_first_write(
     from app.infrastructure.tenant_scope import tenant_scope
 
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     repository, queue = _repositories(actor)
     node = WorkflowNode(
         "import",
@@ -726,13 +775,27 @@ def _business_snapshot(facts, runs):
     for run in runs:
         original = facts.repository.get(run.run_id).to_dict()
         original.pop("updated_at", None)
-        for key in ("recovery_learning", "verification_recovery", "verification_queue_state"):
+        # Observation recovery appends its own read-only projection; the
+        # business receipt and step state are what this snapshot guards.
+        for step in original.get("steps") or []:
+            step.pop("observations", None)
+        for call in original.get("tool_calls") or []:
+            (call.get("metadata") or {}).pop("observation_pending", None)
+        for key in (
+            "recovery_learning",
+            "verification_recovery",
+            "verification_queue_state",
+            "observation_recovery_pending",
+            "observation_count",
+            "observation_recovery",
+        ):
             original["metadata"].pop(key, None)
         original["events"] = [
             event
             for event in original["events"]
             if event["event_type"]
             not in {"recovery.strategy_promoted", "recovery.strategy_withdrawn"}
+            and not event["event_type"].startswith("observation.")
         ]
         rows = _business_rows(facts, run) if run.run_id in facts.databases else None
         snapshots[run.run_id] = (original, rows)
@@ -747,9 +810,11 @@ def _restart_outcomes(facts):
     )
     try:
         dispatcher._recover_outcomes()
-        assert dispatcher._outcome_worker is not None
-        dispatcher._outcome_worker.join(timeout=10)
-        assert not dispatcher._outcome_worker.is_alive()
+        workers = [item.thread for item in dispatcher._outcome_workers.values()]
+        assert workers and all(thread is not None for thread in workers)
+        for thread in workers:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
     finally:
         dispatcher.stop(timeout=5)
 

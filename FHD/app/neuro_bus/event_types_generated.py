@@ -60,8 +60,11 @@ class MemoryEvents:
 
 class ObservationEvents:
     OBSERVATION_RECORDED = "observation.recorded"
+    OBSERVATION_DEFERRED = "observation.deferred"
 
 class OrchestrationEvents:
+    DECOMPOSITION_QUALITY_RECORDED = "decomposition.quality.recorded"
+    DECOMPOSITION_EXPERIENCE_RECALLED = "decomposition.experience.recalled"
     APPROVAL_RESUME_PLAN_REJECTED = "approval.resume_plan_rejected"
     APPROVAL_RESUME_PROOF_MISSING = "approval.resume_proof_missing"
     APPROVAL_SCOPE_CHANGED = "approval.scope_changed"
@@ -105,6 +108,10 @@ class RunEvents:
     RUN_CANCELLED = "run.cancelled"
 
 class RuntimeEvents:
+    RUNTIME_REPLANNING_LOCAL_OBSERVED = "runtime.replanning.local_observed"
+    RUNTIME_GOAL_INVENTORY_STARTED = "runtime.goal.inventory.started"
+    RUNTIME_GOAL_INVENTORY_FROZEN = "runtime.goal.inventory.frozen"
+    RUNTIME_GOAL_INVENTORY_RECOVERED = "runtime.goal.inventory.recovered"
     RUNTIME_INPUT_ANSWERED = "runtime.input_answered"
     RUNTIME_CODEX_STARTED = "runtime.codex.started"
     RUNTIME_CODEX_FINISHED = "runtime.codex.finished"
@@ -264,6 +271,9 @@ class WorkOrderEvents:
 
 class HttpBridgeEvents:
     ENTERPRISE_ENTITY_CHANGED = "enterprise.entity_changed"
+    OBSERVATION_FILE_CHANGED = "observation.file_changed"
+    OBSERVATION_SOURCE_AUTHORIZED = "observation.source_authorized"
+    LEARNING_ROUTING_FEEDBACK_V1 = "learning.routing_feedback.v1"
     HTTP_REQUEST_STARTED = "http.request.started"
     HTTP_REQUEST_COMPLETED = "http.request.completed"
     HTTP_REQUEST_FAILED = "http.request.failed"
@@ -320,6 +330,8 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset({
     "customer.updated",
     "dataset.ingest_failed",
     "dataset.ingested",
+    "decomposition.experience.recalled",
+    "decomposition.quality.recorded",
     "enterprise.entity_changed",
     "enterprise.outcome_observed",
     "enterprise.outcome_recorded",
@@ -332,6 +344,7 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset({
     "inventory.stock_in",
     "inventory.stock_out",
     "inventory.transfer",
+    "learning.routing_feedback.v1",
     "llm.completed",
     "llm.failed",
     "material.created",
@@ -342,7 +355,10 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset({
     "material.updated",
     "memory.failed",
     "memory.recalled",
+    "observation.deferred",
+    "observation.file_changed",
     "observation.recorded",
+    "observation.source_authorized",
     "ocr.batch_completed",
     "ocr.result_validated",
     "ocr.task_completed",
@@ -396,7 +412,11 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset({
     "run.resumed",
     "runtime.codex.finished",
     "runtime.codex.started",
+    "runtime.goal.inventory.frozen",
+    "runtime.goal.inventory.recovered",
+    "runtime.goal.inventory.started",
     "runtime.input_answered",
+    "runtime.replanning.local_observed",
     "shipment.cancelled",
     "shipment.created",
     "shipment.deleted",
@@ -477,12 +497,15 @@ AGENT_RUN_EVENT_TYPES: frozenset[str] = frozenset({
     "budget.exceeded",
     "dataset.ingest_failed",
     "dataset.ingested",
+    "decomposition.experience.recalled",
+    "decomposition.quality.recorded",
     "enterprise.outcome_observed",
     "enterprise.outcome_recorded",
     "llm.completed",
     "llm.failed",
     "memory.failed",
     "memory.recalled",
+    "observation.deferred",
     "observation.recorded",
     "planner.blocked",
     "planner.completed",
@@ -504,7 +527,11 @@ AGENT_RUN_EVENT_TYPES: frozenset[str] = frozenset({
     "run.resumed",
     "runtime.codex.finished",
     "runtime.codex.started",
+    "runtime.goal.inventory.frozen",
+    "runtime.goal.inventory.recovered",
+    "runtime.goal.inventory.started",
     "runtime.input_answered",
+    "runtime.replanning.local_observed",
     "step.approved",
     "step.auto_approved",
     "step.blocked",
@@ -552,9 +579,9 @@ TERMINAL_AGENT_RUN_EVENT_TYPES: frozenset[str] = frozenset({
     "run.failed",
 })
 
-EventType = Literal["ai.context_updated", "ai.conversation_ended", "ai.conversation_started", "ai.feedback_received", "ai.intent_recognized", "ai.response_generated", "approval.authorization_mismatch", "approval.rejected", "approval.resume_plan_rejected", "approval.resume_proof_missing", "approval.scope_changed", "approval.timed_out", "artifact.attached", "audit.note", "auth.login_failed", "auth.password_changed", "auth.permission_granted", "auth.permission_revoked", "auth.token_refreshed", "auth.user_login", "auth.user_logout", "auth.user_registered", "billing.debit_failed", "billing.debited", "billing.insufficient_balance", "billing.record_failed", "billing.recorded", "billing.refund_failed", "billing.refund_pending", "billing.refund_recorded", "billing.refunded", "browser.blocked", "browser.decision_recorded", "browser.node_appended", "browser.text_verified", "budget.exceeded", "conversation.assigned", "conversation.created", "conversation.ended", "conversation.exported", "conversation.message_added", "conversation.tagged", "customer.credit_limit_changed", "customer.deactivated", "customer.preference_updated", "customer.purchase_unit_bound", "customer.registered", "customer.updated", "dataset.ingest_failed", "dataset.ingested", "enterprise.entity_changed", "enterprise.outcome_observed", "enterprise.outcome_recorded", "http.request.completed", "http.request.failed", "http.request.started", "inventory.check_completed", "inventory.low_stock_alert", "inventory.stock_changed", "inventory.stock_in", "inventory.stock_out", "inventory.transfer", "llm.completed", "llm.failed", "material.created", "material.low_stock_alert", "material.stock_in", "material.stock_out", "material.supplier_changed", "material.updated", "memory.failed", "memory.recalled", "observation.recorded", "ocr.batch_completed", "ocr.result_validated", "ocr.task_completed", "ocr.task_failed", "ocr.task_started", "ocr.task_submitted", "order.cancelled", "order.fulfilled", "order.item_updated", "order.paid", "order.payment_failed", "order.refunded", "order.shipped", "order.status_changed", "order.submitted", "payment.completed", "payment.created", "payment.failed", "payment.method_changed", "payment.notification_sent", "payment.refunded", "planner.blocked", "planner.completed", "planner.started", "print.job_completed", "print.job_failed", "print.job_started", "print.job_submitted", "print.label_requested", "print.printer_status_changed", "product.cache_invalidated", "product.created", "product.deleted", "product.imported", "product.price_changed", "product.updated", "rag.failed", "rag.retrieved", "run.ambiguous_target_paused", "run.cancelled", "run.clarification_resumed", "run.completed", "run.continuation_queued", "run.continue_ignored", "run.created", "run.failed", "run.idempotency_conflict", "run.observation_interrupted", "run.observed", "run.paused", "run.resumed", "runtime.codex.finished", "runtime.codex.started", "runtime.input_answered", "shipment.cancelled", "shipment.created", "shipment.deleted", "shipment.exported", "shipment.inventory_deducted", "shipment.item_added", "shipment.printed", "step.approved", "step.auto_approved", "step.blocked", "step.clarification_answered", "step.clarification_required", "step.llm_repair_failed", "step.llm_repair_requested", "step.plan_confirmation_answered", "step.repair_applied", "step.repair_rejected", "step.retry_scheduled", "step.skipped", "step.waiting_user", "task.approval_required", "task.child_run_attached", "task.dispatched", "task.queued", "task.recovery_blocked", "task.session_renewed", "task.worker_failed", "task.worker_recovered", "tool.completed", "tool.failed", "tool.permission_denied", "tool.receipt_observed", "tool.started", "verification.rechecked", "verification.recovery_parked", "wechat.contact_added", "wechat.contact_updated", "wechat.login_status_changed", "wechat.message_received", "wechat.message_sent", "wechat.task_completed", "wechat.task_created", "work_order.transition", "workflow.concrete_params_rejected", "workflow.conversation_rejected", "workflow.graph_rejected", "workflow.plan_audit_rejected", "workflow.plan_audited", "workflow.plan_node_updated", "workflow.plan_policy_normalized", "workflow.plan_policy_rejected", "workflow.plan_reference_resolved", "workflow.resume_params_rejected"]
+EventType = Literal["ai.context_updated", "ai.conversation_ended", "ai.conversation_started", "ai.feedback_received", "ai.intent_recognized", "ai.response_generated", "approval.authorization_mismatch", "approval.rejected", "approval.resume_plan_rejected", "approval.resume_proof_missing", "approval.scope_changed", "approval.timed_out", "artifact.attached", "audit.note", "auth.login_failed", "auth.password_changed", "auth.permission_granted", "auth.permission_revoked", "auth.token_refreshed", "auth.user_login", "auth.user_logout", "auth.user_registered", "billing.debit_failed", "billing.debited", "billing.insufficient_balance", "billing.record_failed", "billing.recorded", "billing.refund_failed", "billing.refund_pending", "billing.refund_recorded", "billing.refunded", "browser.blocked", "browser.decision_recorded", "browser.node_appended", "browser.text_verified", "budget.exceeded", "conversation.assigned", "conversation.created", "conversation.ended", "conversation.exported", "conversation.message_added", "conversation.tagged", "customer.credit_limit_changed", "customer.deactivated", "customer.preference_updated", "customer.purchase_unit_bound", "customer.registered", "customer.updated", "dataset.ingest_failed", "dataset.ingested", "decomposition.experience.recalled", "decomposition.quality.recorded", "enterprise.entity_changed", "enterprise.outcome_observed", "enterprise.outcome_recorded", "http.request.completed", "http.request.failed", "http.request.started", "inventory.check_completed", "inventory.low_stock_alert", "inventory.stock_changed", "inventory.stock_in", "inventory.stock_out", "inventory.transfer", "learning.routing_feedback.v1", "llm.completed", "llm.failed", "material.created", "material.low_stock_alert", "material.stock_in", "material.stock_out", "material.supplier_changed", "material.updated", "memory.failed", "memory.recalled", "observation.deferred", "observation.file_changed", "observation.recorded", "observation.source_authorized", "ocr.batch_completed", "ocr.result_validated", "ocr.task_completed", "ocr.task_failed", "ocr.task_started", "ocr.task_submitted", "order.cancelled", "order.fulfilled", "order.item_updated", "order.paid", "order.payment_failed", "order.refunded", "order.shipped", "order.status_changed", "order.submitted", "payment.completed", "payment.created", "payment.failed", "payment.method_changed", "payment.notification_sent", "payment.refunded", "planner.blocked", "planner.completed", "planner.started", "print.job_completed", "print.job_failed", "print.job_started", "print.job_submitted", "print.label_requested", "print.printer_status_changed", "product.cache_invalidated", "product.created", "product.deleted", "product.imported", "product.price_changed", "product.updated", "rag.failed", "rag.retrieved", "run.ambiguous_target_paused", "run.cancelled", "run.clarification_resumed", "run.completed", "run.continuation_queued", "run.continue_ignored", "run.created", "run.failed", "run.idempotency_conflict", "run.observation_interrupted", "run.observed", "run.paused", "run.resumed", "runtime.codex.finished", "runtime.codex.started", "runtime.goal.inventory.frozen", "runtime.goal.inventory.recovered", "runtime.goal.inventory.started", "runtime.input_answered", "runtime.replanning.local_observed", "shipment.cancelled", "shipment.created", "shipment.deleted", "shipment.exported", "shipment.inventory_deducted", "shipment.item_added", "shipment.printed", "step.approved", "step.auto_approved", "step.blocked", "step.clarification_answered", "step.clarification_required", "step.llm_repair_failed", "step.llm_repair_requested", "step.plan_confirmation_answered", "step.repair_applied", "step.repair_rejected", "step.retry_scheduled", "step.skipped", "step.waiting_user", "task.approval_required", "task.child_run_attached", "task.dispatched", "task.queued", "task.recovery_blocked", "task.session_renewed", "task.worker_failed", "task.worker_recovered", "tool.completed", "tool.failed", "tool.permission_denied", "tool.receipt_observed", "tool.started", "verification.rechecked", "verification.recovery_parked", "wechat.contact_added", "wechat.contact_updated", "wechat.login_status_changed", "wechat.message_received", "wechat.message_sent", "wechat.task_completed", "wechat.task_created", "work_order.transition", "workflow.concrete_params_rejected", "workflow.conversation_rejected", "workflow.graph_rejected", "workflow.plan_audit_rejected", "workflow.plan_audited", "workflow.plan_node_updated", "workflow.plan_policy_normalized", "workflow.plan_policy_rejected", "workflow.plan_reference_resolved", "workflow.resume_params_rejected"]
 
-AgentRunEventType = Literal["approval.authorization_mismatch", "approval.rejected", "approval.resume_plan_rejected", "approval.resume_proof_missing", "approval.scope_changed", "approval.timed_out", "artifact.attached", "audit.note", "billing.debit_failed", "billing.debited", "billing.insufficient_balance", "billing.record_failed", "billing.recorded", "billing.refund_failed", "billing.refund_pending", "billing.refund_recorded", "billing.refunded", "browser.blocked", "browser.decision_recorded", "browser.node_appended", "browser.text_verified", "budget.exceeded", "dataset.ingest_failed", "dataset.ingested", "enterprise.outcome_observed", "enterprise.outcome_recorded", "llm.completed", "llm.failed", "memory.failed", "memory.recalled", "observation.recorded", "planner.blocked", "planner.completed", "planner.started", "rag.failed", "rag.retrieved", "run.ambiguous_target_paused", "run.cancelled", "run.clarification_resumed", "run.completed", "run.continuation_queued", "run.continue_ignored", "run.created", "run.failed", "run.idempotency_conflict", "run.observation_interrupted", "run.observed", "run.paused", "run.resumed", "runtime.codex.finished", "runtime.codex.started", "runtime.input_answered", "step.approved", "step.auto_approved", "step.blocked", "step.clarification_answered", "step.clarification_required", "step.llm_repair_failed", "step.llm_repair_requested", "step.plan_confirmation_answered", "step.repair_applied", "step.repair_rejected", "step.retry_scheduled", "step.skipped", "step.waiting_user", "task.approval_required", "task.child_run_attached", "task.dispatched", "task.queued", "task.recovery_blocked", "task.session_renewed", "task.worker_failed", "task.worker_recovered", "tool.completed", "tool.failed", "tool.permission_denied", "tool.receipt_observed", "tool.started", "verification.rechecked", "verification.recovery_parked", "workflow.concrete_params_rejected", "workflow.conversation_rejected", "workflow.graph_rejected", "workflow.plan_audit_rejected", "workflow.plan_audited", "workflow.plan_node_updated", "workflow.plan_policy_normalized", "workflow.plan_policy_rejected", "workflow.plan_reference_resolved", "workflow.resume_params_rejected"]
+AgentRunEventType = Literal["approval.authorization_mismatch", "approval.rejected", "approval.resume_plan_rejected", "approval.resume_proof_missing", "approval.scope_changed", "approval.timed_out", "artifact.attached", "audit.note", "billing.debit_failed", "billing.debited", "billing.insufficient_balance", "billing.record_failed", "billing.recorded", "billing.refund_failed", "billing.refund_pending", "billing.refund_recorded", "billing.refunded", "browser.blocked", "browser.decision_recorded", "browser.node_appended", "browser.text_verified", "budget.exceeded", "dataset.ingest_failed", "dataset.ingested", "decomposition.experience.recalled", "decomposition.quality.recorded", "enterprise.outcome_observed", "enterprise.outcome_recorded", "llm.completed", "llm.failed", "memory.failed", "memory.recalled", "observation.deferred", "observation.recorded", "planner.blocked", "planner.completed", "planner.started", "rag.failed", "rag.retrieved", "run.ambiguous_target_paused", "run.cancelled", "run.clarification_resumed", "run.completed", "run.continuation_queued", "run.continue_ignored", "run.created", "run.failed", "run.idempotency_conflict", "run.observation_interrupted", "run.observed", "run.paused", "run.resumed", "runtime.codex.finished", "runtime.codex.started", "runtime.goal.inventory.frozen", "runtime.goal.inventory.recovered", "runtime.goal.inventory.started", "runtime.input_answered", "runtime.replanning.local_observed", "step.approved", "step.auto_approved", "step.blocked", "step.clarification_answered", "step.clarification_required", "step.llm_repair_failed", "step.llm_repair_requested", "step.plan_confirmation_answered", "step.repair_applied", "step.repair_rejected", "step.retry_scheduled", "step.skipped", "step.waiting_user", "task.approval_required", "task.child_run_attached", "task.dispatched", "task.queued", "task.recovery_blocked", "task.session_renewed", "task.worker_failed", "task.worker_recovered", "tool.completed", "tool.failed", "tool.permission_denied", "tool.receipt_observed", "tool.started", "verification.rechecked", "verification.recovery_parked", "workflow.concrete_params_rejected", "workflow.conversation_rejected", "workflow.graph_rejected", "workflow.plan_audit_rejected", "workflow.plan_audited", "workflow.plan_node_updated", "workflow.plan_policy_normalized", "workflow.plan_policy_rejected", "workflow.plan_reference_resolved", "workflow.resume_params_rejected"]
 
 def is_known_event_type(s: str) -> bool:
     """Return True if s is a registered event type across all three streams."""

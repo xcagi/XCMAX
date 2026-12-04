@@ -1,4 +1,4 @@
-// CI SSOT: generated from FHD/config/duty_roster.json + mods/_employees/*/manifest.json — DO NOT EDIT BY HAND
+// CI SSOT: generated from FHD/config/duty_roster.json + FHD/{mods,mods_admin}/_employees/*/manifest.json — DO NOT EDIT BY HAND
 
 import '../models/conversation.dart';
 

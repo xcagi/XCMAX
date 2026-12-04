@@ -68,6 +68,7 @@ def render(source: str, *, root: str, port: int, data_root: str) -> str:
         "DATABASE_PATH": str(isolated_data),
         "UPLOAD_FOLDER": str(isolated_data / "uploads"),
         "XCAGI_MODS_ROOT": str(root_path / "mods"),
+        "XCAGI_ADMIN_MODS_ROOT": str(root_path / "mods_admin"),
         "WORKSPACE_ROOT": str(root_path),
         "XCMAX_MONOREPO_ROOT": str(root_path),
     }

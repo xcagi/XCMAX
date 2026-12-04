@@ -149,12 +149,25 @@ def _log_ai_capability_status() -> None:
 async def lifespan(app: FastAPI):
     """Drain telemetry when the application lifespan exits, even after cleanup failure."""
     try:
+        from app.infrastructure.llm.genai_telemetry import trace_enabled
+        from app.infrastructure.llm.trace_store import get_trace_store
+
+        if trace_enabled():
+            try:
+                get_trace_store()
+            except RECOVERABLE_ERRORS:
+                logger.warning("local telemetry startup unavailable", exc_info=True)
         async with _application_lifespan(app):
             yield
     finally:
         trace_store = sys.modules.get("app.infrastructure.llm.trace_store")
         if trace_store is not None:
-            await asyncio.to_thread(trace_store.reset_trace_store)
+            try:
+                await asyncio.to_thread(trace_store.reset_trace_store)
+            except BOUNDARY_ERRORS as exc:
+                # Optional exporter shutdown must not replace the application's
+                # original cleanup error or reclassify committed business work.
+                logger.warning("telemetry shutdown unavailable (%s)", type(exc).__name__)
 
 
 @asynccontextmanager

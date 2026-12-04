@@ -349,6 +349,118 @@ def test_mixed_handlers_are_rejected_before_native_cognition(employee, runtime_b
     assert runtime_boundary == []
 
 
+@pytest.mark.parametrize("handlers", [["agent"], ["direct_python"], ["llm_md"]])
+@pytest.mark.parametrize(
+    "context,handler",
+    [
+        ({"invoke_mode": "interactive_chat", "source": "mobile_im"}, "interactive_chat"),
+        ({"employee_collaboration_run": True}, "collaboration_context"),
+    ],
+)
+def test_employee_conversation_uses_the_core_without_granting_tools(
+    employee, runtime_boundary, monkeypatch, tmp_path, handlers, context, handler
+):
+    from app.application.employee_runtime.agent import restore_xiaox_employee_gate
+
+    actor, config = employee
+    config["actions"]["handlers"] = handlers
+    forbidden = Mock(side_effect=AssertionError("A reply must not dispatch employee actions"))
+    monkeypatch.setattr(executor, "_actions_fhd", forbidden)
+    result = actor.run(
+        "explain this task",
+        {"handler": "specialized", "file_path": "input.xlsx"},
+        workspace_root=str(tmp_path),
+        runtime_context={**context, "turn_id": "original-chat-turn"},
+    )
+    assert result["success"] is True
+    assert result["result"]["outputs"][0]["handler"] == handler
+    assert result["result"]["outputs"][0]["runtime"] == "xiaox"
+    assert len(runtime_boundary) == 1
+    submitted = runtime_boundary[0]
+    assert submitted["completion_mode"] == "reply"
+    assert submitted["allowed_actions"] == []
+    assert submitted["runtime_context"]["turn_id"] == "original-chat-turn"
+    assert "clerk role" in submitted["system_prompt"]
+    assert "trusted memory context" in submitted["system_prompt"]
+    actions, gate = restore_xiaox_employee_gate("clerk", submitted["runtime_context"])
+    assert actions == []
+    assert gate("excel_analysis", "read", {"file_path": "input.xlsx"})["ok"] is False
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("handlers", [["echo"], ["llm_md"]])
+def test_text_only_employee_handlers_delegate_to_the_same_runtime(
+    employee, runtime_boundary, handlers
+):
+    actor, config = employee
+    config["actions"]["handlers"] = handlers
+    result = actor.run("give advice", runtime_context={"turn_id": "text-only-turn"})
+    assert result["success"] is True
+    assert len(runtime_boundary) == 1
+    assert runtime_boundary[0]["completion_mode"] == "reply"
+    assert runtime_boundary[0]["allowed_actions"] == []
+
+
+@pytest.mark.parametrize("state", ["failed", "waiting_user", "unknown"])
+def test_employee_reply_preserves_core_failure_and_original_run(
+    employee, runtime_boundary, monkeypatch, state
+):
+    actor, _ = employee
+    receipt = {
+        "handler": "agent",
+        "runtime": "xiaox",
+        "ok": False,
+        "run_id": "original-reply-run",
+        "task_id": "original-task",
+        "output": "",
+        "exit_status": state,
+        "error_code": "core_error",
+        "error": "original core failure",
+        "retryable": False,
+        "business_completed": False,
+    }
+    if state == "waiting_user":
+        receipt["needs_user_input"] = True
+    if state == "unknown":
+        receipt["reconciliation_required"] = True
+    monkeypatch.setattr(gateway, "run_runtime_task", lambda **kwargs: deepcopy(receipt))
+    result = actor.run(
+        "give advice",
+        runtime_context={
+            "invoke_mode": "interactive_chat",
+            "source": "mobile_im",
+            "turn_id": "reply-turn",
+        },
+    )
+    assert result["success"] is False
+    output = result["result"]["outputs"][0]
+    assert {key: output[key] for key in receipt if key != "handler"} == {
+        key: value for key, value in receipt.items() if key != "handler"
+    }
+    if state != "failed":
+        assert result["agent_run_id"] == "original-reply-run"
+        assert result["execution_state"] == (
+            "waiting_input" if state == "waiting_user" else "unknown"
+        )
+
+
+def test_agent_payload_cannot_select_a_native_specialized_dispatch(
+    employee, runtime_boundary, monkeypatch
+):
+    actor, _ = employee
+    forbidden = Mock(side_effect=AssertionError("Agent tools must use canonical execution"))
+    monkeypatch.setattr(executor, "handle_specialized", forbidden)
+    result = actor.run(
+        "perform the task",
+        {"handler": "specialized", "tool": "unregistered"},
+        runtime_context={"turn_id": "specialized-spoof"},
+    )
+    assert result["success"] is True
+    assert len(runtime_boundary) == 1
+    assert runtime_boundary[0]["completion_mode"] == "auto"
+    forbidden.assert_not_called()
+
+
 def test_http_resume_can_restore_the_original_employee_gate(employee, runtime_boundary, tmp_path):
     from app.application.employee_runtime.agent import restore_xiaox_employee_gate
 
@@ -558,6 +670,7 @@ def test_employee_document_write_uses_one_durable_child_approval(
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from app.infrastructure.xiaox.tools import XiaoxToolBridge
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
@@ -595,6 +708,11 @@ def test_employee_document_write_uses_one_durable_child_approval(
     )
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    requirements = [{"source": "生成合同", "kind": "write"}]
+    objective = contract["scope"]["constraints"].get("objective")
+    if isinstance(objective, str) and objective.strip():
+        requirements.append({"source_id": "objective", "source": objective, "kind": "write"})
+    freeze_inventory(parent, requirements)
     repository = SQLAlchemyAgentRunRepository(session_factory=principal.factory)
     repository.save(parent)
     store = XiaoxBindingStore(repository)

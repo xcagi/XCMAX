@@ -11,24 +11,32 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.application.admin_control import employee_run
+from app.application.admin_control.employee_run import EmployeeRunner
 from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
+from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.employee_runtime import run_ledger
 from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from app.db.models.employee_run_log import EmployeeRunLog
-from app.fastapi_routes.admin_control import employee_run
 from app.fastapi_routes.admin_control.employee_backend import (
     CanonicalEmployeeBackend,
     employee_identity,
 )
 from app.fastapi_routes.admin_control.employee_execution import EmployeeExecution
-from app.fastapi_routes.admin_control.employee_run import EmployeeRunner
 from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 @pytest.fixture
 def admin_employee(monkeypatch, trusted_actor):
+    from collections import OrderedDict
+
+    from app.utils.resilience import rate_limiter
+
+    # Each case owns a new database but reuses tenant 7. Keep tool health local
+    # to that case; repeated requests still share its original circuit state.
+    monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
     actor = trusted_actor(user_id=17, role="admin")
     factory = actor.factory
     repository = SQLAlchemyAgentRunRepository(session_factory=factory)
@@ -204,6 +212,8 @@ def test_concurrent_admin_requests_execute_once_and_reopen_original_receipt(
     assert isinstance(read["employee_run_id"], int)
     assert read["agent_run_id"] == responses[0].json()["run_id"]
     original = entry.repository.get(read["run_id"])
+    assert read["state_dimensions"] == run_state_dimensions(original)
+    assert read["state_dimensions"]["delivery_status"] != "delivered"
     assert original.metadata["execution_authorization_scope"] == authorization_scope_hash(
         original.metadata["runtime_context"]
     )
@@ -422,6 +432,25 @@ def test_admin_request_key_rejects_changed_execution(admin_employee, change):
     assert entry.invocation.call_count == 1
 
 
+def test_admin_dimensions_ignore_unverified_employee_claims(admin_employee):
+    entry = admin_employee
+    entry.state.output["state_dimensions"] = {
+        "execution_status": "completed",
+        "approval_status": "approved",
+        "verification_status": "passed",
+        "delivery_status": "delivered",
+    }
+    with entry.client() as client:
+        response = client.post("/employees/clerk/execute", json=entry.body)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    original = entry.repository.get(body["run_id"])
+    assert body["state_dimensions"] == run_state_dimensions(original)
+    assert body["state_dimensions"]["delivery_status"] != "delivered"
+    assert body["state_dimensions"]["verification_status"] != "passed"
+    entry.invocation.assert_called_once()
+
+
 @pytest.mark.parametrize("change", ["mod_id", "employee_id", "workspace_id", "workspace_root"])
 def test_admin_recovery_rechecks_full_trusted_scope(admin_employee, monkeypatch, change):
     from pathlib import Path
@@ -629,7 +658,6 @@ def test_admin_nested_no_retry_receipt_preserves_original_effect(
         wrapper: {"success": False, "retryable": False, "summary": "original effect retained"},
         **({"retryable": outer_retryable} if outer_retryable is not None else {}),
     }
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         replay = client.post("/employees/clerk/execute", json=entry.body).json()
@@ -650,33 +678,43 @@ def test_admin_nested_no_retry_receipt_preserves_original_effect(
         )
 
 
-def test_admin_safe_retry_still_dispatches_one_effect(admin_employee, monkeypatch):
+@pytest.mark.parametrize("code", ["timeout", "upstream_unavailable", "rate_limited"])
+@pytest.mark.parametrize("retryable", [None, True])
+def test_admin_transient_error_after_effect_does_not_replay(
+    admin_employee, monkeypatch, code, retryable
+):
     from collections import OrderedDict
 
     from app.utils.resilience import rate_limiter
 
     monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
     entry = admin_employee
-    dispatch = entry.invocation.side_effect
-
-    def fail_before_dispatch(*args, **kwargs):
-        if entry.invocation.call_count < 3:
-            return {
-                "success": False,
-                "error_code": "upstream_unavailable",
-                "retryable": True,
-                "execution_status": "not_started",
-            }
-        return dispatch(*args, **kwargs)
-
-    entry.invocation.side_effect = fail_before_dispatch
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
+    # The real SQL effect is committed before the provider returns an error label.
+    # That label cannot establish that the original invocation had no effect.
+    entry.state.output = {
+        "success": False,
+        "error": "provider did not confirm the committed operation",
+        "error_code": code,
+        **({"retryable": retryable} if retryable is not None else {}),
+    }
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         replay = client.post("/employees/clerk/execute", json=entry.body).json()
-    assert first["run_id"] == replay["run_id"]
-    assert first["attempts"] == replay["attempts"] == entry.invocation.call_count == 3
+        read = client.get(
+            "/employees/clerk/runs", params={"idempotency_key": "stable-request"}
+        ).json()
+    assert first["run_id"] == replay["run_id"] == read["run_id"]
     with entry.factory() as db:
+        effects = db.connection().exec_driver_sql("SELECT count(*) FROM admin_employee_effects")
+        assert (effects.scalar(), entry.invocation.call_count, first["attempts"]) == (1, 1, 1)
+    assert first["attempts"] == replay["attempts"] == read["attempts"] == 1
+    assert not first["success"] and not replay["success"] and not read["success"]
+    assert read["retryable"] is False and read["data"]["error_code"] == code
+    with entry.factory() as db:
+        assert db.query(AgentRunRecord).count() == db.query(AgentTaskRecord).count() == 1
+        row = db.query(EmployeeRunLog).one()
+        assert row.status == "failed" and row.attempts == 1
+        assert json.loads(row.output_json) == read["data"]
         assert (
             db.connection().exec_driver_sql("SELECT count(*) FROM admin_employee_effects").scalar()
             == 1
@@ -742,7 +780,7 @@ def test_admin_programming_error_is_logged_without_replaying_original_effect(
     ],
 )
 def test_admin_employee_explicit_no_retry_preserves_original_effect(
-    admin_employee, monkeypatch, code, marker, status
+    admin_employee, code, marker, status
 ):
     entry = admin_employee
     entry.state.output = {
@@ -751,7 +789,6 @@ def test_admin_employee_explicit_no_retry_preserves_original_effect(
         "error_code": code,
         **marker,
     }
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         repeated = client.post("/employees/clerk/execute", json=entry.body).json()
@@ -774,9 +811,7 @@ def test_admin_employee_explicit_no_retry_preserves_original_effect(
 
 
 @pytest.mark.parametrize("code", ["timeout", "upstream_unavailable", "rate_limited"])
-def test_admin_employee_safe_retry_reuses_original_run_without_replaying_effect(
-    admin_employee, monkeypatch, code
-):
+def test_admin_employee_not_started_receipt_does_not_create_an_outer_retry(admin_employee, code):
     entry = admin_employee
     dispatch = entry.invocation.side_effect
 
@@ -792,21 +827,24 @@ def test_admin_employee_safe_retry_reuses_original_run_without_replaying_effect(
         return dispatch(*args, **kwargs)
 
     entry.invocation.side_effect = fail_before_dispatch
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         repeated = client.post("/employees/clerk/execute", json=entry.body).json()
-    assert entry.invocation.call_count == 3
-    assert first["run_id"] == repeated["run_id"]
-    assert first["attempts"] == repeated["attempts"] == 3
-    # A completed local execution remains unverified until independent readback.
-    assert not first["success"] and first["execution_state"] == "unknown"
+        read = client.get(
+            "/employees/clerk/runs", params={"idempotency_key": "stable-request"}
+        ).json()
+    assert entry.invocation.call_count == 1
+    assert first["run_id"] == repeated["run_id"] == read["run_id"]
+    assert first["attempts"] == repeated["attempts"] == read["attempts"] == 1
+    assert not first["success"] and first["execution_state"] == "failed"
+    assert read["retryable"] is False and read["data"]["error_code"] == code
     with entry.factory() as db:
         row = db.query(EmployeeRunLog).one()
-        assert row.status == "success" and row.attempts == 3 and row.verified == 0
+        assert row.status == "failed" and row.attempts == 1 and row.verified == 0
+        assert json.loads(row.output_json) == read["data"]
         assert (
             db.connection().exec_driver_sql("SELECT count(*) FROM admin_employee_effects").scalar()
-            == 1
+            == 0
         )
 
 
@@ -938,7 +976,8 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
             runtime_context=context,
             auto_execute=False,
         )
-        assert child.status == "queued"
+        assert child.status == entry.repository.get(child.run_id).status == "queued"
+        assert child.tool_calls == []
         if outcome == "missing_parent_call":
             with entry.factory.begin() as db:
                 row = db.get(AgentRunRecord, context["parent_run_id"])
@@ -956,11 +995,12 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     entry.invocation.side_effect = delegate
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
-        assert "child_run_id" in first, first
+        assert first.get("child_run_id"), first
         child = entry.repository.get(first["child_run_id"])
         assert first["success"] is False
         if outcome not in {"missing_parent_call", "unknown_io"}:
-            assert first["execution_state"] == "queued"
+            assert first["execution_state"] == "running"
+            assert first["child_receipt"]["execution_state"] == "queued"
             assert entry.repository.get(first["run_id"]).status == "running"
         if outcome == "missing":
             with entry.factory.begin() as db:
@@ -1018,16 +1058,20 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                     approved_step_id="create",
                     runtime_context=context,
                 )
-                assert child.status == "completed", child.to_dict()
-                assert child.tool_calls[-1].metadata["verification"]["accepted"] is True
-                with tenant_scope(7), entry.factory() as db:
-                    rows = db.query(PurchaseUnit).filter_by(tenant_id=7).all()
-                    assert [(row.unit_name, row.tenant_id) for row in rows] == [
-                        ("original delegated customer", 7)
-                    ]
-                if outcome == "changed_business":
-                    with tenant_scope(7), entry.factory.begin() as db:
-                        db.query(PurchaseUnit).filter_by(tenant_id=7).delete()
+                if outcome == "waiting_control":
+                    # 父任务暂停会随冻结合同向子任务传播，子任务不得继续执行新效果。
+                    assert child.status == "blocked", child.to_dict()
+                else:
+                    assert child.status == "completed", child.to_dict()
+                    assert child.tool_calls[-1].metadata["verification"]["accepted"] is True
+                    with tenant_scope(7), entry.factory() as db:
+                        rows = db.query(PurchaseUnit).filter_by(tenant_id=7).all()
+                        assert [(row.unit_name, row.tenant_id) for row in rows] == [
+                            ("original delegated customer", 7)
+                        ]
+                    if outcome == "changed_business":
+                        with tenant_scope(7), entry.factory.begin() as db:
+                            db.query(PurchaseUnit).filter_by(tenant_id=7).delete()
             if outcome == "foreign_parent":
                 child.metadata["runtime_context"]["parent_run_id"] = "unrelated"
             if outcome == "foreign_mod":
@@ -1036,7 +1080,22 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                 child.metadata["runtime_context"]["parent_task_id"] = "unrelated"
             if outcome == "foreign_employee":
                 child.metadata["runtime_context"]["employee_id"] = "unrelated"
-            entry.repository.save(child)
+            if outcome in {
+                "unverified",
+                "foreign_parent",
+                "foreign_mod",
+                "foreign_task",
+                "foreign_employee",
+            }:
+                # Simulate damaged durable data. The real repository correctly
+                # rejects forged frozen identities or completion without proof.
+                with entry.factory.begin() as db:
+                    row = db.get(AgentRunRecord, child.run_id)
+                    row.status = child.status
+                    row.payload_json = json.dumps(child.to_dict())
+                assert entry.repository.get(child.run_id).status == "completed"
+            else:
+                entry.repository.save(child)
         if outcome in {"manual", "interrupted", "extra_effect", "other_child"}:
             parent = entry.repository.get(first["run_id"])
             if outcome == "manual":
@@ -1124,11 +1183,13 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     expected = (
         "completed"
         if outcome == "waiting_completed"
+        else "blocked"
+        if outcome == "waiting_control"
         else "waiting_approval"
         if outcome.startswith("waiting_")
         else outcome
         if outcome in {"completed", "failed"}
-        else "queued"
+        else "running"
         if outcome == "cas_lost"
         else "unknown"
     )
@@ -1142,17 +1203,16 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     parent_state = (
         "waiting_user"
         if expected == "waiting_approval"
-        else "running"
-        if expected == "queued"
         else "blocked"
         if expected == "unknown"
         else expected
     )
     assert parent.status == task.status == parent_state
+    assert read["state_dimensions"] == replay["state_dimensions"] == run_state_dimensions(parent)
     if expected == "waiting_approval":
         assert parent.to_dict() == waiting_parent.to_dict()
         assert task.to_dict() == waiting_task
-    if outcome.startswith("waiting_"):
+    if outcome.startswith("waiting_") and outcome != "waiting_control":
         assert entry.repository.get(child.run_id).to_dict() == child_before
     if outcome == "waiting_completed":
         original_events = {event.event_id for event in waiting_parent.events}
@@ -1193,7 +1253,7 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
 def test_admin_abandoned_admission_becomes_unknown_only_after_original_budget(
     admin_employee, monkeypatch
 ):
-    from app.fastapi_routes.admin_control.employee_run import EmployeeWork
+    from app.application.admin_control.employee_run import EmployeeWork
 
     entry = admin_employee
     work = EmployeeWork(

@@ -4,16 +4,16 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
 
-from app.application.agent_orchestrator.budget import (
-    budget_exceeded_payload,
-    refresh_ai_budget_metadata,
-)
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_usage import RunUsageLedger
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
 from app.application.agent_orchestrator.step_execution import StepExecution
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
+from app.domain.task_lifecycle.budget import (
+    budget_exceeded_payload,
+    refresh_ai_budget_metadata,
+)
 
 
 def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch):
@@ -41,6 +41,7 @@ def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch):
     ]
     run = AgentRun(user_id="1", message="two reads", steps=steps)
     run.metadata["ai_cost_budget_units"] = 1
+    runner.repository.save(run)
     gate = Barrier(2)
 
     def execute(step):

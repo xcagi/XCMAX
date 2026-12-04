@@ -472,6 +472,11 @@ def build_tool_specs_v2() -> dict[tuple[str, str], ToolActionSpecV2]:
                     " file_path 可直接使用当前账号的上传 ID/文件名或同原任务已核验产物 URI；"
                     "宿主按账号、租户和原文件哈希读取。read 返回 has_more 时用 next_offset 继续读取。"
                 )
+            if (str(tool_id), normalized_action) == ("excel_analysis", "read"):
+                description += (
+                    " 多个文件需要同时预览或盘点时，一次传 file_paths（最多 50 个），"
+                    "返回每个文件的行数、列名与样本行；不要逐文件逐个调用。"
+                )
             if (str(tool_id), normalized_action) == ("excel_analysis", "structure"):
                 description += " 返回 sheet_names 工作表名列表及当前表的结构。按各表名传 sheet_name 获取完整工作簿结构。"
             if (str(tool_id), normalized_action) == ("employee", "execute"):
@@ -530,6 +535,7 @@ def build_tool_specs_v2() -> dict[tuple[str, str], ToolActionSpecV2]:
                         "requires_write_approval",
                         "provider_scope",
                         "data_scope",
+                        "result_semantics",
                         "execution_alias",
                     )
                     if key in action_meta

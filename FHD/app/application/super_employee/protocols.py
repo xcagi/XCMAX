@@ -81,8 +81,6 @@ class CliPorts:
 class ConversationPorts:
     data_dir: Callable[[], Path]
     workspace: Callable[[JsonObject], str]
-    git: GitCall
-    is_git_repo: Callable[[str], bool]
     get_session: Callable[[str], JsonObject]
     set_session: Callable[[str, JsonObject], None]
     run_idle: IdleRunner
@@ -127,8 +125,6 @@ class MessageSyncPorts:
     task_reply: Callable[[JsonObject], str]
     fetch_task: Callable[[str], JsonObject | None]
     direct_reply: Callable[[str], str]
-    should_reply: Callable[[str, JsonObject], bool]
-    compose_reply: Callable[[str, JsonObject], tuple[str, str]]
     refresh: Callable[[JsonObject, JsonObject], bool]
     upsert_result: ResultUpdater
     write_rows: Callable[[list[JsonObject]], None]

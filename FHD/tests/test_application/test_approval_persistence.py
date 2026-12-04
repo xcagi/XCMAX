@@ -21,6 +21,7 @@ Covered per the review:
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
@@ -60,18 +61,21 @@ def locking_engine(request, tmp_path):
     url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
     if not url:
         pytest.skip("isolated PostgreSQL test database not configured")
-    schema = "bulk_test_" + uuid.uuid4().hex
-    admin = create_engine(url)
-    with admin.begin() as connection:
-        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
-    try:
-        yield engine
-    finally:
-        engine.dispose()
+    with ExitStack() as resources:
+        schema = "bulk_test_" + uuid.uuid4().hex
+        admin = create_engine(url)
+        resources.callback(admin.dispose)
         with admin.begin() as connection:
-            connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        admin.dispose()
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+
+        def drop_schema():
+            with admin.begin() as connection:
+                connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+        resources.callback(drop_schema)
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+        resources.callback(engine.dispose)
+        yield engine
 
 
 def test_guarded_delete_serializes_concurrent_writes(locking_engine, monkeypatch):
@@ -978,11 +982,19 @@ def test_full_plan_survives_restart_between_two_approvals(
     actor = trusted_actor(
         user_id=41,
         tenant_id=1,
-        permissions=["tool.business_db.read", "customer.view", "product.view"],
+        role="admin",
+        permissions=["business_db.read", "tool.business_db.read", "customer.view", "product.view"],
     )
     # Permission readback, durable snapshots and recreated repositories must
     # use the same test-owned database as the authenticated original actor.
     db = actor.factory
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", db)
+    monkeypatch.setattr(
+        "app.services.get_products_service",
+        lambda: SimpleNamespace(
+            get_products=lambda **_kw: {"success": True, "data": [], "total": 0, "count": 0}
+        ),
+    )
     monkeypatch.setattr(
         "app.application.agent_orchestrator.orchestrator.AgentToolExecutor",
         lambda: SimpleNamespace(execute=AgentToolExecutor().execute),
@@ -1033,7 +1045,11 @@ def test_full_plan_survives_restart_between_two_approvals(
 
     def execute(_tool, _action, params):
         calls.append(params["_runtime_context"]["node_id"])
-        return {"success": True, "data": []}
+        if params.get("entity") == "customers":
+            raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+            return {"success": True, "data": [], "total": 0, "raw": raw}
+        raw = {"success": True, "data": [], "total": 0, "count": 0}
+        return {"success": True, "data": [], "raw": raw}
 
     def bridge_for(service):
         return WorkflowApprovalBridge(

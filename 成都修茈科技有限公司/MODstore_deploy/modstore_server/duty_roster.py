@@ -1,4 +1,4 @@
-# CI SSOT: generated from FHD/config/duty_roster.json + mods/_employees/*/manifest.json — DO NOT EDIT BY HAND
+# CI SSOT: generated from FHD/config/duty_roster.json + FHD/{mods,mods_admin}/_employees/*/manifest.json — DO NOT EDIT BY HAND
 """与前端 AdminDutyEmployeeGraph 编制矩阵对齐的岗位 ID（单一后端来源）。"""
 
 from __future__ import annotations

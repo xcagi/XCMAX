@@ -11,6 +11,7 @@ from app.domain.browser_contract import BROWSER_INPUT_SCHEMAS
 from app.domain.enterprise_cognition.contracts import ENTERPRISE_INPUT_SCHEMAS
 from app.domain.excel import EXCEL_HEADER_ROW
 from app.domain.shared_services.kellai_tool_contract import KELLAI_INPUT_SCHEMAS
+from app.domain.task_lifecycle.subtask_contract import EmployeeAssignment
 
 from .report_input_schemas import REPORT_INPUT_SCHEMAS
 
@@ -565,6 +566,13 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
                 "type": "object",
                 "properties": {
                     "user_request": {"type": "string"},
+                    "assignments": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 256,
+                        "items": EmployeeAssignment.model_json_schema(),
+                        "description": "将任务自主拆分为独立任务提案；task_id 仅是本次提案内的局部标识，depends_on 和 {{task_id.field}} 引用前置任务。同一员工可承担多个任务，所有任务仍须通过原权限、审批与独立验收。",
+                    },
                     "table_json": {
                         "type": "object",
                         "properties": {
@@ -1164,7 +1172,7 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
     )
 
     schemas = {
-        ("excel_analysis", "read"): _workbook_input_schema("excel_analysis", ["file_path"]),
+        ("excel_analysis", "read"): _workbook_input_schema("excel_analysis", []),
         ("excel_analysis", "structure"): _workbook_input_schema("excel_analysis", ["file_path"]),
         ("excel_analysis", "aggregate"): _workbook_input_schema(
             "excel_analysis", ["file_path", "metrics"]
@@ -1176,6 +1184,38 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
             "excel_join_compare", ["file_path_a", "file_path_b", "key_columns"]
         ),
     }
+    schemas[("excel_analysis", "read")]["anyOf"] = [
+        {"required": ["file_path"]},
+        {"required": ["file_paths"]},
+    ]
+    native_fields = (
+        "view",
+        "table_id",
+        "expected_sha256",
+        "cursor",
+        "row_range",
+        "native_columns",
+        "column_types",
+        "offset",
+        "max_rows",
+    )
+    for action in ("query", "statistics"):
+        schema = deepcopy(_SPECIAL_INPUT_SCHEMAS[("excel_analysis", action)])
+        # Keep query's oneOf and expression restrictions, and statistics'
+        # existing verification fields; the public catalog owns native inputs.
+        schema["properties"].update(
+            {
+                field: deepcopy(schemas[("excel_analysis", "read")]["properties"][field])
+                for field in native_fields
+            }
+        )
+        if action == "statistics":
+            schema["properties"]["query_expression"] = deepcopy(
+                _SPECIAL_INPUT_SCHEMAS[("excel_analysis", "query")]["properties"][
+                    "query_expression"
+                ]
+            )
+        schemas[("excel_analysis", action)] = schema
     schemas[("excel_join_compare", "join")]["properties"]["file_paths"].update(
         minItems=2, maxItems=2
     )

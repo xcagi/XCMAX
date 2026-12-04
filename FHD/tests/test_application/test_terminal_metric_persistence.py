@@ -107,3 +107,38 @@ def test_metric_failure_cannot_turn_a_committed_task_into_execution_failure(
     assert "metric unavailable" in caplog.text
     assert "private metrics storage details" not in caplog.text
     engine.dispose()
+
+
+@pytest.mark.parametrize("failure", [ValueError, TypeError])
+def test_quality_projection_failure_preserves_original_sql_completion(
+    tmp_path, monkeypatch, failure
+):
+    from app.application.agent_orchestrator.decomposition_quality import freeze_decomposition_rules
+    from app.application.agent_orchestrator.trace_observation import freeze_trace_rules
+
+    def broken(_run):
+        raise failure("private diagnostic details")
+
+    engine = create_engine(f"sqlite:///{tmp_path}/quality-error.db")
+    factory = sessionmaker(bind=engine)
+    repo = SQLAlchemyAgentRunRepository(session_factory=factory)
+    try:
+        run = AgentRun(user_id="u", message="original result", status="running")
+        freeze_trace_rules(run)
+        freeze_decomposition_rules(run)
+        run = repo.save(run)
+        run.status = "completed"
+        run.final_output = {"output": "original committed result"}
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.decomposition_quality.grade_trace", broken
+        )
+        repo.save(run)
+        reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+        actual = reopened.get(run.run_id)
+        assert actual.status == "completed"
+        assert actual.final_output["output"] == "original committed result"
+        assert actual.metadata["trace_quality"]["status"] == "BLOCKED"
+        assert actual.metadata["trace_quality"]["learning_eligible"] is False
+        assert "private diagnostic details" not in repr(actual.metadata["trace_quality"])
+    finally:
+        engine.dispose()

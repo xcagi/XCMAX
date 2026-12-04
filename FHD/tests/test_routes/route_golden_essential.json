@@ -56,6 +56,7 @@
   "/api/agent/tasks/events/stream",
   "/api/agent/tasks/{task_id}",
   "/api/agent/tasks/{task_id}/archive",
+  "/api/agent/tasks/{task_id}/delivery",
   "/api/agent/tasks/{task_id}/read",
   "/api/attachments/",
   "/api/attachments/{artifact_id}",

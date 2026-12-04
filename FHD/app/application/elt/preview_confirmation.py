@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -847,6 +848,9 @@ def _verify_execution_target(
     except (EltError, ValueError):
         return _report("failed", "result_business_state_mismatch", "elt_execution")
     except LookupError:
+        logging.getLogger(__name__).warning(
+            "elt execution verification lookup failed", exc_info=True
+        )
         return _report("inconclusive", "result_verifier_unavailable", "elt_execution")
     except PermissionError:
         return _report("inconclusive", "result_read_permission_unavailable", "task_scope")

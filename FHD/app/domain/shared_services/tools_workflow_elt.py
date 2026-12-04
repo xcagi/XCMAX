@@ -66,11 +66,12 @@ def _owned_upload(file_path: str, context: dict[str, Any]) -> dict[str, str]:
         return {}
     actor = _bound_actor(context)
     with get_db() as db:
+        tenant_now = tenant_id_for_write()
         row = (
             db.query(EltUpload)
             .filter(
                 EltUpload.owner_user_id == actor.id,
-                EltUpload.tenant_id == tenant_id_for_write(),
+                EltUpload.tenant_id == tenant_now,
                 or_(EltUpload.id == value, EltUpload.storage_path == value),
                 EltUpload.expires_at > utc_now_naive(),
             )
@@ -78,6 +79,11 @@ def _owned_upload(file_path: str, context: dict[str, Any]) -> dict[str, str]:
             .first()
         )
         if row is None:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "elt upload resolve miss actor=%s tenant=%s", actor.id, tenant_now
+            )
             return {}
         # 会话关闭后实例会过期，必须在会话内取出需要的字段。
         return {

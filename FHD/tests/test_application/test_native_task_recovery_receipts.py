@@ -191,50 +191,6 @@ def test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim(
         ]
 
 
-@pytest.mark.parametrize("competing_action", ["cancel", "claim"])
-def test_explicit_retry_loses_to_cancellation_or_new_worker_claim(
-    trusted_actor, monkeypatch, competing_action
-):
-    from app.application.agent_orchestrator.approval_grant import ApprovalGrantError
-    from app.domain.task_lifecycle import adapters
-
-    actor = trusted_actor(role="admin")
-    repository, queue = _repositories(actor)
-    original = repository.save(_run(actor, status="failed", completed_write=True))
-    queue.enqueue(original)
-    queue.transition(original.run_id, "failed", error_code="tool_failed")
-    before = repository.get(original.run_id).to_dict()
-    allowed = adapters.execution_requeue_allowed
-    changed = False
-
-    def compete(state, *, retryable=False):
-        nonlocal changed
-        result = allowed(state, retryable=retryable)
-        if not changed:
-            changed = True
-            with queue.transaction() as db:
-                queue.enqueue_in_session(db, original, retryable=True)
-            if competing_action == "cancel":
-                queue.transition(original.run_id, "cancelled")
-            else:
-                assert queue.claim("new-worker", run_id=original.run_id, lease_seconds=60)
-        return result
-
-    monkeypatch.setattr(adapters, "execution_requeue_allowed", compete)
-    with pytest.raises(ApprovalGrantError, match="执行权已变化"):
-        AgentOrchestrator(repository=repository).retry_run(
-            original.run_id,
-            requested_by=str(actor.user_id),
-            auto_execute=False,
-            runtime_context=actor.context,
-            authenticated_binding=actor.principal.mod_authorization,
-        )
-    assert repository.get(original.run_id).to_dict() == before
-    execution = queue.get(original.run_id)
-    assert execution.state == ("cancelled" if competing_action == "cancel" else "running")
-    assert execution.lease_owner == ("" if competing_action == "cancel" else "new-worker")
-
-
 @pytest.mark.parametrize("business_status", [None, "failed"])
 def test_concurrent_retry_preserves_original_write_receipt_and_atomically_requeues_same_run(
     trusted_actor, monkeypatch, business_status
@@ -442,11 +398,22 @@ def test_retry_queue_failure_rolls_back_receipt_and_terminal_transition(trusted_
     assert queue.get(original.run_id).to_dict() == execution
 
 
-def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor):
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        {"backend": "langgraph", "schema_version": 999},
+        {"backend": "langgraph", "schema_version": True, "thread_id": "agent:" + "0" * 64},
+        {"backend": "langgraph", "schema_version": 1.0, "thread_id": "agent:" + "0" * 64},
+        {"backend": "langgraph", "schema_version": 1},
+        {"backend": "langgraph", "schema_version": 1, "thread_id": "agent:broken"},
+    ],
+    ids=["future-version", "boolean-version", "float-version", "missing-thread", "bad-thread"],
+)
+def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor, checkpoint):
     actor = trusted_actor(role="admin")
     repository, _ = _repositories(actor)
     run = _run(actor)
-    run.metadata["checkpoint"] = {"backend": "langgraph", "schema_version": 999}
+    run.metadata["checkpoint"] = checkpoint
     repository.save(run)
     calls = []
     service = AgentOrchestrator(
@@ -461,10 +428,7 @@ def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor):
     assert "任务检查点版本不受支持" not in json.dumps(stored.to_dict(), ensure_ascii=False)
     assert stored.tool_calls == [] and all(step.status == "pending" for step in stored.steps)
     assert service.execute_dispatched_run(run.run_id, recovered=True).to_dict() == stored.to_dict()
-    assert repository.get(run.run_id).metadata["checkpoint"] == {
-        "backend": "langgraph",
-        "schema_version": 999,
-    }
+    assert repository.get(run.run_id).metadata["checkpoint"] == checkpoint
     assert calls == []
 
 
@@ -491,11 +455,15 @@ def receipt_fence_repositories(request, tmp_path):
     try:
         yield repository, SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
     finally:
-        engine.dispose()
-        if admin is not None:
-            with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+        try:
+            engine.dispose()
+        finally:
+            if admin is not None:
+                try:
+                    with admin.begin() as db:
+                        db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                finally:
+                    admin.dispose()
 
 
 @pytest.mark.parametrize("terminal", ["completed", "blocked"])
@@ -596,10 +564,14 @@ def test_postgres_batch_scope_filters_history_and_keeps_legacy_payloads(
     try:
         _assert_batch_scope_lookup(monkeypatch, engine, entrypoint, present)
     finally:
-        engine.dispose()
-        with admin.begin() as db:
-            db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin.dispose()
+        try:
+            engine.dispose()
+        finally:
+            try:
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            finally:
+                admin.dispose()
 
 
 @pytest.mark.skipif(
@@ -667,7 +639,55 @@ def test_postgres_native_saver_concurrent_setup_and_reopen_preserves_host_schema
             )
             assert {"checkpoints", "checkpoint_writes", "checkpoint_blobs"} <= tables
     finally:
-        engine.dispose()
-        with admin.begin() as db:
-            db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin.dispose()
+        try:
+            engine.dispose()
+        finally:
+            try:
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            finally:
+                admin.dispose()
+
+
+@pytest.mark.parametrize("competing_action", ["cancel", "claim"])
+def test_explicit_retry_loses_to_cancellation_or_new_worker_claim(
+    trusted_actor, monkeypatch, competing_action
+):
+    from app.application.agent_orchestrator.approval_grant import ApprovalGrantError
+    from app.domain.task_lifecycle import adapters
+
+    actor = trusted_actor(role="admin")
+    repository, queue = _repositories(actor)
+    original = repository.save(_run(actor, status="failed", completed_write=True))
+    queue.enqueue(original)
+    queue.transition(original.run_id, "failed", error_code="tool_failed")
+    before = repository.get(original.run_id).to_dict()
+    allowed = adapters.execution_requeue_allowed
+    changed = False
+
+    def compete(state, *, retryable=False):
+        nonlocal changed
+        result = allowed(state, retryable=retryable)
+        if not changed:
+            changed = True
+            with queue.transaction() as db:
+                queue.enqueue_in_session(db, original, retryable=True)
+            if competing_action == "cancel":
+                queue.transition(original.run_id, "cancelled")
+            else:
+                assert queue.claim("new-worker", run_id=original.run_id, lease_seconds=60)
+        return result
+
+    monkeypatch.setattr(adapters, "execution_requeue_allowed", compete)
+    with pytest.raises(ApprovalGrantError, match="执行权已变化"):
+        AgentOrchestrator(repository=repository).retry_run(
+            original.run_id,
+            requested_by=str(actor.user_id),
+            auto_execute=False,
+            runtime_context=actor.context,
+            authenticated_binding=actor.principal.mod_authorization,
+        )
+    assert repository.get(original.run_id).to_dict() == before
+    execution = queue.get(original.run_id)
+    assert execution.state == ("cancelled" if competing_action == "cancel" else "running")
+    assert execution.lease_owner == ("" if competing_action == "cancel" else "new-worker")

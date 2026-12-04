@@ -1,11 +1,10 @@
-"""Approved proposals and missing-goal compensation without repeating completed writes."""
+"""Native missing-goal repair without a second host-side business execution lane."""
 
 from __future__ import annotations
 
 import asyncio
 import copy
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -25,8 +24,7 @@ from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 
 def test_write_goal_without_any_action_requires_business_action(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
-    store.review_kind = "write"
+    store = Store(goal_kind="write")
     feedback = "原任务要求的写入尚无任何业务回执。"
     store.reviews = [
         review(
@@ -45,22 +43,22 @@ def test_write_goal_without_any_action_requires_business_action(setup_runtime):
             tool_bridge=Bridge(),
         )
     )
-    assert len(transport.inputs) == 3
-    assert [json.loads(item)["feedback"] for item in transport.inputs[1:]] == [feedback, feedback]
+    assert len(transport.inputs) == 4
+    assert [json.loads(item)["feedback"] for item in transport.inputs[1:]] == [feedback] * 3
     assert all(json.loads(item)["remaining_goals"] for item in transport.inputs[1:])
-    assert transport.schemas[0] is None and all(schema for schema in transport.schemas[1:])
-    assert transport.schemas[1]["properties"]["capability"]["enum"] == ["employee.execute"]
+    assert all(json.loads(item)["decomposition_quality"] for item in transport.inputs[1:])
+    assert transport.schemas == [None] * 4
+    assert sum(event.event_type == "runtime.goal.verified" for event in store.run.events) == 1
     assert result["ok"] is False and result["business_completed"] is False
-    assert result["failure_kind"] == "business_action_required"
+    assert result["failure_kind"] == "react_no_progress_exhausted"
     assert store.run.status == "blocked"
     assert "已完成" not in repr(public_events)
 
 
 @pytest.mark.parametrize("previous_read", [False, True])
-def test_write_goal_proposal_is_submitted_once_through_mcp_entry(setup_runtime, previous_read):
+def test_final_answer_proposal_never_becomes_a_host_tool_call(setup_runtime, previous_read):
     invoke, _ = setup_runtime
-    store = Store(rows=[receipt()] if previous_read else [])
-    store.review_kind = "write"
+    store = Store(rows=[receipt()] if previous_read else [], goal_kind="write")
     store.reviews = [
         review(
             goal(store.run.message, kind="write", status="unmet", evidence_ids=[]),
@@ -71,21 +69,13 @@ def test_write_goal_proposal_is_submitted_once_through_mcp_entry(setup_runtime, 
     proposal = '{"capability": "employee.execute", "params": {"employee_id": "x"}}'
     transport = Transport(store, completed(proposal))
     result = asyncio.run(invoke(store, transport, completion_mode="business", tool_bridge=bridge))
-    names = [name for _, name, _ in bridge.calls]
-    assert names == [
-        "capability_search",
-        "capability_search",
-        "capability_describe",
-        "execute_action",
-    ]
-    assert bridge.calls[1][2]["offset"] == 30
-    _, _, execute_args = bridge.calls[-1]
-    assert (execute_args["tool_id"], execute_args["action"]) == ("employee", "execute")
-    assert execute_args["schema_digest"] == "digest-live"
-    assert execute_args["call_id"].startswith("host-")
-    assert execute_args["params"] == {"employee_id": "x"}
+    assert bridge.calls == []
     events = [event.event_type for event in store.run.events]
-    assert events.count("runtime.action.proposed") == 1
+    assert "runtime.action.proposed" not in events
+    assert "runtime.goal.verified" not in events
+    assert events.count("runtime.output.quarantined") == len(transport.inputs)
+    assert json.loads(transport.inputs[1])["rejected_output_channel"] == "action_proposal"
+    assert result["exit_status"] == "react_no_progress_exhausted"
     assert result["ok"] is False
     # Proposals are internal: they must never become the public reply.
     assert "tool_id" not in str(result.get("output") or "")
@@ -102,7 +92,7 @@ def test_write_goal_proposal_is_submitted_once_through_mcp_entry(setup_runtime, 
         "unverified_write",
     ],
 )
-def test_compensation_preserves_a_completed_write_and_only_proposes_a_clear_missing_goal(
+def test_compensation_preserves_a_completed_write_and_only_feedbacks_a_clear_missing_goal(
     setup_runtime,
     boundary,
 ):
@@ -117,6 +107,13 @@ def test_compensation_preserves_a_completed_write_and_only_proposes_a_clear_miss
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals(
+        [
+            {"source": "建立销售登记", "kind": "write"},
+            {"source": "通知财务复核", "kind": "write"},
+        ]
+    )
+    contract = store.run.metadata["runtime_goal_contract"]
     completed_goal = goal(
         "建立销售登记",
         goal_id="registered",
@@ -141,23 +138,19 @@ def test_compensation_preserves_a_completed_write_and_only_proposes_a_clear_miss
         raw["violations"] = ["原权限范围尚未核对"]
     store.reviews = [copy.deepcopy(raw) for _ in range(3)]
     bridge = Bridge()
-    proposal = json.dumps(
-        {
-            "capability": "employee.execute",
-            "params": {"employee_id": "finance", "task": "通知财务复核"},
-        }
-    )
-    transport = Transport(store, completed(proposal))
+    transport = Transport(store, completed("销售登记已保存，财务通知仍待完成。"))
     result = asyncio.run(invoke(store, transport, tool_bridge=bridge))
     executions = [args for _, name, args in bridge.calls if name == "execute_action"]
+    assert executions == []
     if boundary == "separate_goal":
-        assert len(executions) == 1
-        assert executions[0]["params"]["task"] == "通知财务复核"
+        assert len(transport.inputs) == 4
         feedback = json.loads(transport.inputs[1])
-        assert feedback["completed_goal_ids"] == ["registered"]
-        assert [item["goal_id"] for item in feedback["remaining_goals"]] == ["notify"]
+        assert feedback["completed_goal_ids"] == [completed_goal["goal_id"]]
+        assert [item["goal_id"] for item in feedback["remaining_goals"]] == [
+            missing_goal["goal_id"]
+        ]
     else:
-        assert executions == []
+        assert len(transport.inputs) == 1
     assert store.rows == [row]
     assert not result["ok"]  # A pending approval is still not a completed write.
 
@@ -183,6 +176,13 @@ def test_invalid_original_gap_stops_before_another_sdk_turn_or_proposal(
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals(
+        [
+            {"source": "整理销售数据", "kind": "read" if prior_effect == "none" else prior_effect},
+            {"source": "通知财务复核", "kind": "write"},
+        ]
+    )
+    contract = store.run.metadata["runtime_goal_contract"]
     original = copy.deepcopy(store.rows)
     completed_goals = (
         []
@@ -214,13 +214,7 @@ def test_invalid_original_gap_stops_before_another_sdk_turn_or_proposal(
     raw = review(*completed_goals, missing, feedback="执行缺失动作。")
     store.reviews = [copy.deepcopy(raw) for _ in range(3)]
     bridge = Bridge()
-    proposal = json.dumps(
-        {
-            "capability": "employee.execute",
-            "params": {"employee_id": "finance", "task": missing["source"]},
-        }
-    )
-    transport = Transport(store, completed(proposal))
+    transport = Transport(store, completed("销售核对已完成，等待财务复核。"))
     result = asyncio.run(invoke(store, transport, tool_bridge=bridge))
     assert len(transport.inputs) == 1 and bridge.calls == []
     assert not result["ok"] and not result["retryable"]
@@ -230,7 +224,7 @@ def test_invalid_original_gap_stops_before_another_sdk_turn_or_proposal(
     assert store.rows == original and store.run.metadata["runtime_goal_contract"] == contract
     job = store.run.metadata["runtime_goal_verification_task"]
     assert job["terminal_code"] == "goal_verification_invalid_gap"
-    assert [item["goal_id"] for item in job["gaps"]] == ["remaining"]
+    assert [item["goal_id"] for item in job["gaps"]] == [missing["goal_id"]]
 
 
 @pytest.mark.parametrize(
@@ -250,64 +244,11 @@ def test_write_recovery_preserves_receipt_safety_boundary(state, read_only, veri
     assert runtime._has_blocking_receipt([{**row, "read_only": read_only}]) is blocked
 
 
-@pytest.mark.parametrize(
-    "schema_violation",
-    [None, {"path": "$.params.input", "validator": "required", "missing": ["plan"]}],
-)
-def test_denied_proposal_returns_error_and_real_write_capabilities(setup_runtime, schema_violation):
-    invoke, _ = setup_runtime
-    store = Store()
-    store.review_kind = "write"
-    store.reviews = [
-        review(
-            goal(store.run.message, kind="write", status="unmet", evidence_ids=[]),
-            feedback="需要实际写入。",
-        )
-    ] * 3
-
-    class DenialBridge(Bridge):
-        def invoke(self, token, name, arguments):
-            result = super().invoke(token, name, arguments)
-            if name == "execute_action":
-                return {
-                    "status": "not_started",
-                    "error_code": "schema_validation_failed",
-                    "schema_violation": schema_violation,
-                }
-            return result
-
-    bridge = DenialBridge()
-    capability = "employee.execute" if schema_violation else "employee.execute.run_excel_job"
-    proposal = json.dumps({"capability": capability, "params": {}})
-    transport = Transport(store, completed(proposal))
-    result = asyncio.run(invoke(store, transport, completion_mode="business", tool_bridge=bridge))
-    methods = {name for _, name, _ in bridge.calls}
-    error = {"status": "not_started", "error_code": "proposal_capability_unavailable"}
-    if schema_violation:
-        assert methods == {"capability_search", "capability_describe", "execute_action"}
-        error.update(error_code="schema_validation_failed", schema_violation=schema_violation)
-    else:
-        assert methods == {"capability_search"}
-    assert json.loads(transport.inputs[1])["feedback"] == "需要实际写入。"
-    denied = json.loads(transport.inputs[2])
-    assert json.loads(denied["feedback"])["feedback"] == "需要实际写入。"
-    assert denied["proposal_error"] == error
-    capabilities = transport.schemas[2]["properties"]["capability"]["enum"]
-    assert "employee.execute" in capabilities and "excel_analysis.structure" not in capabilities
-    # 被拒绝的提案不得被当作已提交，也不得据此发布“已完成”。
-    assert "tool_id" not in str(result.get("output") or "")
-    assert result["ok"] is False and store.run.status == "blocked"
-
-
 @pytest.mark.parametrize("mode", ["execute", "plan"])
-def test_proposal_preserves_registered_action_arguments(setup_runtime, mode):
+def test_internal_proposal_never_reconstructs_authorization_from_json(setup_runtime, mode):
     invoke, _ = setup_runtime
     store = Store()
     store.run.metadata["runtime_execution_mode"] = mode
-    store.review_kind = "write"
-    store.reviews = [
-        review(goal(store.run.message, kind="write", status="unmet", evidence_ids=[]))
-    ] * 3
     bridge = Bridge()
     params = {
         "employee_id": "registered-employee",
@@ -317,48 +258,13 @@ def test_proposal_preserves_registered_action_arguments(setup_runtime, mode):
     transport = Transport(
         store, completed(json.dumps({"capability": "employee.execute", "params": params}))
     )
-    asyncio.run(invoke(store, transport, completion_mode="business", tool_bridge=bridge))
-    if mode == "plan":
-        assert not bridge.calls and transport.schemas == [None] * 3
-        return
-    searches = [args for _, name, args in bridge.calls if name == "capability_search"]
-    assert [(args["query"], args["offset"]) for args in searches] == [("", 0), ("", 30)]
-    assert transport.schemas[1]["required"] == ["capability", "params"]
-    (execute,) = [args for _, name, args in bridge.calls if name == "execute_action"]
-    assert (execute["tool_id"], execute["action"], execute["schema_digest"]) == (
-        "employee",
-        "execute",
-        "digest-live",
-    )
-    assert execute["params"] == params
-
-
-def test_proposal_repair_uses_only_the_selected_catalog_contract():
-    from jsonschema import Draft202012Validator
-
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-
-    assert (spec := get_tool_action_spec("employee", "execute")) is not None
-    options = {
-        "employee.execute": ("employee", "execute"),
-        "products.create": ("products", "create"),
-    }
-    calls = []
-
-    def invoke(token, method, params):
-        calls.append((token, method, params))
-        return {"capability": {"input_schema": spec.input_schema}}
-
-    bridge = SimpleNamespace(invoke=invoke)
-    denial = {"tool_id": "employee", "action": "execute", "schema_violation": {"path": "$"}}
-    schema = runtime._proposal_contract(bridge, "token", options, denial)
-    assert calls == [("token", "capability_describe", {"tool_id": "employee", "action": "execute"})]
-    assert schema["then"]["properties"]["params"] == spec.input_schema
-    validate = Draft202012Validator(schema).is_valid
-    assert not validate({"capability": "employee.execute", "params": {"input": {}}})
-    assert validate({"capability": "products.create", "params": {}})
-    assert not validate({"capability": "employee.execute", "workbook": {}})
-    assert not validate({"capability": "products.delete", "params": {}})
+    result = asyncio.run(invoke(store, transport, completion_mode="business", tool_bridge=bridge))
+    assert bridge.calls == []
+    assert transport.schemas == [None] * len(transport.inputs)
+    assert result["ok"] is False and result["business_completed"] is False
+    assert result["exit_status"] == "react_no_progress_exhausted"
+    assert store.rows == []
+    assert "owned-upload" not in result["output"]
 
 
 def test_failed_write_without_no_effect_proof_does_not_resume_execution(setup_runtime):
@@ -367,8 +273,7 @@ def test_failed_write_without_no_effect_proof_does_not_resume_execution(setup_ru
     failed = receipt(status="failed", verified=False, success=False)
     failed.update(**operation, read_only=False, fingerprint=canonical_digest(operation))
     failed["receipt"].update(retryable=True, message="非法 Excel 表格名称：'销售明细表'")
-    store = Store(rows=[failed])
-    store.review_kind = "write"
+    store = Store(rows=[failed], goal_kind="write")
     store.reviews = [
         review(
             goal(store.run.message, kind="write", status="unmet", evidence_ids=[]),
@@ -394,10 +299,8 @@ def test_verified_operations_do_not_satisfy_a_missing_original_goal(setup_runtim
     )
     result = asyncio.run(invoke(store, Transport(store, completed("已全部完成"))))
     assert result["verified_operations"] is True and result["business_completed"] is False
-    assert result["exit_status"] == "goal_verification_required"
-    assert result["output"] == (
-        "本轮未通过完整性核验，原任务与回执已保留，请核对后重试。整体目标尚未核验完成。"
-    )
+    assert result["exit_status"] == "react_no_progress_exhausted"
+    assert "没有新的已核验进展" in result["output"]
     assert all(message["role"] == "user" for message in result["session_messages"])
     assert store.run.status == "blocked"
 
@@ -424,6 +327,11 @@ def test_verifier_feedback_completes_missing_work_in_same_thread(setup_runtime):
                 missing = receipt(child_run_id="second-child", child_task_id="second-task")
                 missing["call_id"] = "missing-read"
                 missing["receipt"]["tool_calls"][0]["call_id"] = "second-child-call"
+                missing["params"] = {"query": "remaining-original-records"}
+                missing["fingerprint"] = canonical_digest(
+                    {"tool_id": "sales", "action": "query", "params": missing["params"]}
+                )
+                missing["receipt"]["tool_calls"][0]["output"]["row_count"] = 2
                 store.rows.append(missing)
                 store.review_missing = False
             async for item in super().stream_turn(text, goal_feedback=goal_feedback):

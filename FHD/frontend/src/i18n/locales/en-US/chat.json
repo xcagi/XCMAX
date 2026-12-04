@@ -100,7 +100,7 @@
     "newConversationTitle": "New conversation",
     "historyTitleBtn": "History",
     "approvalMode": "Approval",
-    "approvalModeTitle": "Approval mode: off keeps default; on offers Manual (confirm each) or Auto (approve and log)",
+    "approvalModeTitle": "Approval mode: choose Manual or Auto. Steps that require confirmation still need individual approval.",
     "approvalManual": "Manual",
     "approvalAuto": "Auto",
     "taskTab": "Tasks",

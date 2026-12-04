@@ -1,4 +1,4 @@
-"""Append-only routing decision log for offline training."""
+"""Persist routing observations in host SQL; JSONL is an optional export only."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def append_routing_decision(
     extra: dict[str, Any] | None = None,
     sla_hit: bool | None = None,
     success: bool | None = None,
-) -> None:
+) -> dict[str, Any]:
     row = {
         "ts": time.time(),
         "trace_id": trace_id,
@@ -47,7 +47,14 @@ def append_routing_decision(
         "sla_hit": sla_hit,
         "success": success,
     }
-    path = Path(os.environ.get("XCAGI_ROUTING_LOG_PATH", str(_default_log_path())))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    from app.infrastructure.neuro_learning import get_learning_store
+
+    result = get_learning_store().append(row)
+    # Explicit legacy export remains compatible with offline tooling, but is
+    # never used to acknowledge a failed SQL write or as the learner's source.
+    if export_path := os.environ.get("XCAGI_ROUTING_LOG_PATH"):
+        path = Path(export_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return result

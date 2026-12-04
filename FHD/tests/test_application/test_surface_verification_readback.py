@@ -38,7 +38,7 @@ def owner(trusted_actor, monkeypatch, tmp_path):
     return actor
 
 
-def case(owner, tool="browser", action="execute", params=None):
+def case(owner, tool="browser", action="execute", params=None, *, spec=None):
     if params is None:
         params = {
             "url": "https://example.test/form",
@@ -77,7 +77,7 @@ def case(owner, tool="browser", action="execute", params=None):
         "step_id": step.step_id,
     }
     call.metadata["idempotency_key"] = context["idempotency_key"]
-    spec = ToolActionSpecV2(
+    spec = spec or ToolActionSpecV2(
         tool_id=tool,
         action=action,
         output_schema={
@@ -470,3 +470,159 @@ def test_current_permission_loss_never_invokes_surface_probe(mcp_navigation, mon
         lambda *_a: pytest.fail("permission loss must stop the read port"),
     )
     assert verify(item)["code"] == "result_read_permission_unavailable"
+
+
+@pytest.fixture
+def mcp_snapshot(owner, mcp_config):
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    spec = get_tool_action_spec("mcp__browser", "browser_snapshot")
+    assert spec is not None and spec.read_only is True
+    item = case(owner, "mcp__browser", "browser_snapshot", {}, spec=spec)
+    assert item.call.metadata["verification_contract"]["surface_acceptance"]["scope"] == (
+        "live_page_observation"
+    )
+    content = (
+        '### Page\n- Page URL: about:blank\n### Snapshot\n```yaml\n- button "Save" [ref=e1]\n```'
+    )
+    complete(
+        item,
+        {
+            "success": True,
+            "tool": "browser_snapshot",
+            "server": "browser",
+            "session_id": "generation-1",
+            "content": content,
+            "message": "",
+            "content_blocks": [
+                {"type": "text", "text": content, "annotations": None, "_meta": None}
+            ],
+            "structured_content": {"url": "about:blank", "clicks": 0},
+            "structuredContent": {"url": "about:blank", "clicks": 0},
+        },
+    )
+    return item
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "different_page",
+        "different_data",
+        "different_alias",
+        "different_block",
+        "extra_summary",
+        "matching_extra_facts",
+        "different_session",
+        "different_server",
+        "different_tool",
+        "stale",
+        "future",
+        "code_echo",
+        "claimed_code_echo",
+        "lost",
+    ],
+)
+def test_mcp_snapshot_requires_complete_independent_observation(mcp_snapshot, monkeypatch, change):
+    item = mcp_snapshot
+    observed = {**copy.deepcopy(item.call.output), "observed_at": time.time()}
+    if change == "different_page":
+        observed["content"] = observed["content"].replace("about:blank", "https://elsewhere.test/")
+    if change == "different_data":
+        observed["structured_content"]["clicks"] = 1
+    if change == "different_alias":
+        observed["structuredContent"]["clicks"] = 1
+    if change == "different_block":
+        observed["content_blocks"][0]["text"] = "different page fact"
+    if change == "extra_summary":
+        complete(item, {**item.call.output, "summary": "The order was paid"})
+    if change == "matching_extra_facts":
+        complete(item, {**item.call.output, "facts": {"paid": True}})
+        observed["facts"] = {"paid": True}
+    if change == "different_session":
+        observed["session_id"] = "generation-2"
+    if change == "different_server":
+        observed["server"] = "other-browser"
+    if change == "different_tool":
+        complete(item, {**item.call.output, "tool": "browser_click"})
+    if change == "stale":
+        observed["observed_at"] = 1
+    if change == "future":
+        observed["observed_at"] = time.time() + 60
+    if change in {"code_echo", "claimed_code_echo"}:
+        echo = '### Ran Playwright code\n```js\nawait page.getByText("Save")\n```'
+        if change == "code_echo":
+            observed["content"] = echo
+        else:
+            complete(item, {**item.call.output, "content": echo})
+    if change == "lost":
+        observed = {"success": False, "error_code": "mcp_session_lost"}
+    original = copy.deepcopy(item.call.output)
+    probes = []
+
+    def read(run, step, call, context, config):
+        probes.append((run.run_id, step.step_id, call.call_id))
+        assert context == item.context and config.name == "browser"
+        return copy.deepcopy(observed)
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.browser_tool_process.read_browser_snapshot", read
+    )
+    report = verify(item)
+    assert report["accepted"] is (change == "none"), report
+    assert probes == [(item.run.run_id, item.step.step_id, item.call.call_id)]
+    assert item.call.output == original
+    if change == "none":
+        assert report["status"] == "verified"
+        proof = report["checks"][0]["evidence"]
+        assert proof["verification_scope"] == "visible_page_observation"
+        assert proof["business_effect_verified"] is False
+        assert proof["current_state_verified"] is True
+        assert proof["verified_fields"] == sorted(original)
+        assert proof["observation_sha256"] == evidence_hash(original)
+    else:
+        assert report["code"] == (
+            "result_surface_readback_unavailable"
+            if change in {"different_session", "stale", "future", "code_echo", "lost"}
+            else "result_surface_observation_changed"
+        )
+
+
+@pytest.mark.parametrize("change", ["config", "tenant", "actor", "mod", "revoked"])
+def test_mcp_snapshot_changed_authority_never_reads(mcp_snapshot, owner, monkeypatch, change):
+    from dataclasses import replace
+
+    from app.application.tools.mcp import registry
+    from app.db.models.user import Session
+
+    item = mcp_snapshot
+    if change == "config":
+        changed = replace(registry.browser_server_config(item.step.tool_id), command="other")
+        monkeypatch.setattr(registry, "browser_server_config", lambda _tool: changed)
+    elif change == "revoked":
+        with owner.factory.begin() as db:
+            db.delete(db.get(Session, owner.session_row_id))
+    else:
+        item.context[f"{change}_id"] = "foreign"
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.browser_tool_process.read_browser_snapshot",
+        lambda *_a: pytest.fail("changed authority must not probe"),
+    )
+    report = verify(item)
+    assert report["accepted"] is False
+    assert report["status"] != "verified"
+
+
+def test_mcp_snapshot_missing_worker_cannot_start_a_replacement(mcp_snapshot, monkeypatch):
+    from app.application.agent_orchestrator import browser_tool_process as processes
+
+    monkeypatch.setattr(processes, "_WORKERS", {})
+    monkeypatch.setattr(
+        processes,
+        "_BrowserWorker",
+        lambda *_a: pytest.fail("observation readback created a replacement browser"),
+    )
+    report = verify(mcp_snapshot)
+    assert report["accepted"] is False
+    assert report["code"] == "result_surface_readback_unavailable"

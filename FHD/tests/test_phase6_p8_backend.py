@@ -78,9 +78,7 @@ def _shared_setup_block_with_0(case_value_1):
     return blocks, fields
 
 
-# ---------------------------------------------------------------------------
 # Fixtures — clear lru_cache before/after each test to ensure independence
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -91,9 +89,7 @@ def _clear_industry_baseline_caches() -> None:
     load_industry_baseline_document.cache_clear()
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._load_json
-# ---------------------------------------------------------------------------
 
 
 class TestLoadJson:
@@ -122,9 +118,7 @@ class TestLoadJson:
             assert _load_json(p) is None
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._dedupe
-# ---------------------------------------------------------------------------
 
 
 class TestDedupe:
@@ -146,9 +140,7 @@ class TestDedupe:
         assert _dedupe([1, 2, 1]) == ["1", "2"]
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.load_industry_baseline_document
-# ---------------------------------------------------------------------------
 
 
 class TestLoadIndustryBaselineDocument:
@@ -198,9 +190,7 @@ class TestLoadIndustryBaselineDocument:
         assert "通用" in doc["industries"]
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._installed_mod_ids
-# ---------------------------------------------------------------------------
 
 
 class TestInstalledModIds:
@@ -258,9 +248,7 @@ class TestInstalledModIds:
             assert _installed_mod_ids() == ["x"]
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._industry_row / _industry_package
-# ---------------------------------------------------------------------------
 
 
 class TestIndustryRowAndPackage:
@@ -305,9 +293,7 @@ class TestIndustryRowAndPackage:
             assert _industry_package("unknown") == {}
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._industry_mod_ids_for
-# ---------------------------------------------------------------------------
 
 
 class TestIndustryModIdsFor:
@@ -343,9 +329,7 @@ class TestIndustryModIdsFor:
             assert _industry_mod_ids_for("通用", {}) == []
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._label_for_mod / _label_for_custom_mod
-# ---------------------------------------------------------------------------
 
 
 class TestLabelForMod:
@@ -405,9 +389,7 @@ class TestLabelForCustomMod:
             assert _label_for_custom_mod("m1", "通用", {}) == "m1"
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._read_mod_manifest_json
-# ---------------------------------------------------------------------------
 
 
 class TestReadModManifestJson:
@@ -483,9 +465,7 @@ class TestReadModManifestJson:
             assert _read_mod_manifest_json("m1") == {}
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._custom_line_spec
-# ---------------------------------------------------------------------------
 
 
 class TestCustomLineSpec:
@@ -552,9 +532,7 @@ class TestCustomLineSpec:
         assert "m1" not in extra
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._mod_installed
-# ---------------------------------------------------------------------------
 
 
 class TestModInstalled:
@@ -613,9 +591,7 @@ class TestModInstalled:
             assert _mod_installed("m1", {"other"}) is False
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._custom_employee_extension_ids
-# ---------------------------------------------------------------------------
 
 
 class TestCustomEmployeeExtensionIds:
@@ -651,9 +627,7 @@ class TestCustomEmployeeExtensionIds:
         assert result == ["a", "y", "x"]
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline._onboarding_package_row
-# ---------------------------------------------------------------------------
 
 
 class TestOnboardingPackageRow:
@@ -687,9 +661,7 @@ class TestOnboardingPackageRow:
         assert row["selectable"] is False
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.industry_entitled_for_client_mods
-# ---------------------------------------------------------------------------
 
 
 class TestIndustryEntitledForClientMods:
@@ -758,9 +730,7 @@ class TestIndustryEntitledForClientMods:
             assert industry_entitled_for_client_mods("未开放客户行业", {"other-mod"}) is False
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.filter_onboarding_catalog_for_entitlements
-# ---------------------------------------------------------------------------
 
 
 class TestFilterOnboardingCatalogForEntitlements:
@@ -825,9 +795,7 @@ class TestFilterOnboardingCatalogForEntitlements:
         assert len(out["open_packages"]) >= 1
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.build_onboarding_industry_catalog
-# ---------------------------------------------------------------------------
 
 
 class TestBuildOnboardingIndustryCatalog:
@@ -921,9 +889,7 @@ class TestBuildOnboardingIndustryCatalog:
         assert "涂料" in preview_ids
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.build_industry_baseline_plan
-# ---------------------------------------------------------------------------
 
 
 class TestBuildIndustryBaselinePlan:
@@ -1069,9 +1035,7 @@ class TestBuildIndustryBaselinePlan:
         assert "opt-1" in plan["optional_mod_ids"]
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.build_industry_baseline_plan_for_request (async)
-# ---------------------------------------------------------------------------
 
 
 class TestBuildIndustryBaselinePlanForRequest:
@@ -1153,9 +1117,7 @@ class TestBuildIndustryBaselinePlanForRequest:
         assert kwargs.get("entitled_mod_ids") == {"m1"}
 
 
-# ---------------------------------------------------------------------------
 # industry_baseline.build_onboarding_industry_catalog_for_request (async)
-# ---------------------------------------------------------------------------
 
 
 class TestBuildOnboardingIndustryCatalogForRequest:
@@ -1323,9 +1285,7 @@ class TestBuildOnboardingIndustryCatalogForRequest:
         mock_filter.assert_called_once()
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator.analyze_image
-# ---------------------------------------------------------------------------
 
 
 class TestAnalyzeImage:
@@ -1375,9 +1335,7 @@ class TestAnalyzeImage:
         assert "分析失败" in result["message"]
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._analyze_colors
-# ---------------------------------------------------------------------------
 
 
 class TestAnalyzeColors:
@@ -1408,9 +1366,7 @@ class TestAnalyzeColors:
         assert result["is_consistent_background"] is True
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._estimate_sections
-# ---------------------------------------------------------------------------
 
 
 class TestEstimateSections:
@@ -1437,9 +1393,7 @@ class TestEstimateSections:
         assert sections[0]["name"] == "main"
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._estimate_font_sizes
-# ---------------------------------------------------------------------------
 
 
 class TestEstimateFontSizes:
@@ -1461,9 +1415,7 @@ class TestEstimateFontSizes:
         assert result["label"] == 14
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._classify_field
-# ---------------------------------------------------------------------------
 
 
 class TestClassifyField:
@@ -1485,9 +1437,7 @@ class TestClassifyField:
         assert key == "自定义字段"
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._extract_fields_by_pattern
-# ---------------------------------------------------------------------------
 
 
 class TestExtractFieldsByPattern:
@@ -1502,9 +1452,7 @@ class TestExtractFieldsByPattern:
         assert all(f["type"] == "fixed_label" for f in fields)
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._identify_fields
-# ---------------------------------------------------------------------------
 
 
 class TestIdentifyFields:
@@ -1537,9 +1485,7 @@ class TestIdentifyFields:
         assert fields == []
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator._pair_fields_by_grid
-# ---------------------------------------------------------------------------
 
 
 class TestPairFieldsByGrid:
@@ -1613,9 +1559,7 @@ class TestPairFieldsByGrid:
         assert result[0]["value"] == ""
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator.extract_text_with_ocr
-# ---------------------------------------------------------------------------
 
 
 class TestExtractTextWithOcr:
@@ -1642,9 +1586,7 @@ class TestExtractTextWithOcr:
         assert "fallback_fields" in result
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator.generate_template_code
-# ---------------------------------------------------------------------------
 
 
 class TestGenerateTemplateCode:
@@ -1704,9 +1646,7 @@ class TestGenerateTemplateCode:
         assert "product_name" in code
 
 
-# ---------------------------------------------------------------------------
 # label_template_generator.LabelTemplateGeneratorSkill
-# ---------------------------------------------------------------------------
 
 
 class TestLabelTemplateGeneratorSkill:

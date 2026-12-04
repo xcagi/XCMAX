@@ -15,6 +15,12 @@ from app.application.agent_orchestrator.artifact_files import (
     artifact_path,
     store_run_file,
 )
+from app.application.agent_orchestrator.result_verification import (
+    freeze_verification_contract,
+    step_verification_blocked,
+    summarize_verification,
+    verify_step_result,
+)
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.task_background import task_execution_context
 from app.application.agent_orchestrator.tool_permission import (
@@ -31,6 +37,7 @@ from app.application.customer_creation_receipt import (
 from app.db.models.purchase_unit import PurchaseUnit
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.result_verification import _receipt
 from tests.test_application.test_catalog_product_edits import catalog as catalog
 from tests.test_application.test_owned_mixed_source_substrate import host as host
 
@@ -93,6 +100,67 @@ def verify(case, output=None):
         context=case.context,
         output=output if output is not None else {"success": True, "summary": "done"},
     )
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "omit", "change", "wrong_tenant", "revoke", "summary", "facts"]
+)
+def test_factual_business_read_reopens_owned_source_and_never_reexecutes(owner, monkeypatch, fault):
+    from app.db.models.user import User
+    from app.domain.shared_services import tools_workflow_business_db
+
+    with owner.factory.begin() as db:
+        db.add_all(
+            [
+                PurchaseUnit(unit_name="Original customer", tenant_id=owner.tenant_id),
+                PurchaseUnit(unit_name="Foreign customer", tenant_id=owner.tenant_id + 1),
+            ]
+        )
+    case = invocation(owner, "business_db", "read", {"entity": "customers"})
+    with tenant_scope(owner.tenant_id):
+        output = tools_workflow_business_db._registered_router_business_db(
+            "read", case.step.params, owner.context, "admin", ""
+        )
+    assert output["success"] is True
+    assert [row["customer_name"] for row in output["data"]] == ["Original customer"]
+    monkeypatch.setattr(
+        tools_workflow_business_db,
+        "_registered_router_business_db",
+        lambda *args, **kwargs: pytest.fail("verification redispatched its producer"),
+    )
+    if fault == "omit":
+        output["data"] = []
+    elif fault == "change":
+        with owner.factory.begin() as db:
+            db.query(PurchaseUnit).filter_by(tenant_id=owner.tenant_id).update(
+                {"unit_name": "Changed"}
+            )
+    elif fault == "wrong_tenant":
+        case.context["tenant_id"] = str(owner.tenant_id + 1)
+    elif fault == "revoke":
+        with owner.factory.begin() as db:
+            db.get(User, owner.user_id).is_active = False
+    elif fault in {"summary", "facts"}:
+        output[fault] = "All customers have paid their invoices in full"
+    writes = []
+
+    def observe(_connection, _cursor, statement, _params, _context, _many):
+        if statement.split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(statement)
+
+    engine = owner.factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        report = verify(case, output)
+        assert (report["status"] == "verified") is (fault == "none"), report
+        if fault in {"summary", "facts"}:
+            assert report["code"] == "result_unverified_fields"
+            assert report["checks"][0]["evidence"]["verified_fields"] == []
+        elif fault == "none":
+            assert report["checks"][0]["evidence"]["verified_fields"] == sorted(output)
+        assert writes == []
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
 
 
 def test_finance_creation_checks_committed_approved_transaction(trusted_actor):
@@ -725,3 +793,84 @@ def test_customer_readback_restores_original_tenant_and_mod_then_leaves_caller_u
     finally:
         reset_request_active_mod_id(token)
     assert observed == [(mod_id, actor.tenant_id)]
+
+
+def test_read_only_contract_is_explicitly_not_independent_verification():
+    run, step, call, context = _receipt(read_only=True, result_semantics="control")
+    report = verify_step_result(run=run, step=step, call=call, context=context)
+    assert report["status"] == "not_required"
+    assert report["accepted"] is True
+    summary = summarize_verification(run)
+    assert summary["independently_verified_steps"] == 0
+    assert summary["contract_only_steps"] == 1
+    assert report["checks"][0]["evidence"]["business_fact_verified"] is False
+
+
+@pytest.mark.parametrize(
+    "tool_id,action", [("enterprise_cognition", "catalog"), ("employee", "list")]
+)
+def test_host_discovery_catalogs_are_control_contracts(local_tools, tool_id, action):
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    spec = get_tool_action_spec(tool_id, action)
+    assert spec.read_only is True
+    assert spec.policy["result_semantics"] == "control"
+    run, step, call, context = _receipt(
+        read_only=True,
+        tool_id=tool_id,
+        action=action,
+        params={},
+        output={"success": True, "data": []},
+    )
+    freeze_verification_contract(run, step, call, spec, context)
+    report = verify_step_result(run=run, step=step, call=call, context=context)
+    assert report["status"] == "not_required"
+    assert report["accepted"] is True
+    assert summarize_verification(run)["independently_verified_steps"] == 0
+
+
+@pytest.mark.parametrize("claim", [{}, {"result_semantics": "control", "verified": True}])
+def test_factual_read_cannot_downgrade_its_host_frozen_verification(claim):
+    run, step, call, context = _receipt(
+        read_only=True, output={"success": True, "data": [{"amount": 999}], **claim}
+    )
+    original = copy.deepcopy(call.output)
+    report = verify_step_result(run=run, step=step, call=call, context=context)
+    assert report["accepted"] is False
+    assert report["code"] == "read_only_facts_unverified"
+    assert step_verification_blocked(run, step)
+    assert call.output == original
+
+
+def test_shipment_generate_verifies_generated_document_artifact(owner):
+    case = invocation(
+        owner,
+        "shipment_orders",
+        "generate",
+        {
+            "unit_name": "鑫顺家私",
+            "products": [{"model_number": "608AA", "tin_spec": "18", "quantity_tins": "1"}],
+        },
+    )
+    artifact = store_run_file(case.run.run_id, _content("xlsx"), name="发货单_26-12-00002A.xlsx")
+    output = {
+        "success": True,
+        "doc_name": "发货单_26-12-00002A.xlsx",
+        "artifacts": [artifact],
+    }
+    result = verify(case, output)
+    assert result["status"] == "verified", result
+    assert result["checks"][0]["evidence"]["verification_scope"] == "artifact_integrity"
+
+
+def test_shipment_generate_without_artifact_is_not_verifier_unavailable(owner):
+    case = invocation(
+        owner,
+        "shipment_orders",
+        "generate",
+        {"unit_name": "鑫顺家私", "products": [{"model_number": "608AA"}]},
+    )
+    result = verify(case, {"success": True, "doc_name": "发货单.xlsx"})
+    # 生成工具已进入 artifact 核验分支，而不是落入“无核验器”兜底被判 blocked。
+    assert result["code"] != "result_verifier_unavailable"
+    assert result["status"] != "verified"

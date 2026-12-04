@@ -12,9 +12,10 @@ import os
 import sqlite3
 import threading
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Iterator, cast
 
 from app.application.agent_orchestrator.run_audit_scope import (
     attach_child_result as attach_child_result,
@@ -28,6 +29,20 @@ _IDEMPOTENCY: dict[str, dict[str, Any]] = {}
 _IDEMPOTENCY_BINDINGS: dict[str, str] = {}
 _IDEMPOTENCY_LOCK = threading.Lock()
 _LIVE_OWNERS: set[str] = set()
+# 目录列举只为模型挑选工具，不是一次执行尝试；逐工具写拒绝审计会把
+# tools/list 拖到数百次审计写入，在并发下直接撞上客户端 30 秒超时。
+_CATALOG_LISTING: ContextVar[bool] = ContextVar("tool_catalog_listing", default=False)
+
+
+@contextmanager
+def catalog_listing() -> Iterator[None]:
+    token = _CATALOG_LISTING.set(True)
+    try:
+        yield
+    finally:
+        _CATALOG_LISTING.reset(token)
+
+
 _TENANT_TOOLS: dict[str, set[str]] = {}
 _ENTITY_READ_PERMISSIONS: dict[str, str] = {
     "customers": "customer.view",
@@ -133,13 +148,14 @@ def _denial(
     try:
         from app.utils.logging.audit_logger import audit_log
 
-        audit_log(
-            event_type,
-            user_id=user_id or None,
-            success=False,
-            severity="warning",
-            details=audit,
-        )
+        if not _CATALOG_LISTING.get():
+            audit_log(
+                event_type,
+                user_id=user_id or None,
+                success=False,
+                severity="warning",
+                details=audit,
+            )
     except RECOVERABLE_ERRORS:
         pass
     return {
@@ -226,9 +242,23 @@ def actor_tool_denial(
     action: str,
     context: dict[str, Any] | None,
     params: dict[str, Any] | None = None,
+    *,
+    resolved_actor: Any | None = None,
+    resolved_spec: ToolActionSpecV2 | None = None,
 ) -> dict[str, Any] | None:
-    """Deny when a sealed actor, tenant owner, or employee allowlist does not grant this tool."""
+    """Deny when a sealed actor, tenant owner, or employee allowlist does not grant this tool.
+
+    ``resolved_actor`` lets a caller that already bound the actor once (for
+    example a tool catalog listing over hundreds of actions) reuse it instead of
+    re-reading the session and mod rows for every action.
+    """
     ctx = dict(context or {})
+    if tool_id == "super_employee":
+        from app.application.super_employee.canonical import execution_denial
+
+        denied = execution_denial(ctx, params)
+        if denied is not None:
+            return denied
     if "_credential_authorization" in ctx:
         from app.application.aiopen.service import api_key_permits_execution
 
@@ -269,7 +299,12 @@ def actor_tool_denial(
     tenant_denial = _tenant_tool_denial(tool_id, action, ctx)
     if tenant_denial is not None:
         return tenant_denial
-    spec = get_tool_action_spec(tool_id, action)
+    spec = resolved_spec if resolved_spec is not None else get_tool_action_spec(tool_id, action)
+    if resolved_spec is not None and (resolved_spec.tool_id, resolved_spec.action) != (
+        str(tool_id),
+        str(action),
+    ):
+        spec = None
     if (
         not isinstance(ctx.get("_actor_authorization"), dict)
         and "employee_tool_allowlist" not in ctx
@@ -297,7 +332,7 @@ def actor_tool_denial(
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
     try:
-        actor = _bound_actor(ctx)
+        actor = resolved_actor if resolved_actor is not None else _bound_actor(ctx)
         if tool_id == "business_db" and action in {"read", "write"}:
             tenant = getattr(actor, "tenant_id", None)
             if type(tenant) is not int or tenant <= 0:
@@ -437,22 +472,31 @@ def _approval_expired(repository: object, run_id: str) -> bool:
 
 
 def approval_execution_denial(
-    tool_id: str, action: str, context: dict[str, Any] | None
+    tool_id: str,
+    action: str,
+    context: dict[str, Any] | None,
+    *,
+    managed_write: bool = False,
 ) -> dict[str, Any] | None:
     """Block a business write while this task is waiting, rejected, cancelled, or expired.
 
-    Caller-supplied approval_id and approved flags are ignored. A task with no
-    lifecycle row is an ordinary ERP call and is left alone.
+    Caller-supplied approval fields are ignored. Writes associated with a local
+    lifecycle record also need the authoritative queue binding.
     """
     ctx = dict(context or {})
     task_id = str(ctx.get("task_id") or ctx.get("run_id") or "").strip()
     if not task_id:
         return None
     from app.application.agent_orchestrator.task_execution_repository import (
+        find_unbound_local_execution,
         locate_task_execution,
     )
 
-    repository, row = locate_task_execution(str(ctx.get("run_id") or task_id), fallback_id=task_id)
+    run_id = str(ctx.get("run_id") or task_id)
+    repository, row = locate_task_execution(run_id, fallback_id=task_id)
+    unbound = repository is None and managed_write
+    if unbound:
+        repository, row = find_unbound_local_execution(run_id, task_id)
     if repository is None or row is None:
         return None
     approval_run_id = str(getattr(row, "run_id", "") or "")
@@ -483,7 +527,7 @@ def approval_execution_denial(
     expired = _approval_expired(repository, approval_run_id) or (
         str(getattr(row, "last_error_code", "") or "") == "approval_timeout"
     )
-    if state not in {"waiting_approval", "rejected", "cancelled"} and not expired:
+    if state not in {"waiting_approval", "rejected", "cancelled"} and not expired and not unbound:
         return None
     if expired:
         reason = "approval_expired"
@@ -494,6 +538,9 @@ def approval_execution_denial(
     elif state == "cancelled":
         reason = "approval_cancelled"
         message = "任务已取消，已拒绝执行"
+    elif unbound and state != "waiting_approval":
+        reason = "approval_authority_unavailable"
+        message = "原任务的审批队列未绑定，已拒绝写入"
     else:
         reason = "approval_required"
         message = "任务仍在等待审批，已拒绝执行"

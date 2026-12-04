@@ -54,8 +54,99 @@ if TYPE_CHECKING:
 
 _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
 logger = logging.getLogger(__name__)
+_STATIC_TOOL_DEFINITIONS: tuple[tuple[tuple[str, str], ...], list[Tool]] = ((), [])
+
+
+def _static_tool_definitions() -> list[Tool]:
+    """Return the product capability catalog without per-account authorization.
+
+    The catalog only tells the model which capability pairs exist. Real
+    permission is checked by ``capability_describe``/``execute_action`` against
+    the live bound actor. Re-authorizing hundreds of actions here made every
+    session start pay hundreds of DB/Mod loads and time out the MCP client.
+    """
+    global _STATIC_TOOL_DEFINITIONS
+    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
+
+    pairs = tuple(sorted(build_tool_specs_v2()))
+    cached_pairs, cached = _STATIC_TOOL_DEFINITIONS
+    if cached_pairs != pairs:
+        cached = mcp_tool_definitions(pairs)
+        _STATIC_TOOL_DEFINITIONS = (pairs, cached)
+    return cached
+
+
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
+_NUMERIC_INT = re.compile(r"-?\d+")
+_NUMERIC_FLOAT = re.compile(r"-?(?:\d+\.\d*|\d*\.\d+|\d+)")
+
+
+def _schema_scalar_type(schema: dict[str, Any], value: Any) -> str | None:
+    declared = schema.get("type")
+    if isinstance(declared, str):
+        return declared
+    if isinstance(declared, list):
+        if isinstance(value, str) and "string" in declared:
+            return "string"
+        for candidate in ("integer", "number", "object", "array", "string", "boolean"):
+            if candidate in declared:
+                return candidate
+    return None
+
+
+def _schema_object_properties(schema: dict[str, Any]) -> dict[str, Any]:
+    properties: dict[str, Any] = {}
+    declared = schema.get("properties")
+    if isinstance(declared, dict):
+        properties.update(declared)
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    properties.update(_schema_object_properties(branch))
+    return properties
+
+
+def _schema_array_items(schema: dict[str, Any]) -> Any:
+    if "items" in schema:
+        return schema["items"]
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict) and "items" in branch:
+                    return branch["items"]
+    return None
+
+
+def coerce_schema_scalars(schema: Any, value: Any) -> Any:
+    """按 schema 声明的 integer/number 规范化纯数字字符串。
+
+    模型偶尔把数字字段写成字符串（如 ``"limit": "20"``）。契约其余部分仍然从严，
+    只把绑定到 integer/number 的纯数字字符串转回数字，避免这种字面漂移让整次
+    调用以 ``schema_validation_failed`` 失败。
+    """
+    if not isinstance(schema, dict):
+        return value
+    declared = _schema_scalar_type(schema, value)
+    if isinstance(value, dict) and declared in (None, "object"):
+        properties = _schema_object_properties(schema)
+        return {
+            key: coerce_schema_scalars(properties[key], item) if key in properties else item
+            for key, item in value.items()
+        }
+    if isinstance(value, list) and declared in (None, "array"):
+        items = _schema_array_items(schema)
+        return [coerce_schema_scalars(items, item) for item in value] if items else value
+    if isinstance(value, str):
+        text = value.strip()
+        if declared == "integer" and _NUMERIC_INT.fullmatch(text):
+            return int(text)
+        if declared == "number" and _NUMERIC_FLOAT.fullmatch(text):
+            return float(text)
+    return value
 
 
 def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
@@ -136,6 +227,15 @@ class XiaoxToolBridge:
         self.plan_review_config: Any | None = None
 
     def _check_gate(self, binding: XiaoxBinding, spec: ToolActionSpecV2, params: dict) -> None:
+        from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
+        from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+        try:
+            check_subtask_execution(
+                binding.run, self.store.repository.get, action=f"{spec.tool_id}.{spec.action}"
+            )
+        except SubtaskContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
         from app.application.enterprise_cognition.execution import validate_goal_action
         from app.application.enterprise_cognition.goals import GoalBindingError
 
@@ -168,7 +268,12 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("gate_denied", reason)
 
     @staticmethod
-    def _allowed(spec: ToolActionSpecV2, binding: XiaoxBinding, params=None) -> bool:
+    def _allowed(
+        spec: ToolActionSpecV2,
+        binding: XiaoxBinding,
+        params=None,
+        resolved_actor: Any | None = None,
+    ) -> bool:
         if spec.tool_id in _CONTROL_TOOLS:
             return False
         if (spec.tool_id, spec.action) == ("conversation_history", "read_attachment"):
@@ -190,7 +295,16 @@ class XiaoxToolBridge:
         allowlist = binding.metadata.get("allowed_actions")
         if allowlist is not None and f"{spec.tool_id}.{spec.action}" not in allowlist:
             return False
-        return actor_tool_denial(spec.tool_id, spec.action, binding.context, params or {}) is None
+        return (
+            actor_tool_denial(
+                spec.tool_id,
+                spec.action,
+                binding.context,
+                params or {},
+                resolved_actor=resolved_actor,
+            )
+            is None
+        )
 
     @contextmanager
     def _scope(self, token: str) -> Iterator[XiaoxBinding]:
@@ -200,7 +314,12 @@ class XiaoxToolBridge:
             yield binding
 
     @classmethod
-    def visible_actions(cls, binding: XiaoxBinding, words: list[str]) -> Iterator[ToolActionSpecV2]:
+    def visible_actions(
+        cls,
+        binding: XiaoxBinding,
+        words: list[str],
+        resolved_actor: Any | None = None,
+    ) -> Iterator[ToolActionSpecV2]:
         from app.application.capability_catalog import authorized_tool_specs
 
         allowed_actions = binding.metadata.get("allowed_actions")
@@ -222,14 +341,12 @@ class XiaoxToolBridge:
                 text = f"{spec.tool_id}.{spec.action} {spec.description}".casefold()
                 if not any(word in text for word in words):
                     continue
-            if cls._allowed(spec, binding):
+            if cls._allowed(spec, binding, resolved_actor=resolved_actor):
                 yield spec
 
     def list_tool_definitions(self, token: str) -> list[Tool]:
-        with self._scope(token) as binding:
-            return mcp_tool_definitions(
-                (spec.tool_id, spec.action) for spec in self.visible_actions(binding, [])
-            )
+        with self._scope(token):
+            return _static_tool_definitions()
 
     def invoke(self, token: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
@@ -245,6 +362,18 @@ class XiaoxToolBridge:
                 raise XiaoxBindingError("unknown_tool", "工具不属于当前运行接口")
             if name == "execute_action" and isinstance(arguments.get("params"), dict):
                 self.action_parameters(arguments)
+            # Receipt reads and user input remain available during handoff.
+            # Resume the original prepared proposal before admitting new work.
+            if name in {
+                "execute_action",
+                "execute_employee",
+                "task_plan_read",
+                "task_plan_revise",
+                *DIRECT_ACTION_TOOLS,
+            }:
+                from app.infrastructure.xiaox.plan_migrations import resume_pending_plan_migration
+
+                binding = resume_pending_plan_migration(self, binding)
             binding = self.store.admit_tool_invocation(
                 binding.run_id, name, arguments, generation=binding.metadata["generation"]
             )
@@ -259,10 +388,11 @@ class XiaoxToolBridge:
                     "action": action,
                     "call_id": arguments.get("call_id"),
                     "schema_digest": arguments.get("schema_digest"),
+                    "goal_node_id": arguments.get("goal_node_id", ""),
                     "params": {
                         key: value
                         for key, value in arguments.items()
-                        if key not in {"call_id", "schema_digest"}
+                        if key not in {"call_id", "schema_digest", "goal_node_id"}
                     },
                 }
                 name = "execute_action"
@@ -375,6 +505,10 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
+        if name in {"task_plan_read", "task_plan_revise"}:
+            from app.infrastructure.xiaox.hierarchy_tools import invoke_plan_tool
+
+            return invoke_plan_tool(self, binding, name, arguments)
         if name == "task_recovery_context":
             from app.infrastructure.xiaox.plan_revisions import recovery_context
 
@@ -425,9 +559,11 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("permission_denied", "当前账号或员工未获授权使用该能力")
         return spec
 
-    def _evidence(self, binding: XiaoxBinding, call_id: str) -> dict[str, Any]:
+    def _evidence(
+        self, binding: XiaoxBinding, call_id: str, *, dispatched: bool = False
+    ) -> dict[str, Any]:
         binding = self.store.check_current(
-            binding.run_id, generation=binding.metadata["generation"]
+            binding.run_id, generation=binding.metadata["generation"], check_budget=not dispatched
         )
         call = binding.metadata.get("calls", {}).get(call_id)
         if call is None:
@@ -438,7 +574,12 @@ class XiaoxToolBridge:
         saved = self.store.record_call(
             binding.run_id, call_id, child_run_id=receipt.get("run_id", ""), receipt=receipt
         )
-        return dict(saved.metadata["calls"][call_id]["receipt"])
+        from app.infrastructure.xiaox.receipts import call_feedback
+
+        return {
+            **saved.metadata["calls"][call_id]["receipt"],
+            "feedback": call_feedback(saved, call_id),
+        }
 
     @staticmethod
     def action_parameters(args: dict[str, Any]) -> dict[str, Any]:
@@ -461,6 +602,8 @@ class XiaoxToolBridge:
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
+        params = coerce_schema_scalars(spec.input_schema, params)
+        args = {**args, "params": params}
         from app.application.agent_runtime.task_complexity import execution_advice
 
         if advice := execution_advice(binding, spec, params):
@@ -518,6 +661,13 @@ class XiaoxToolBridge:
         call_id = args.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
+        from app.application.agent_runtime.goal_admission import require_goal_inventory
+        from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+
+        try:
+            require_goal_inventory(binding.run)
+        except AgentRuntimeContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
         safe_read = spec.is_read_only_call(params) and spec.risk == "low"
         review, approval_preview = {}, ""
         isolated_artifact = False
@@ -609,6 +759,8 @@ class XiaoxToolBridge:
             generation=binding.metadata["generation"],
             cost_units=spec.cost_units,
             isolated_artifact=isolated_artifact,
+            goal_node_id=args.get("goal_node_id", ""),
+            schema_digest=args.get("schema_digest"),
         )
         if not created:
             return self._evidence(self.store.get(binding.run_id), call_id)
@@ -676,16 +828,12 @@ class XiaoxToolBridge:
                 self.orchestrator.execute_dispatched_run(child.run_id)
             except BOUNDARY_ERRORS:
                 logger.exception("Xiaox child dispatch failed: %s", child.run_id)
-                # Reuse the orchestrator's durable failure transition. A started
-                # effect remains blocked for reconciliation; an untouched read
-                # can fail without stranding the parent's call reservation.
                 self.orchestrator.fail_dispatched_run(child.run_id, open_effects=not safe_read)
-                # Settle only the original persisted call before surfacing the
-                # original fault to the MCP request boundary. Programming errors
-                # must not be translated into an ordinary business failure.
-                self._evidence(self.store.get(binding.run_id), call_id)
+                self._evidence(binding, call_id, dispatched=True)
                 raise
-        return self._evidence(self.store.get(binding.run_id), call_id)
+            # Return the admitted call's receipt even if dispatch consumed the budget.
+            return self._evidence(binding, call_id, dispatched=True)
+        return self._evidence(binding, call_id)
 
     @staticmethod
     def _check_schema(spec: ToolActionSpecV2, args: dict[str, Any]) -> None:
@@ -697,10 +845,16 @@ class XiaoxToolBridge:
 
     @staticmethod
     def _child_context(binding: XiaoxBinding, call: dict[str, Any]) -> dict[str, Any]:
-        from app.application.agent_orchestrator.budget import AI_COST_BUDGET_KEYS
+        from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS
 
         context = binding.context
         context.pop("desktop_navigation", None)
+        from app.infrastructure.xiaox.hierarchy_tools import CHILD_DATA_FIELDS
+
+        selected = call.get("context_keys")
+        if selected is not None:
+            for key in CHILD_DATA_FIELDS - set(selected):
+                context.pop(key, None)
         for key in (
             *AI_COST_BUDGET_KEYS,
             "run_id",
@@ -724,7 +878,7 @@ class XiaoxToolBridge:
             for artifact in goal.get("request", {}).get("attachments", [])
             if artifact.get("source") == "owned_elt_upload"
         ]
-        if upload_ids:
+        if upload_ids and (selected is None or "attachment_upload_ids" in selected):
             context["attachment_upload_ids"] = upload_ids
         if call.get("budget_units") is not None:
             context["ai_cost_budget_units"] = call["budget_units"]
@@ -737,4 +891,10 @@ class XiaoxToolBridge:
             root_run_id=str(context.get("root_run_id") or binding.run_id),
             source="xiaox_runtime",
         )
+        if call.get("goal_node_id"):
+            context.update(
+                goal_node_id=call["goal_node_id"],
+                hierarchy_parent_node_id=call["hierarchy_parent_node_id"],
+                hierarchy_plan_version=call["hierarchy_plan_version"],
+            )
         return context

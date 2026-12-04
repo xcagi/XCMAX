@@ -23,18 +23,30 @@ from tests.fixtures.xiaox_http_runtime import (
 @pytest.fixture
 def reference_chat(dynamic_chat_runtime, monkeypatch):
     from app.application.ai_chat_app_service import AIChatApplicationService
+    from app.application.facades.tools_facade import execute_registered_workflow_tool
+    from app.db.models.product import Product
     from app.legacy.routes.conversation.compat_routes import router
 
     state = dynamic_chat_runtime
+    with state.actor.factory.begin() as db:
+        db.add_all(
+            [
+                Product(
+                    name=f"fixture {model}", model_number=model, tenant_id=state.actor.tenant_id
+                )
+                for model in ("first", "second")
+            ]
+        )
+    state.inventory_requirements = [
+        {"source": "查询候选", "kind": "read"},
+        {"source": "以选中名称新增客户", "kind": "write"},
+    ]
     state.business_calls = []
 
-    def dispatch(tool, action, _params):
+    def dispatch(tool, action, params):
         state.business_calls.append((tool, action))
         assert (tool, action) == ("products", "query"), "selection must never approve the write"
-        return {
-            "success": True,
-            "data": [{"id": 7, "model_number": "first"}, {"id": 8, "model_number": "second"}],
-        }
+        return execute_registered_workflow_tool(tool, action, params)
 
     def script(binding, text):
         state.assess(

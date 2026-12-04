@@ -347,6 +347,10 @@ def verify_independent_result(
     from app.application.agent_orchestrator.tool_spec import execution_tool_identity
 
     action = execution_tool_identity(step.tool_id, step.action, step.params)
+    if action == ("super_employee", "execute"):
+        from app.application.super_employee.canonical import verify_receipt
+
+        return verify_receipt(run=run, step=step, call=call, output=output, context=context)
     attachment_read = action == ("conversation_history", "read_attachment")
     employee = (
         str(
@@ -371,6 +375,13 @@ def verify_independent_result(
     from app.application.agent_orchestrator.verification_development import development_action
 
     development = action == ("employee", "execute") and bool(development_action(step.params)[1])
+    workbook_read = step.tool_id == "excel_analysis" and step.action in {
+        "read",
+        "structure",
+        "query",
+        "statistics",
+        "aggregate",
+    }
     catalog_action = step.tool_id == "catalog_products_v1" and step.action in {
         "append_price",
         "correct_price",
@@ -382,7 +393,10 @@ def verify_independent_result(
     )
 
     sales_action = step.tool_id == "sales" and step.action in SALES_ACTIONS
-    sales_closed_loop = action == ("sales", "execute_closed_loop")
+    sales_closed_loop = action in {
+        ("sales", "execute_closed_loop"),
+        ("sales", "verify_closed_loop"),
+    }
     purchase_action = step.tool_id == "purchase" and step.action in PURCHASE_ACTIONS
     finance_action = step.tool_id == "finance" and step.action in FINANCE_ACTIONS
     cognition_action = step.tool_id == "enterprise_cognition" and step.action in {
@@ -398,6 +412,7 @@ def verify_independent_result(
     surface_action = supports_surface_verification(step.tool_id, step.action)
     from app.application.agent_orchestrator.verification_multitask import (
         OPERATIONS,
+        canonical_employee_request,
         employee_payload,
     )
 
@@ -406,6 +421,14 @@ def verify_independent_result(
         and str(employee_payload(step.params).get("continuity_action") or "").strip() in OPERATIONS
     )
     employee_admission = action == ("employee", "execute") and employee == "clerk"
+    employee_canonical = action == ("employee", "execute") and canonical_employee_request(
+        step.params
+    )
+    employee_assignments = (
+        action == ("employee", "execute")
+        and isinstance(step.params.get("input"), dict)
+        and "assignments" in step.params["input"]
+    )
     office_stage = action == ("excel_import", "office_stage")
     template_mutation = step.tool_id == "document_template" and step.action in {
         "create",
@@ -413,11 +436,28 @@ def verify_independent_result(
         "delete",
     }
     business_write = action == ("business_db", "write")
+    business_read = action in {
+        ("sales", "query"),
+        ("sales", "list"),
+        ("sales", "get_orders"),
+        ("business_db", "read"),
+        ("business_db", "query"),
+        ("business_db", "list"),
+        ("customers", "query"),
+        ("products", "query"),
+        ("materials", "query"),
+        ("materials", "list"),
+        ("shipment_records", "query"),
+        ("shipment_records", "list"),
+    }
     shipment_mutation = step.tool_id == "shipment_records" and step.action in {
         "create",
         "update",
         "delete",
     }
+    # 发货单文档生成：结果为受控 shipment_outputs 下的 xlsx，生成时登记为 run 产物，
+    # 走 artifact 完整性核验，而不是落入「无核验器」被判 blocked。
+    shipment_generate = action == ("shipment_orders", "generate")
     stock_movement = step.tool_id == "inventory" and step.action in {"stock_in", "stock_out"}
     dataset_ingest = action in {
         ("dataset_rag", "ingest_document"),
@@ -448,6 +488,7 @@ def verify_independent_result(
         or attachment_read
         or workbook_write
         or development
+        or workbook_read
         or sales_action
         or sales_closed_loop
         or purchase_action
@@ -456,12 +497,17 @@ def verify_independent_result(
         or kellai_action
         or surface_action
         or employee_admission
+        or employee_canonical
+        or bool(employee)
+        or employee_assignments
         or elt_preview
         or employee_completion
         or office_stage
         or template_mutation
         or business_write
+        or business_read
         or shipment_mutation
+        or shipment_generate
         or stock_movement
         or dataset_ingest
         or dataset_rebuild
@@ -509,6 +555,12 @@ def verify_independent_result(
             )
 
             return verify_surface_result(run, step, call, output, context)
+        if employee_assignments:
+            from app.application.employee_runtime.orchestrator import verify_assignment_completion
+
+            return verify_assignment_completion(run, step, call, context, output=output) or _report(
+                "inconclusive", "employee_assignment_unverified", "employee_assignment_run"
+            )
         if development:
             from app.application.agent_orchestrator.verification_development import (
                 verify_development,
@@ -519,12 +571,36 @@ def verify_independent_result(
             from app.application.agent_orchestrator.verification_workbook import verify_workbook
 
             return verify_workbook(run, step, call, output, context)
+        if workbook_read:
+            from app.application.agent_orchestrator.verification_workbook import (
+                verify_workbook_read,
+            )
+
+            return verify_workbook_read(step, output, context)
+        if employee_canonical:
+            from app.application.agent_orchestrator.verification_multitask import (
+                verify_canonical_employee_completion,
+            )
+
+            return verify_canonical_employee_completion(run, step, call, output, context, employee)
         if employee_completion:
             from app.application.agent_orchestrator.verification_multitask import (
                 verify_employee_completion,
             )
 
             return verify_employee_completion(run, step, call, output, context, employee)
+        if employee and not file_action and not employee_admission:
+            from app.application.agent_orchestrator.subtask_contracts import (
+                verify_native_employee_completion,
+            )
+            from app.application.agent_orchestrator.verification_cognition import (
+                verify_super_employee_completion,
+            )
+
+            for reader in (verify_super_employee_completion, verify_native_employee_completion):
+                report = reader(run, step, call, output, context)
+                if report is not None:
+                    return report
         if employee_admission:
             return _employee_admission(run, step, call, output, context)
         if office_stage:
@@ -545,6 +621,12 @@ def verify_independent_result(
             )
 
             return verify_independent_business_write(step, output, context)
+        if business_read:
+            from app.application.business_db_write_verification import (
+                verify_independent_business_read,
+            )
+
+            return verify_independent_business_read(step, output, context)
         if shipment_mutation:
             from app.application.shipment_app_service import verify_agent_shipment_mutation
 
@@ -554,9 +636,16 @@ def verify_independent_result(
 
             return verify_agent_stock_movement(step, output, context)
         if sales_closed_loop:
-            from app.application.sales.verification import verify_agent_closed_loop
+            from app.application.sales.verification import (
+                verify_agent_closed_loop,
+                verify_agent_closed_loop_read,
+            )
 
-            return verify_agent_closed_loop(step, output, context)
+            return (
+                verify_agent_closed_loop_read(step, output, context)
+                if step.action == "verify_closed_loop"
+                else verify_agent_closed_loop(step, output, context)
+            )
         if dataset_rebuild:
             from app.application.dataset_rag.rebuild_coordinator import verify_agent_rebuild
 

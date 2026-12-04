@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from app.application.admin_control.employee_run import EmployeeWork
 from app.application.admin_control.protocols import JsonObject
-
-from .employee_run import EmployeeWork
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentStep
@@ -60,6 +59,7 @@ class CanonicalEmployeeBackend:
         )
 
     def execute(self, work: EmployeeWork, run_id: int) -> JsonObject:
+        from app.application.admin_control.employee_run import _scope
         from app.application.agent_orchestrator.business_action_ledger import canonical_hash
         from app.application.agent_orchestrator.run_models import AgentStep
         from app.application.agent_orchestrator.tool_executor import execute_with_tool_deadline
@@ -68,8 +68,6 @@ class CanonicalEmployeeBackend:
             get_tool_action_spec,
         )
         from app.application.employee_runtime.executor import execute_employee_task_local
-
-        from .employee_run import _scope
 
         class LocalInvocation:
             def execute(self, _step: AgentStep, *, runtime_context: JsonObject) -> JsonObject:

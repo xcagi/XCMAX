@@ -362,6 +362,7 @@ def observer(monkeypatch):
     yield calls
     for name, handler in (
         ("after_flush", source_events._capture),
+        ("after_flush_postexec", source_events._finalize_file_observations),
         ("after_commit", source_events._committed),
         ("after_soft_rollback", source_events._rolled_back),
     ):
@@ -381,13 +382,23 @@ def test_observer_only_committed_changes_and_nested_rollback(world, observer):
         assert observer == []
         db.commit()
     assert len(observer) == 1
-    assert observer[0][1] == {
+    observed = observer[0][1]
+    assert {
+        key: observed[key]
+        for key in ("tenant_id", "mod_id", "entity_type", "entity_id", "source_table")
+    } == {
         "tenant_id": 11,
         "mod_id": "",
         "entity_type": "order",
         "entity_id": "101",
         "source_table": "sales_orders",
     }
+    assert observed["changes_complete"] is True
+    change = observed["changes"][0]
+    assert change["operation"] == "updated"
+    assert change["fields"] == ["delivered_quantity"]
+    assert change["before_known"] is True
+    assert change["before_sha256"] != change["after_sha256"]
     with tenant_scope(11), sessions() as db:
         db.get(SalesOrderItem, 401).delivered_quantity = 4
         db.flush()
@@ -415,6 +426,30 @@ def test_observer_nested_commit_waits_for_outer_and_publish_failure_is_nonfatal(
         db.commit()
     with tenant_scope(11), sessions() as db:
         assert db.get(SalesOrderItem, 401).delivered_quantity == 7
+
+
+def test_observer_retains_nested_change_evidence_without_broadcasting_values(world, observer):
+    _, sessions, *_ = world
+    with tenant_scope(11), sessions() as db:
+        item = db.get(SalesOrderItem, 401)
+        item.delivered_quantity = 3
+        db.flush()
+        with db.begin_nested():
+            item.delivered_quantity = 5
+        db.commit()
+    assert len(observer) == 1
+    changes = observer[0][1]["changes"]
+    assert len(changes) == 2
+    assert all(change["record"] == {"id": "401"} for change in changes)
+    assert all(change["fields"] == ["delivered_quantity"] for change in changes)
+    assert changes[0]["after_sha256"] == changes[1]["before_sha256"]
+    with tenant_scope(11), sessions() as db:
+        db.delete(db.get(SalesOrderItem, 401))
+        db.commit()
+    deleted = observer[-1][1]["changes"][0]
+    assert deleted["operation"] == "deleted"
+    assert deleted["before_known"] is False
+    assert deleted["before_sha256"] is None
 
 
 def test_migration_and_bootstrap_provision_only_derived_tables():
@@ -530,6 +565,7 @@ async def test_committed_orm_change_reaches_running_neurobus_and_refreshes(world
         await bus.stop()
         for name, handler in (
             ("after_flush", source_events._capture),
+            ("after_flush_postexec", source_events._finalize_file_observations),
             ("after_commit", source_events._committed),
             ("after_soft_rollback", source_events._rolled_back),
         ):

@@ -2,6 +2,7 @@ import type { AgentArtifact, AgentRun, AgentRunEvent, AgentRunStep, AgentTaskSum
 import type { TaskItem, TaskStatus } from '@/composables/useChatPersistence'
 import { asArray, asRecord, asString } from '@/utils/typeGuards'
 import { runHasUncertainReceipt, taskHasUncertainReceipt } from '@/utils/agentRunExecution'
+import { taskStateDimensions } from '@/utils/taskWorkspacePresentation'
 
 export interface AgentTaskContext {
   task_id: string
@@ -120,7 +121,7 @@ function capabilitiesOf(run: AgentRun) {
   const status = asString(run.status)
   if (runHasUncertainReceipt(run)) return { approve: false, pause: false, resume: false, cancel: false, retry: false, evidence: true }
   return {
-    approve: status === 'waiting_user',
+    approve: status === 'waiting_user' && taskStateDimensions(run).approval_status === 'pending',
     pause: ['queued', 'planning', 'running', 'retrying', 'waiting_user'].includes(status),
     resume: status === 'paused',
     cancel: ['queued', 'planning', 'running', 'retrying', 'waiting_user', 'paused', 'blocked'].includes(status),
@@ -192,6 +193,7 @@ export function groupAgentRunsIntoTasks(runs: AgentRun[]): TaskItem[] {
           finalOutput: current.final_output || {},
           capabilities: capabilitiesOf(current),
           rawRunStatus: rawStatus,
+          stateDimensions: taskStateDimensions(current),
         },
       }
     })
@@ -219,8 +221,9 @@ export function taskSummariesToTaskItems(tasks: AgentTaskSummary[]): TaskItem[] 
       const updatedAt = timestamp(summary.updated_at || activeRun?.updated_at) || Date.now()
       const canonicalProgress = Number(summary.progress?.percent)
       const hasCanonicalProgress = Number.isFinite(canonicalProgress)
+      const summaryMetadata = asRecord(summary.metadata)
+      const summaryArtifacts = asArray<AgentArtifact>(summaryMetadata.artifacts)
       if (!base) {
-        const summaryMetadata = asRecord(summary.metadata)
         const businessResult = asRecord(summaryMetadata.business_result)
         return {
           id: `agent_task_${summary.task_id}`,
@@ -247,6 +250,8 @@ export function taskSummariesToTaskItems(tasks: AgentTaskSummary[]): TaskItem[] 
             execution: summary.execution,
             capabilities: capabilities || {},
             rawRunStatus: rawStatus,
+            stateDimensions: taskStateDimensions(summary),
+            artifacts: summaryArtifacts,
             finalOutput: Object.keys(businessResult).length ? { business_result: businessResult } : {},
           },
         }
@@ -270,6 +275,10 @@ export function taskSummariesToTaskItems(tasks: AgentTaskSummary[]): TaskItem[] 
           execution: summary.execution,
           capabilities: capabilities || asRecord(base.payload).capabilities || {},
           rawRunStatus: rawStatus,
+          stateDimensions: taskStateDimensions(summary),
+          artifacts: asRecord(base.payload).artifacts && asArray(asRecord(base.payload).artifacts).length
+            ? asRecord(base.payload).artifacts
+            : summaryArtifacts,
         },
       }
     })

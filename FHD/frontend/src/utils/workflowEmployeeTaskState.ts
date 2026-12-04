@@ -1,7 +1,7 @@
 import type { AgentTaskSummary } from '@/api/agentRuns'
 import type { WorkflowEmployeeSpaceSnapshot } from '@/stores/workflowEmployeeSpace'
 import { taskHasUncertainReceipt } from '@/utils/agentRunExecution'
-import { taskProgressPercent, taskStatusLabel } from '@/utils/taskWorkspacePresentation'
+import { taskProgressPercent, taskStatusLabel, taskStatusOf } from '@/utils/taskWorkspacePresentation'
 import { asArray, asRecord, asString } from '@/utils/typeGuards'
 
 const RUNNING = new Set(['running', 'claimed', 'retrying'])
@@ -111,7 +111,7 @@ export function employeeTaskSnapshot(input: {
     : uncertain || status === 'unknown'
       ? '执行结果待核对'
       : task
-        ? (status === task.status && task.progress?.stage) || taskStatusLabel(status)
+        ? (status === task.status && task.progress?.stage) || taskStatusLabel(status === task.status ? taskStatusOf(task) : status)
         : input.enabled
           ? '待命 · 当前无任务'
           : '未启用 · 当前无任务'

@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
+from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS, is_database_lock_error
 
 logger = logging.getLogger(__name__)
 
@@ -34,29 +34,8 @@ DEFAULT_RETRY_BACKOFF = 2.0  # exponential backoff multiplier
 
 
 def is_database_locked_error(error: Exception) -> bool:
-    """
-    Check if an exception is a database locked error.
-
-    Args:
-        error: The exception to check
-
-    Returns:
-        True if the error indicates a database lock issue
-    """
-    error_str = str(error).lower()
-    error_type = type(error).__name__.lower()
-
-    locked_indicators = [
-        "database is locked",
-        "database locked",
-        "sqlite3.operationalerror",
-        "operationalerror",
-        "locked",
-    ]
-
-    return any(indicator in error_str for indicator in locked_indicators) or any(
-        indicator in error_type for indicator in locked_indicators
-    )
+    """Compatibility entry for the shared, evidence-based SQLite classifier."""
+    return is_database_lock_error(error)
 
 
 def with_sqlite_retry(

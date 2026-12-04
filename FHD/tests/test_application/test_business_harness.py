@@ -30,8 +30,9 @@ def test_context_creates_task_and_turn_without_reusing_conversation_id() -> None
     assert context["business_harness_protocol"] == BUSINESS_HARNESS_PROTOCOL
 
 
-def test_terminal_result_exposes_bounded_business_facts_and_event_identity() -> None:
-    run = AgentRun(user_id="7", message="新增客户", status="completed")
+@pytest.mark.parametrize("run_status", ["completed", "succeeded"])
+def test_terminal_result_exposes_bounded_business_facts_and_event_identity(run_status) -> None:
+    run = AgentRun(user_id="7", message="新增客户", status=run_status)
     run.metadata["runtime_context"] = {
         "conversation_id": "conv-1",
         "turn_id": "turn-1",
@@ -142,11 +143,12 @@ def test_terminal_projection_exposes_executed_tool_steps_as_thinking() -> None:
     assert conversation.save_message.call_args.kwargs["content"].count("删除文档") == 1
 
 
-def test_text_only_order_request_is_not_a_completed_business_result() -> None:
+@pytest.mark.parametrize("run_status", ["completed", "succeeded"])
+def test_text_only_order_request_is_not_a_completed_business_result(run_status) -> None:
     run = AgentRun(
         user_id="2",
         message="请开一张测试订单：客户闭环验收，产品包装盒，数量1。开单后提交审批，并生成可下载的单据文件。",
-        status="completed",
+        status=run_status,
     )
     run.final_output = {
         "chat_payload": {
@@ -162,6 +164,27 @@ def test_text_only_order_request_is_not_a_completed_business_result() -> None:
     assert result["status"] == "failed"
     assert result["evidence"]["completed_tool_count"] == 0
     assert "没有工具调用" in result["summary"]
+
+
+@pytest.mark.parametrize("run_status", ["timed_out", "rejected"])
+def test_canonical_terminal_failure_withholds_late_success_and_remains_visible(run_status):
+    run = AgentRun(user_id="7", message="整理销售数据", status=run_status)
+    run.final_output["xiaox_result"] = {
+        "runtime": "xiaox",
+        "ok": True,
+        "business_completed": True,
+        "execution_state": "completed",
+        "output": "全部业务操作已完成。",
+        "session_messages": [{"role": "assistant", "content": "全部业务操作已完成。"}],
+    }
+    result = ensure_terminal_business_result(run)
+    assert result["status"] == run_status and result["success"] is False
+    assert result["business_completed"] is False
+    assert "已完成" not in result["summary"]
+    assert run.status == run_status
+    assert run.final_output["xiaox_result"]["ok"] is False
+    assert run.final_output["xiaox_result"]["session_messages"] == []
+    assert visible_chat_business_result(result) == result
 
 
 @pytest.mark.parametrize(

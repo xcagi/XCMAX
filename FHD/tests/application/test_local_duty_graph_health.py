@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -104,38 +104,24 @@ class TestLocalDutyGraphRoutes:
         assert resp.status_code == 200
         assert resp.json()["deployed"] is True
 
-    def test_employee_cron_jobs_ok(self, client: TestClient) -> None:
-        with (
-            patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sess",
-            ),
-            patch(
-                "app.application.employee_runtime.scheduler.get_employee_cron_jobs",
-                return_value=[
-                    {"job_id": "daily-orchestrator", "employee_id": "daily-orchestrator"}
-                ],
-            ),
+    def test_employee_cron_jobs_ok(self, client: TestClient, admin_employee) -> None:
+        with patch(
+            "app.application.employee_runtime.scheduler.get_employee_cron_jobs",
+            return_value=[{"job_id": "daily-orchestrator", "employee_id": "daily-orchestrator"}],
         ):
-            resp = client.get("/api/xcmax/local/employee-cron/jobs")
-        assert resp.status_code == 200
+            resp = client.get(
+                "/api/xcmax/local/employee-cron/jobs",
+                headers=admin_employee.actor.headers,
+            )
+        assert resp.status_code == 200, resp.text
         assert resp.json()["jobs"][0]["employee_id"] == "daily-orchestrator"
 
-    def test_employee_cron_job_run_ok(self, client: TestClient, tmp_path, monkeypatch) -> None:
+    def test_employee_cron_job_run_ok(
+        self, client: TestClient, tmp_path, monkeypatch, admin_employee
+    ) -> None:
+        actor = admin_employee.actor
         monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
         with (
-            patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sess",
-            ),
-            patch(
-                "app.infrastructure.auth.dependencies.resolve_session_user",
-                return_value=MagicMock(id=1),
-            ),
-            patch(
-                "app.application.session_account_meta.enrich_session_meta_with_tenant",
-                return_value={"tenant_id": 1, "account_kind": "admin"},
-            ),
             patch(
                 "app.domain.app_pure.auth_permission_resolver.require_allowed",
                 return_value=None,
@@ -152,19 +138,20 @@ class TestLocalDutyGraphRoutes:
             resp = client.post(
                 "/api/xcmax/local/employee-cron/jobs/daily-orchestrator/run",
                 json={"task": "run now", "input_data": {"x": 1}},
+                headers=actor.headers,
             )
-        assert resp.status_code == 200
+        assert resp.status_code == 200, resp.text
         assert resp.json()["success"] is True
         assert run_job.call_args.kwargs["task"] == "run now"
         assert run_job.call_args.kwargs["input_data"] == {
             "x": 1,
-            "user_id": 1,
-            "tenant_id": 1,
-            "session_id": "sess",
+            "user_id": actor.user_id,
+            "tenant_id": int(actor.tenant_id),
+            "session_id": actor.session_id,
             "workspace_root": str(tmp_path),
         }
-        assert run_job.call_args.kwargs["user_id"] == 1
-        assert run_job.call_args.kwargs["session_id"] == "sess"
+        assert run_job.call_args.kwargs["user_id"] == actor.user_id
+        assert run_job.call_args.kwargs["session_id"] == actor.session_id
         assert run_job.call_args.kwargs["workspace_root"] == str(tmp_path)
         permission.assert_called_once()
         assert permission.call_args.kwargs["route"] == "/local/employees/cron/execute"

@@ -168,12 +168,18 @@ jobs:
             tests/test_db/test_agent_schema_concurrency.py \
             tests/test_application/test_tool_cross_node_effects.py \
             tests/test_application/test_agent_task_admission.py \
+            tests/test_application/test_agent_state_snapshot.py \
+            tests/test_application/test_xiaox_lifecycle.py \
+            tests/test_application/test_xiaox_hierarchy_binding.py \
+            tests/test_application/test_xiaox_plan_migrations.py \
+            tests/test_application/test_xiaox_migration_storage.py \
             tests/test_application/test_task_execution_repository.py \
             tests/test_application/test_task_event_durability.py \
             tests/test_application/test_task_dispatcher.py \
             tests/test_application/test_agent_loop.py \
             tests/application/test_employee_runtime_write_approval.py \
             tests/test_application/test_native_task_recovery.py \
+            tests/test_application/test_native_task_recovery_readback.py \
             tests/test_application/test_native_task_recovery_receipts.py \
             tests/test_application/test_approval_session_renewal.py \
             tests/test_application/test_cross_module_execution_transactions.py \

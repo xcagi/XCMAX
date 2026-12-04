@@ -32,6 +32,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_pending_state,
     execution_result_states,
+    verification_supports_business_completion,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -98,6 +99,13 @@ def freeze_verification_contract(
         "input_sha256": canonical_hash(call.params),
         "tool_version": str(spec.version) if spec else "",
         "read_only": bool(spec and spec.is_read_only_call(call.params)),
+        # Only the registered host contract may waive factual readback. A
+        # caller's output/params never decide whether their claims need proof.
+        "result_semantics": (
+            "control"
+            if step.action == "browser_wait_for"
+            else (spec.policy.get("result_semantics", "control") if spec else "control")
+        ),
         "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
     }
     if (step.tool_id, step.action) == ("reports", "export"):
@@ -340,6 +348,9 @@ def verify_step_result(
 def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
     from app.application.agent_orchestrator.verification_cognition import plan_admission_receipt
     from app.application.agent_orchestrator.verification_kellai import can_observe_kellai_delivery
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_admission,
+    )
 
     if "_credential_authorization" in context:
         from app.application.aiopen.service import api_key_permits_execution
@@ -351,8 +362,9 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
                 "checks": [],
             }
     delivery_observation = can_observe_kellai_delivery(run, step, call)
-    child_admission = (step.tool_id, step.action) == ("enterprise_cognition", "plan") and (
-        plan_admission_receipt(call.output)
+    child_admission = verified_employee_admission(step, call.output, context) or (
+        (step.tool_id, step.action) == ("enterprise_cognition", "plan")
+        and plan_admission_receipt(call.output)
     )
     pending = pending_execution_receipt(call.output)
     # A settled catalog rejection or historical save still needs signed readback.
@@ -398,6 +410,29 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
         output=copy.deepcopy(call.output),
         context=dict(context),
     )
+    if evidence.get("status") == "verified" and any(
+        (
+            check.get("source")
+            in {"employee_assignment_run", "native_employee_run", "super_employee_run"}
+            or (
+                check.get("source") == "canonical_employee_run"
+                and (check.get("evidence") or {}).get("assignment_task_id") == step.node_id
+                and ((run.metadata.get("plan") or {}).get("metadata") or {}).get(
+                    "assignment_protocol"
+                )
+                == "employee.assignments.v1"
+            )
+        )
+        and check.get("status") == "passed"
+        and (check.get("evidence") or {}).get("scope") == "task_admission"
+        and check["evidence"].get("admission_verified") is True
+        and check["evidence"].get("business_effect_verified") is False
+        for check in evidence.get("checks", [])
+    ):
+        # A frozen assignment was admitted; none of its dependents may consume
+        # that admission as completion. The existing pending-readback recovery
+        # observes this original call again, without dispatching another effect.
+        evidence = {**evidence, "status": "inconclusive", "code": "employee_assignment_pending"}
     if not Draft202012Validator(_READBACK_SCHEMA).is_valid(evidence):
         return {"status": "inconclusive", "code": "verification_evidence_invalid", "checks": []}
     checks = evidence["checks"]
@@ -419,7 +454,18 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
             "code": "original_delivery_observed_execution_unsettled",
             "checks": checks,
         }
-    if evidence["code"] == "result_verifier_unavailable" and contract["read_only"] and not pending:
+    if (
+        evidence["status"] == "inconclusive"
+        and evidence.get("code") == "result_verifier_unavailable"
+        and contract["read_only"]
+        and not pending
+        and contract.get("result_semantics") != "factual"
+    ):
+        # Specs that do not opt into factual readback are contract-only: a host
+        # readback that cannot run (missing adapter/scope) must not block a read
+        # that already returned successfully. An inconclusive or mismatch
+        # verdict from a running verifier still fails closed. Explicitly
+        # factual specs still fail closed below.
         if _declared_files(call.output):
             return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
         return {
@@ -430,10 +476,41 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
                     "check_id": "output_schema",
                     "status": "passed",
                     "source": "host_tool_contract",
-                    "evidence": {"schema_sha256": canonical_hash(schema)},
+                    "evidence": {
+                        "schema_sha256": canonical_hash(schema),
+                        "business_fact_verified": False,
+                    },
                 }
             ],
         }
+    if evidence["code"] == "result_verifier_unavailable" and contract["read_only"] and not pending:
+        if _declared_files(call.output):
+            return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
+        if contract.get("result_semantics") != "control":
+            return {
+                "status": "inconclusive",
+                "code": "read_only_facts_unverified",
+                "checks": [],
+            }
+        return {
+            "status": "not_required",
+            "code": "read_only_output_contract_checked",
+            "checks": [
+                {
+                    "check_id": "output_schema",
+                    "status": "passed",
+                    "source": "host_tool_contract",
+                    "evidence": {
+                        "schema_sha256": canonical_hash(schema),
+                        "business_fact_verified": False,
+                    },
+                }
+            ],
+        }
+    # A running verifier's failed or inconclusive verdict (including source
+    # mismatch) still fails closed, including during checkpoint readback.
+    # Only a missing adapter/scope (result_verifier_unavailable above) may
+    # stay a contract-checked observation for non-factual read-only specs.
     return evidence
 
 
@@ -444,6 +521,34 @@ def latest_step_call(run: AgentRun, step: AgentStep) -> ToolCall | None:
 def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool = False) -> bool:
     """Recognize known unfinished receipts; a block alone is not admission evidence."""
     states = {"pending", "accepted", "queued", "running", "processing"}
+    native_pending = {
+        id(row)
+        for row in execution_result_envelopes(output)
+        if row.get("runtime") == "xiaox"
+        and row.get("handler") == "agent"
+        and str(row.get("run_id") or "").startswith("run_")
+        and row.get("business_completed") is False
+        and execution_result_pending_state(row) in {"waiting_approval", "waiting_input"}
+    }
+    if native_pending:
+        states.update({"waiting_user", "waiting_approval", "waiting_input"})
+    data = output.get("data")
+    if (
+        isinstance(data, dict)
+        and (
+            (
+                data.get("assignment_protocol") == "employee.assignments.v1"
+                and data.get("validation_scope")
+                in {"agent_run_execution_receipt", "agent_run_admission_receipt"}
+            )
+            or data.get("validation_scope") == "canonical_agent_run"
+        )
+        and str(data.get("agent_run_id") or "").startswith("run_")
+        and data.get("business_success") is False
+    ):
+        # This shape permits observation only. The original SQL assignment
+        # verifier still has to validate every identity, grant and business fact.
+        states.update({"waiting_user", "waiting_approval", "waiting_input"})
     if include_blocked:
         states.add("blocked")
     return bool(
@@ -453,7 +558,7 @@ def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool =
             execution_result_states(row) & {"failed", "rejected", "cancelled", "expired"}
             or row.get("error_code")
             or (include_blocked and row.get("error"))
-            or row.get("ok") is False
+            or (row.get("ok") is False and id(row) not in native_pending)
             for row in execution_result_envelopes(output)
         )
     )
@@ -519,6 +624,32 @@ def preview_continuation_params(run: AgentRun, step: AgentStep, call: ToolCall) 
     return proposed if proposed != call.params else None
 
 
+def verification_supports_preview_observation(report: Any, output: Any) -> bool:
+    """Qualify a native ELT preview that must not count as a business effect."""
+    if not isinstance(report, dict) or not isinstance(output, dict):
+        return False
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    return bool(
+        report.get("protocol") == PROTOCOL
+        and report.get("status") == "verified"
+        and report.get("accepted") is True
+        and report.get("code") == "result_preview_verified"
+        and output.get("success") is True
+        and any(
+            isinstance(check, dict)
+            and check.get("check_id") == "elt_preview"
+            and check.get("source") == "elt_preview"
+            and check.get("status") == "passed"
+            and isinstance(check.get("evidence"), dict)
+            and check["evidence"].get("scope") == "preview_only"
+            and check["evidence"].get("business_effect_verified") is False
+            for check in checks
+        )
+    )
+
+
 def step_verification_blocked(run: AgentRun, step: AgentStep) -> bool:
     call = latest_step_call(run, step)
     if call is None or not call.metadata.get("verification_contract"):
@@ -580,6 +711,67 @@ def verified_step_output(run: AgentRun, step: AgentStep) -> dict[str, Any]:
         return output
     if (
         call is not None
+        and (step.tool_id, step.action) == ("employee", "execute")
+        and _accepted_report_valid(run, step, call)
+    ):
+        delivery = next(
+            (
+                check["evidence"]["verified_delivery"]
+                for check in call.metadata["verification"].get("checks", [])
+                if (
+                    check.get("source")
+                    in {"employee_assignment_run", "native_employee_run", "super_employee_run"}
+                    or (
+                        check.get("source") == "canonical_employee_run"
+                        and (check.get("evidence") or {}).get("assignment_task_id") == step.node_id
+                        and ((run.metadata.get("plan") or {}).get("metadata") or {}).get(
+                            "assignment_protocol"
+                        )
+                        == "employee.assignments.v1"
+                    )
+                )
+                and check.get("status") == "passed"
+                and (check.get("evidence") or {}).get("business_effect_verified") is True
+                and isinstance(check["evidence"].get("verified_delivery"), dict)
+            ),
+            None,
+        )
+        if delivery is not None and verification_supports_business_completion(
+            call.metadata["verification"]
+        ):
+            return {
+                "success": True,
+                "execution_state": "completed",
+                "message": "子任务交付已由原 SQL 与独立业务证据核验",
+                "data": copy.deepcopy(delivery),
+                "verification": copy.deepcopy(call.metadata["verification"]),
+                "execution_receipt": copy.deepcopy(call.output),
+            }
+        admission = next(
+            (
+                check["evidence"]
+                for check in call.metadata["verification"].get("checks", [])
+                if check.get("source") == "canonical_employee_run"
+                and check.get("status") == "passed"
+                and (check.get("evidence") or {}).get("scope") == "task_admission"
+                and check["evidence"].get("current_child_status") == "waiting_approval"
+                and (check.get("evidence") or {}).get("admission_verified") is True
+                and check["evidence"].get("business_effect_verified") is False
+            ),
+            None,
+        )
+        if admission is not None:
+            return {
+                "success": True,
+                "execution_state": "completed",
+                "message": "任务准入已核验；子任务仍须独立审批，业务尚未完成",
+                "data": {"agent_run_id": admission["task_id"]},
+                "admission": copy.deepcopy(admission),
+                "verification": copy.deepcopy(call.metadata["verification"]),
+                "execution_receipt": copy.deepcopy(call.output),
+            }
+    if (
+        call is not None
         and pending_execution_receipt(call.output)
         and (call.metadata.get("verification") or {}).get("status") == "verified"
         and not step_verification_blocked(run, step)
@@ -595,10 +787,16 @@ def verified_step_output(run: AgentRun, step: AgentStep) -> dict[str, Any]:
             "plan",
         ) and plan_admission_receipt(call.output):
             return copy.deepcopy(step.output)
+        business_verified = verification_supports_business_completion(call.metadata["verification"])
         return {
             "success": True,
             "execution_state": "completed",
-            "message": "原任务已由独立业务证据核验完成",
+            "message": (
+                "原任务已由独立业务证据核验完成"
+                if business_verified
+                else "原执行回执已核验，业务目标仍待独立验收"
+            ),
+            **({"business_effect_verified": False} if not business_verified else {}),
             "verification": copy.deepcopy(call.metadata["verification"]),
             "execution_receipt": copy.deepcopy(call.output),
         }

@@ -413,6 +413,8 @@ def _verification_coverage(reports: list[dict[str, Any]]) -> str:
         return "task_admission_verified"
     if any(item.get("verification_scope") == "artifact_integrity" for item in evidence):
         return "artifact_integrity_verified"
+    if evidence and all(item.get("business_fact_verified") is True for item in evidence):
+        return "read_only_contract"
     if any(item.get("business_effect_verified") is False for item in evidence):
         return "not_exercised"
     return "business_effect_verified"

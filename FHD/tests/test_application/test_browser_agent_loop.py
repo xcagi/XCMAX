@@ -6,7 +6,9 @@ The page/transport is synthetic. No second model loop or deployed UI is claimed.
 from __future__ import annotations
 
 import copy
+import json
 import time
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +26,16 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import invalidate_tool_specs_cache
 from app.application.tools.mcp import registry
-from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
+from app.domain.browser_receipt import evidence_hash
+from app.domain.task_lifecycle.agent_runtime_contract import (
+    build_goal_contract,
+    goal_evidence_snapshot,
+    validate_goal_review,
+)
+from app.domain.task_lifecycle.results import (
+    verification_supports_business_completion,
+    verification_supports_surface_completion,
+)
 from app.infrastructure.mcp.client import McpToolInfo
 from app.infrastructure.mcp.config import McpServerConfig
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
@@ -37,6 +48,9 @@ TOOL = "mcp__browser_test"
 
 @pytest.fixture
 def harness(monkeypatch, tmp_path, trusted_actor):
+    # Each case owns an independent service; repeated calls within the case
+    # retain the real breaker, including its normal unknown-outcome accounting.
+    monkeypatch.setattr("app.utils.resilience.rate_limiter._tool_breakers", OrderedDict())
     config = McpServerConfig(
         name="browser_test",
         command="controlled",
@@ -93,7 +107,19 @@ def harness(monkeypatch, tmp_path, trusted_actor):
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
     repository.save(parent)
     store = XiaoxBindingStore(repository)
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
+
     grant = store.create(parent.run_id)
+    admitted = store.update(
+        parent.run_id,
+        lambda run, _metadata: freeze_inventory(
+            run,
+            [
+                {"source": "使用浏览器点击保存", "kind": "write"},
+                {"source": "确认页面显示保存成功 #42", "kind": "read"},
+            ],
+        ),
+    )
     page = {
         "saved": False,
         "apply": True,
@@ -212,6 +238,7 @@ def harness(monkeypatch, tmp_path, trusted_actor):
             calls=calls,
             probes=probes,
             config=config,
+            inventory_calls=admitted.run.llm_calls,
         )
     finally:
         set_agent_run_repository_for_tests(None)
@@ -240,16 +267,158 @@ def test_dynamic_browser_uses_exact_schema_original_approval_and_independent_pag
     receipt = h.store.receipt_snapshot(h.parent.run_id)[-1]["receipt"]
     assert child.status == "completed" and receipt["verified"] is True, (child.error, receipt)
     assert [call[0] for call in h.calls] == ["browser_snapshot", "browser_click"]
-    assert len(h.probes) == 2 and h.probes[0][0] == observed["run_id"]
-    assert h.probes[1][0] == child.run_id and h.calls[1][1] == {"ref": "e1"}
+    assert [probe[0] for probe in h.probes] == [
+        observed["run_id"],
+        observed["run_id"],
+        child.run_id,
+    ]
+    assert h.calls[1][1] == {"ref": "e1"}
     assert h.calls[0][2]["session_scope"] == h.calls[1][2]["session_scope"]
     assert h.calls[1][2]["expected_session_id"] == "generation-1"
     proof = receipt["verification"]["steps"][0]["checks"][0]["evidence"]
     assert proof["business_effect_verified"] is False
     assert proof["verification_scope"] == "visible_page_assertion"
+    assert receipt["business_effect_verified"] is False
+    assert receipt["verification_scope"] == "visible_page_assertion"
+    assert verification_supports_business_completion(receipt["verification"]) is False
     replay = h.invoke("browser_click", click_params(), "retry")
     assert replay["run_id"] == child.run_id and len(h.calls) == 2
-    assert all(not run.llm_calls for run in h.repo.list_recent())
+    assert all(
+        run.llm_calls == (h.inventory_calls if run.run_id == h.parent.run_id else [])
+        for run in h.repo.list_recent()
+    )
+
+    # The real, successful page receipt must not certify an external order write.
+    goal = build_goal_contract(
+        AgentRun(str(h.actor.user_id), "保存编号42的订单，并核对业务数据库原始记录")
+    )
+    output = "订单已保存并核对原始业务记录。"
+    rows = [
+        row
+        for row in h.store.receipt_snapshot(h.parent.run_id)
+        if row["child_run_id"] == child.run_id
+    ]
+    assert rows[0]["receipt"]["success"] is rows[0]["receipt"]["verified"] is True
+    snapshot = goal_evidence_snapshot(goal, rows, output)
+    assert snapshot["conflicts"] == []
+    review = {
+        "goals": [
+            {
+                "goal_id": "external-order",
+                "source_id": "request",
+                "source": goal["request"]["text"],
+                "kind": "write",
+                "status": "satisfied",
+                "evidence_ids": [child.run_id],
+                "reason": "页面已显示保存成功",
+            }
+        ],
+        "violations": [],
+        "uncovered_sources": [],
+        "feedback": "",
+    }
+    _, errors = validate_goal_review(review, goal, snapshot, output)
+    assert any("缺少独立核验的原任务回执" in error for error in errors), errors
+    assert len(h.calls) == 2
+
+
+def test_page_scope_qualification_requires_original_contract_output_and_live_generation(harness):
+    h = harness
+    h.invoke("browser_snapshot")
+    child = h.approve(h.invoke("browser_click", click_params(), "click"))
+    assert child.status == "completed"
+    original = h.repo.get(child.run_id)
+    call = original.tool_calls[-1]
+    original_report = call.metadata["verification"]
+    original_contract = call.metadata["verification_contract"]
+    assert verification_supports_surface_completion(original_report, original_contract, call.output)
+    assert verification_supports_business_completion(original_report) is False
+    before = copy.deepcopy(original.to_dict())
+    for mutation in (
+        "missing_contract",
+        "contract_digest",
+        "postcondition",
+        "generation",
+        "output",
+        "source",
+        "scope",
+        "current_state",
+        "external_receipt",
+        "admission",
+        "stale_observation",
+        "failed_report",
+    ):
+        report, contract, output = map(
+            copy.deepcopy, (original_report, original_contract, call.output)
+        )
+        check = report["checks"][0]
+        proof = check["evidence"]
+        if mutation == "missing_contract":
+            contract = {}
+        elif mutation == "contract_digest":
+            contract["contract_sha256"] = "0" * 64
+        elif mutation == "postcondition":
+            proof["assertion_sha256"] = "0" * 64
+        elif mutation == "generation":
+            proof["session_id"] = output["session_id"] = "replacement-generation"
+            report["output_sha256"] = evidence_hash(output)
+        elif mutation == "output":
+            output["content"] = "fabricated success"
+        elif mutation == "source":
+            check["check_id"] = check["source"] = "super_employee_outbox"
+        elif mutation == "scope":
+            proof["verification_scope"] = "external_business_transaction"
+        elif mutation == "current_state":
+            proof["current_state_verified"] = False
+        elif mutation in {"external_receipt", "admission"}:
+            proof["completion_scope"] = (
+                "external_tool_receipt" if mutation == "external_receipt" else "task_admission"
+            )
+        elif mutation == "stale_observation":
+            proof["observed_at"] = contract["surface_acceptance"]["frozen_at"] - 1
+        else:
+            report["status"], report["accepted"] = "inconclusive", False
+        # Rehash the altered report to exercise scope/binding checks, rather than
+        # depending only on detecting a stale report digest.
+        report["evidence_sha256"] = evidence_hash(report["checks"])
+        report["report_sha256"] = evidence_hash(
+            {key: value for key, value in report.items() if key != "report_sha256"}
+        )
+        assert not verification_supports_surface_completion(report, contract, output), mutation
+    assert h.repo.get(child.run_id).to_dict() == before
+    assert [call[0] for call in h.calls] == ["browser_snapshot", "browser_click"]
+
+
+def test_legacy_page_report_cannot_authorize_current_surface_without_child_contract(harness):
+    from app.db.models.agent import AgentRunRecord
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    h = harness
+    h.invoke("browser_snapshot")
+    child = h.approve(h.invoke("browser_click", click_params(), "click"))
+    original = h.store.receipt_snapshot(h.parent.run_id)[-1]["receipt"]
+    assert child.status == "completed" and original["verified"] is True
+    assert original["business_effect_verified"] is False
+    frozen_calls = copy.deepcopy(h.repo.get(child.run_id).to_dict()["tool_calls"])
+    # Simulate a historical row without the child contract. Normal SQL CAS
+    # rejects deleting that contract; the original call/report hashes stay exact.
+    with h.actor.factory.begin() as db:
+        row = db.get(AgentRunRecord, child.run_id)
+        payload = json.loads(row.payload_json)
+        assert payload["metadata"].pop("subtask_contract")
+        row.payload_json = json.dumps(payload, ensure_ascii=False)
+    binding = h.store.get(h.parent.run_id)
+    original_call = copy.deepcopy(binding.metadata["calls"]["click"])
+    calls, probes = len(h.calls), len(h.probes)
+    receipt = read_call_receipt(h.store, binding, original_call)
+    assert receipt["status"] == "completed"
+    assert receipt["success"] is receipt["verified"] is False
+    assert receipt["execution_receipt_verified"] is True
+    assert receipt["business_effect_verified"] is False
+    assert "verification_scope" not in receipt
+    assert h.repo.get(child.run_id).to_dict()["tool_calls"] == frozen_calls
+    assert (len(h.calls), len(h.probes)) == (calls, probes)
+    assert binding.metadata["calls"]["click"] == original_call
 
 
 @pytest.mark.parametrize(

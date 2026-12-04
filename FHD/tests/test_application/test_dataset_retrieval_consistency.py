@@ -200,3 +200,91 @@ def test_pg_latest_is_selected_before_dense_top_k():
         assert [chunk.text for chunk in latest] == ["apple description v2"]
     finally:
         connection.close()
+
+
+def test_restart_rebuilds_a_missing_vector_projection_despite_saved_source_digest(tmp_path):
+    embedder = _Embedding("synthetic-model-v1", [1.0, 0.0])
+    service = _service(tmp_path, embedder)
+    assert service.ingest_document(
+        dataset_id="catalog", source="fruit", text="apple description", chunk_strategy="fixed"
+    )["success"]
+    reloaded = _service(tmp_path, embedder)
+    assert reloaded._vector.backend.status("catalog")["index_exists"] is True
+    assert reloaded._vector.backend.delete_dataset("catalog") is True
+    assert reloaded._vector.backend.status("catalog")["index_exists"] is False
+    recovered = _service(tmp_path, embedder)
+    status = recovered._vector.backend.status("catalog")
+    assert status["index_exists"] is True
+    assert status["chunk_count"] == 1
+    result = recovered.query(dataset_id="catalog", query="apple", retrieval_mode="vector")
+    assert any("apple description" in chunk["text"] for chunk in result["chunks"])
+
+
+def test_failed_vector_sync_is_retried_with_the_original_chunk_input(tmp_path, monkeypatch):
+    service = _service(tmp_path, _Embedding("synthetic-model-v1", [1.0, 0.0]))
+    assert service.ingest_document(
+        dataset_id="catalog", source="fruit", text="apple description", chunk_strategy="fixed"
+    )["success"]
+    state = service._repository.datasets["catalog"]
+    assert service._vector.backend.delete_dataset("catalog")
+    original_sync = service._vector.backend.replace_dataset
+    calls = []
+
+    def transient(dataset_id, chunks):
+        calls.append(dataset_id)
+        if len(calls) == 1:
+            raise OSError("projection unavailable")
+        return original_sync(dataset_id, chunks)
+
+    monkeypatch.setattr(service._vector.backend, "replace_dataset", transient)
+    service._prepare_loaded_state(state)
+    assert state.index["vector_backend_sync_status"] == "failed"
+    service._prepare_loaded_state(state)
+    assert calls == ["catalog", "catalog"]
+    assert state.index["vector_backend_sync_status"] == "synced"
+    assert state.index["vector_backend_error"] == ""
+    service._prepare_loaded_state(state)
+    assert calls == ["catalog", "catalog"], (
+        "unchanged verified projection is reused only in this process"
+    )
+
+
+def test_rejected_same_size_refresh_restores_original_vectors(tmp_path, monkeypatch):
+    service = _service(tmp_path, _Embedding("shipment-terms-v1", [1.0, 0.0]))
+    assert service.ingest_document(
+        dataset_id="catalog",
+        source="manual",
+        document_id="manual",
+        text="original shipment terms",
+        chunk_strategy="fixed",
+    )["success"]
+    service = _service(tmp_path, _Embedding("shipment-terms-v1", [1.0, 0.0]))
+    before = service.query(dataset_id="catalog", query="shipment", retrieval_mode="vector")
+    assert [chunk["text"] for chunk in before["chunks"]] == ["original shipment terms"]
+
+    replaced = False
+    replace = service._vector.backend.replace_dataset
+
+    def replace_and_mark(dataset_id, chunks):
+        nonlocal replaced
+        count = replace(dataset_id, chunks)
+        if chunks[0].text == "rejected shipment terms":
+            replaced = True
+        return count
+
+    def deadline():
+        if replaced:
+            raise TimeoutError("automatic source refresh deadline")
+
+    monkeypatch.setattr(service._vector.backend, "replace_dataset", replace_and_mark)
+    result = service._documents.ingest_document(
+        dataset_id="catalog",
+        source="manual",
+        document_id="manual",
+        text="rejected shipment terms",
+        chunk_strategy="fixed",
+        source_write_guard=deadline,
+    )
+    assert replaced and result["success"] is False
+    after = service.query(dataset_id="catalog", query="shipment", retrieval_mode="vector")
+    assert [chunk["text"] for chunk in after["chunks"]] == ["original shipment terms"]

@@ -247,10 +247,14 @@ class ToolStuckDetector:
         return bool(left == right)
 
 
-def events_from_history(history: list[dict[str, Any]]) -> list[Any]:
+def events_from_history(history: list[dict[str, Any] | str]) -> list[Any]:
     """Rebuild detector events from the JSON-safe observation records."""
     events: list[Any] = []
     for item in history:
+        if isinstance(item, str):
+            # Prior hosts persisted only digests, not reconstructable events.
+            # Keep that SQL history intact; omit it only from this projection.
+            continue
         action = item.get("action") or {}
         events.append(
             ToolActionEvent(

@@ -177,7 +177,9 @@ def _approved_unsubmitted_step(db: Any, run: AgentRun) -> str:
     )
 
 
-def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
+def _owns_current_task(
+    db: Any, repository: Any, run: AgentRun, *, allow_parked: bool = False
+) -> bool:
     """Fence the active attempt or an originally registered same-task handoff."""
     from app.application.agent_orchestrator.run_audit_scope import _result_scope
     from app.application.agent_orchestrator.task_context import task_context_of
@@ -193,6 +195,8 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
     )
     target = observed.active_run_id if observed is not None else run.run_id
     live_states = {"planning", "queued", "running", "retrying", "waiting_user"}
+    if allow_parked:
+        live_states.add("blocked")
     seen: set[str] = set()
     child = run
     for _ in range(16):
@@ -259,11 +263,16 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
         parent = agent_run_from_dict(_load_payload(raw))
         original = parent.metadata.get("runtime_context") or {}
         receipt = (parent.metadata.get("child_results") or {}).get(child.run_id)
+        # 合同冻结会为子任务补写 root_run_id；根父任务的原始上下文没有该字段，
+        # 因此按父任务自身的根身份归一比较，仍拒绝指向其他根的伪造值。
+        expected_root = str(original.get("root_run_id") or parent.run_id)
+        child_root = str(context.get("root_run_id") or "")
         if (
             scope != _result_scope(parent)
             or task_context_of(parent).get("task_id") != task.task_id
             or not isinstance(receipt, dict)
             or not context.get("employee_id")
+            or child_root not in {"", expected_root}
             or any(
                 receipt.get(key) != value
                 for key, value in {
@@ -283,7 +292,6 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
                     "_credential_authorization",
                     "workspace_id",
                     "workspace_path",
-                    "root_run_id",
                     "user_id",
                 )
             )
@@ -324,6 +332,60 @@ def _checkpoint_recovery_steps(
     ):
         return approved, checkpoint_id
     return None
+
+
+def _park_checkpoint_readback(
+    db: Any,
+    repository: Any,
+    run: AgentRun,
+    execution: Any,
+    *,
+    owned: bool,
+    effects: list[str],
+    now: str,
+) -> bool:
+    """Release only the fenced dead reader; the existing observer performs I/O."""
+    from app.application.agent_orchestrator.result_verification import project_verification
+    from app.application.agent_orchestrator.task_execution_models import _task_id_of
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.application.agent_orchestrator.verification_recovery import checkpoint_readback_source
+    from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
+
+    if (
+        not owned
+        or effects
+        or execution is None
+        or execution.state not in {"queued", "claimed", "running"}
+        or int(execution.execution_count or 0) >= DEFAULT_MAX_ATTEMPTS
+        or (execution.task_id, execution.user_id, str(execution.tenant_id or ""))
+        != (_task_id_of(run), run.user_id, tenant_id_of_run(run))
+        or not any(
+            (call.metadata.get("verification") or {}).get("code") == "awaiting_independent_readback"
+            and (call.metadata.get("verification") or {}).get("status") == "pending"
+            for call in run.tool_calls
+        )
+        or not (source := checkpoint_readback_source(run))
+    ):
+        return False
+    run.metadata["interrupted"] = {
+        "error_code": INTERRUPTED_ERROR_CODE,
+        "reconciled_at": now,
+        "previous_status": run.status,
+        "reason": "checkpoint_readback_pending",
+        "checkpoint_readback_sha256": source,
+        "execution_count": int(execution.execution_count or 0),
+    }
+    run.status, run.error = "blocked", "原执行回执已保留，等待核验后继续未开始的安全步骤"
+    run.metadata["execution"] = {**(run.metadata.get("execution") or {}), "state": "idle"}
+    project_verification(run)
+    run.add_event("run.interrupted", run.error, dict(run.metadata["interrupted"]))
+    repository.save_in_session(db, run)
+    _remember_queue_recovery(db, execution, "blocked", now)
+    execution.recovery_count = int(execution.recovery_count or 0) + 1
+    execution.state, execution.last_error_code = "blocked", "needs_verification"
+    execution.lease_owner = execution.lease_expires_at = execution.heartbeat_at = None
+    execution.finished_at, execution.updated_at = None, now
+    return True
 
 
 def validate_checkpoint_recovery(
@@ -425,6 +487,7 @@ def reconcile_stale_running_runs(
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
+    from app.application.agent_runtime.goal_admission import INVENTORY_KEY
     from app.application.agent_runtime.verification_budget import JOB_KEY
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.queued_runtime import recover_abandoned_goal_verification
@@ -452,15 +515,23 @@ def reconcile_stale_running_runs(
             direct_query = direct_query.filter(
                 AgentRunRecord.updated_at <= _stale_cutoff(current, stale_after_seconds)
             )
-        direct_ids = [
-            record.run_id
-            for record in direct_query.all()
-            if db.get(AgentTaskExecutionRecord, record.run_id) is None
-            and ((_load_payload(record.payload_json).get("metadata") or {}).get(JOB_KEY) or {}).get(
-                "state"
-            )
-            in {"running", "pending", "needs_work", "verified", "blocked"}
-        ]
+        direct_ids = []
+        for record in direct_query.all():
+            if db.get(AgentTaskExecutionRecord, record.run_id) is not None:
+                continue
+            metadata = _load_payload(record.payload_json).get("metadata") or {}
+            verification = metadata.get(JOB_KEY) or {}
+            inventory = metadata.get(INVENTORY_KEY) or {}
+            verification_ready = verification.get("state") in {
+                "running",
+                "pending",
+                "needs_work",
+                "verified",
+                "blocked",
+            }
+            inventory_ready = not verification and inventory.get("state") in {"running", "frozen"}
+            if verification_ready or inventory_ready:
+                direct_ids.append(record.run_id)
     for run_id in direct_ids:
         try:
             if recover_abandoned_goal_verification(
@@ -573,6 +644,17 @@ def reconcile_stale_running_runs(
                     )
                     execution.finished_at = None
                 queue.enqueue_in_session(db, interrupted, requested_by="startup")
+                reconciled += 1
+                continue
+            if _park_checkpoint_readback(
+                db,
+                repository,
+                interrupted,
+                execution,
+                owned=owns_current_task,
+                effects=unknown_effects,
+                now=current,
+            ):
                 reconciled += 1
                 continue
             payload["updated_at"] = current

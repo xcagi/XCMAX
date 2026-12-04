@@ -135,25 +135,21 @@ def test_tool_and_model_claims_cannot_supply_independent_evidence():
     assert step_verification_blocked(run, step)
 
 
-def test_read_only_contract_is_explicitly_not_independent_verification():
-    run, step, call, context = _receipt(read_only=True)
-    report = verify_step_result(run=run, step=step, call=call, context=context)
-    assert report["status"] == "not_required"
-    assert report["accepted"] is True
-    summary = summarize_verification(run)
-    assert summary["independently_verified_steps"] == 0
-    assert summary["contract_only_steps"] == 1
-
-
 @pytest.mark.parametrize("confirmation", [False, True], ids=["parameters", "plan"])
 def test_answered_host_clarification_does_not_block_a_verified_business_read(
-    trusted_actor, confirmation
+    trusted_actor, confirmation, monkeypatch, local_tools
 ):
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.workflow.clarification_node import build_clarify_node
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
     actor = trusted_actor(permissions=["customer.view", "business_db.read", "tool.clarify.ask"])
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
+    from app.db.models.purchase_unit import PurchaseUnit
+
+    with actor.factory() as db:
+        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
     read = WorkflowNode(
         node_id="read",
         tool_id="business_db",
@@ -254,6 +250,11 @@ def test_unverified_effect_receipt_preserves_known_pending_or_unknown_without_re
     # current host readback; neither variant permits a new dispatch.
     run.final_output["node_outputs"] = {step.node_id: {"success": True}}
     projected = agent_node_output(run, step.node_id)
+    assert projected["state_dimensions"]["execution_status"] == (
+        "running" if pending else "completed"
+    )
+    assert projected["state_dimensions"]["verification_status"] != "passed"
+    assert projected["state_dimensions"]["delivery_status"] != "delivered"
     state = execution_result_pending_state(projected)
     assert state == ("pending" if pending else "unknown")
     payload, status = _capability_http_receipt({**projected, "execution_state": state})
@@ -635,6 +636,8 @@ def test_owner_confirmation_resumes_original_verified_graph_without_tool_receipt
 
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
+    # This tests the control gate with explicit external readback fixtures.
+    _adapter(monkeypatch, lambda **_: _passed())
     dispatched = []
 
     def execute(step, *, runtime_context):

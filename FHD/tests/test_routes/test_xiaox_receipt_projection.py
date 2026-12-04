@@ -14,6 +14,7 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_runtime import gateway
 from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
+from app.db.models.agent import AgentRunRecord
 from app.db.models.purchase_unit import PurchaseUnit
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
@@ -28,257 +29,62 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     classify_runtime_result,
 )
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
+from app.infrastructure.xiaox.receipt_projection import (
+    refresh_xiaox_receipts,
+    resume_ready_xiaox_runs,
+)
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
-@pytest.fixture
-def receipt_task(runtime_entry, local_tools, monkeypatch, request):
-    from app.application.agent_orchestrator.approval_consumption_repository import (
-        SQLAlchemyApprovalConsumptionRepository,
-    )
+def _read_parent(state, run_id=None):
+    response = state.client.get(f"/api/agent/runs/{run_id or state.parent_id}")
+    assert response.status_code == 200, response.text
+    return state.repository.get(state.parent_id)
 
-    state = runtime_entry
-    scenario = getattr(request, "param", {})
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.approval_grant._consumption_repository",
-        lambda: SQLAlchemyApprovalConsumptionRepository(state.actor.factory),
-    )
-    with state.actor.factory() as db:
-        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", state.actor.factory
-    )
-    state.outcome = "completed"
 
-    from app.application.facades.tools_facade import execute_registered_workflow_tool
+def _assert_execution_counts(state, resumes=0):
+    assert state.effect_count() == 1
+    assert state.resume_count == resumes
 
-    def dispatch(tool, action, params):
-        assert (tool, action) == ("customers", "create")
-        if state.outcome == "failed":
-            return {"success": False, "error": "fixture business rejection"}
-        result = execute_registered_workflow_tool(tool, action, params)
-        if state.outcome == "unknown":
-            return {
-                "success": False,
-                "outcome": "unknown",
-                "retryable": False,
-                "reconciliation_required": True,
-            }
-        if state.outcome == "pending":
-            return {**result, "success": state.acknowledged_success, "execution_state": "pending"}
-        return result
 
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
-    )
-    operation = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "receipt-only"},
-    }
-    parent = AgentRun(
-        user_id=str(state.actor.user_id),
-        message=scenario.get("request", "创建客户"),
-        status="running",
-        intent="xiaox.runtime",
-    )
-    context = {**state.actor.context, "task_id": parent.run_id, "source": "xiaox_runtime"}
-    parent.metadata.update(
-        runtime_type="xiaox",
-        runtime_context=context,
-        runtime_route_identity=state.settings.route.identity,
-        runtime_instruction_digest=canonical_digest("original instructions"),
-        _xiaox_system_prompt="original instructions",
-        _xiaox_input_data=None,
-        _xiaox_history=None,
-        runtime_allowed_actions=None,
-        runtime_requests={},
-        runtime_completion_mode="business",
-    )
-    contract = build_goal_contract(parent)
-    parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    apply_task_context(parent, context)
-    state.repository.save(parent)
-    claim = None
-    if scenario.get("queued_parent", True):
-        state.queue.enqueue(parent)
-        claim = state.queue.claim("original-parent-worker", run_id=parent.run_id, lease_seconds=120)
-        assert claim is not None
-    store = XiaoxBindingStore(state.repository)
-    grant = store.create(
-        parent.run_id,
-        runtime_config={
-            **state.settings.route.runtime_identity(),
-            "gate_required": False,
-            "runtime": "xiaox",
-            "model": state.settings.route.model,
-            "runtime_version": "0.171.0",
-            "sdk_version": "0.171.0",
-            "completion_mode": "business",
-            "max_active_seconds": float(state.settings.turn_timeout_seconds),
-        },
-    )
-    store.record_thread(
-        parent.run_id, "original-thread", generation=grant.binding.metadata["generation"]
-    )
-    bridge = XiaoxToolBridge(store, AgentOrchestrator(repository=state.repository))
-    receipt = bridge.invoke(
-        grant.mcp_token,
-        "execute_action",
-        {
-            "call_id": "only-write",
-            **operation,
-            "schema_digest": bridge.invoke(
-                grant.mcp_token,
-                "capability_describe",
-                {key: operation[key] for key in ("tool_id", "action")},
-            )["capability"]["schema_digest"],
-        },
-    )
-    assert receipt["pending_approval"] is True
-    rows = store.receipt_snapshot(parent.run_id)
-    result = base_runtime_result(parent.run_id)
-    classify_runtime_result(result, rows, {"goal_contract": contract}, "business", "completed")
+def _queue_original_parent(repository):
+    assert resume_ready_xiaox_runs(repository=repository) == 1
+    assert resume_ready_xiaox_runs(repository=repository) == 0
 
-    def wait(parent, metadata):
-        parent.status = "waiting_user"
-        parent.final_output["xiaox_result"] = result
-        metadata["runtime_status"] = "completed"
 
-    store.update(parent.run_id, wait)
-    store.close(parent.run_id, "completed")
-    if claim is not None:
-        state.queue.finish(
-            parent.run_id,
-            "original-parent-worker",
-            "waiting_approval",
-            execution_count=claim.execution_count,
-        )
-    state.parent_id, state.child_id, state.store = parent.run_id, receipt["run_id"], store
+def _defer_child_readback(state, monkeypatch):
+    from app.application.agent_orchestrator import verification_readback
 
-    def complete_child():
-        approval = state.client.get(f"/api/agent/runs/{state.child_id}").json()["approval"]["grant"]
-        accepted = state.client.post(
-            f"/api/agent/runs/{state.child_id}/continue", json={"approval_grant": approval}
-        )
-        assert accepted.status_code == 202, accepted.text
-        state.drain(state.child_id)
-        # Simulate a reopened process before the first result read.
-        state.repository = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
-        set_agent_run_repository_for_tests(state.repository)
-        state.store = XiaoxBindingStore(state.repository)
-        monkeypatch.setattr(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
-            lambda *a, **kw: pytest.fail("receipt read repeated effect"),
-        )
+    readback = verification_readback.verify_independent_result
+    source_available = False
 
-    def effect_count():
-        with state.actor.factory() as db:
-            return db.scalar(
-                select(func.count())
-                .select_from(PurchaseUnit)
-                .execution_options(skip_tenant_filter=True)
-            )
+    def delayed_readback(**kwargs):
+        if not source_available:
+            return {"status": "inconclusive", "code": "source_pending", "checks": []}
+        return readback(**kwargs)
 
-    state.resume_count = 0
-    from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
-    from tests.test_application.test_xiaox_runtime import completed
+    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
 
-    class Transport:
-        def __init__(self, config):
-            self.config = config
+    def verify_child():
+        nonlocal source_available
+        source_available = True
+        response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
+        assert response.status_code == 200, response.text
+        assert response.json()["verification"]["accepted"] is True
+        return state.drain(state.child_id)
 
-        async def __aenter__(self):
-            return self
+    return verify_child
 
-        async def __aexit__(self, *_exc):
-            return None
 
-        async def start_thread(self, **_options):
-            pytest.fail("A completed child must resume the original thread")
-
-        async def resume_thread(self, thread_id, **_options):
-            assert thread_id == "original-thread"
-            state.resume_count += 1
-            return thread_id
-
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            if goal_feedback is None:
-                assert "创建客户" in text
-            else:
-                assert text is None and "原目标仍有一项条件待核对" in goal_feedback
-            for event in completed(getattr(state, "corrected_answer", "原客户已创建并核验")):
-                yield {**event, "thread_id": "original-thread"}
-
-        async def interrupt(self):
-            return None
-
-    async def resumed_runtime(**kwargs):
-        return await run_xiaox_agent(**kwargs, transport_factory=Transport)
-
-    def review(
-        binding,
-        _config,
-        *,
-        rows,
-        output,
-        consume_format_retry,
-        on_progress=None,
-        replay_response=None,
-    ):
-        assert callable(consume_format_retry)
-        contract = binding.run.metadata["runtime_goal_contract"]
-        snapshot = goal_evidence_snapshot(contract, rows, output, goal_answers(binding.run))
-        raw = {
-            "goals": [
-                {
-                    "goal_id": "customer",
-                    "source_id": "request",
-                    "source": "创建客户",
-                    "kind": "write",
-                    "status": "satisfied",
-                    "evidence_ids": [state.child_id],
-                    "reason": "SQL business readback matches the original approved customer",
-                }
-            ],
-            "violations": [],
-            "uncovered_sources": [],
-            "feedback": "",
-        }
-        if scenario.get("reply_goal"):
-            raw["goals"].append(
-                {
-                    "goal_id": "verification_explanation",
-                    "source_id": "request",
-                    "source": scenario["reply_goal"],
-                    "kind": "reply",
-                    "status": "satisfied",
-                    "evidence_ids": ["response"],
-                    "reason": "The remaining explanation is bound to the original request",
-                }
-            )
-        reviewed, errors = validate_goal_review(raw, contract, snapshot, output)
-        assert not errors, errors
-        report = {
-            "protocol": GOAL_PROTOCOL,
-            "verifier_version": VERIFIER_VERSION,
-            "goal_digest": contract["digest"],
-            "evidence_digest": snapshot["digest"],
-            "response_digest": canonical_digest(output),
-            "review": reviewed,
-            "status": "verified",
-            "accepted": True,
-            "feedback": "",
-        }
-        return {**report, "report_digest": canonical_digest(report)}
-
-    monkeypatch.setattr(gateway, "run_xiaox_agent", resumed_runtime)
-    monkeypatch.setattr("app.application.agent_runtime.goal_verifier.verify_runtime_goal", review)
-    state.complete_child, state.effect_count = complete_child, effect_count
-    return state
+def _drain_verified_parent(state):
+    parent = state.drain(state.parent_id)
+    assert parent.status == "completed", parent.to_dict()
+    assert parent.final_output["xiaox_result"]["business_completed"] is True
+    assert state.queue.get(parent.run_id).state == "succeeded"
+    return parent
 
 
 def test_reconciliation_accepts_only_the_exact_frozen_receipt_projection(receipt_task):
@@ -315,9 +121,7 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
     assert state.effect_count() == 1
     assert state.repository.get(state.parent_id).status != "completed"
     target = state.child_id if read_child else state.parent_id
-    response = state.client.get(f"/api/agent/runs/{target}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state, target)
     assert parent.status == "running", json.dumps(
         {
             "error": parent.error,
@@ -328,27 +132,21 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
     )
     assert state.resume_count == 0  # GET only projects receipts.
     assert not parent.final_output["xiaox_result"]["business_completed"]
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
-
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    parent = state.drain(state.parent_id)
+    _queue_original_parent(state.repository)
+    parent = _drain_verified_parent(state)
     assert state.resume_count == 1, parent.final_output.get("xiaox_result")
-    assert parent.status == "completed", parent.to_dict()
     result = parent.final_output["xiaox_result"]
-    assert result["business_completed"] and result["verified_operations"]
+    assert result["verified_operations"]
     assert not parent.metadata["xiaox_runtime"].get("goal_format_retry_used")
     assert result["goal_coverage"]["completed"] is True
     assert "等待" not in result["output"]
     assert len(parent.tool_calls) == 1
-    assert state.queue.get(parent.run_id).state == "succeeded"
     task = state.repository.get_task(
         user_id=parent.user_id, tenant_id=str(state.actor.tenant_id), task_id=parent.run_id
     )
     assert task.status == "completed"
     before = parent.to_dict()
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    assert state.repository.get(state.parent_id).to_dict() == before
+    assert _read_parent(state).to_dict() == before
     assert state.effect_count() == 1
 
 
@@ -356,49 +154,38 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
 def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent(
     receipt_task, monkeypatch, acknowledged_success
 ):
-    from app.application.agent_orchestrator import verification_readback
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
-
     state = receipt_task
     state.outcome, state.acknowledged_success = "pending", acknowledged_success
-    readback = verification_readback.verify_independent_result
-    source_available = False
-
-    def delayed_readback(**kwargs):
-        if not source_available:
-            return {"status": "inconclusive", "code": "source_pending", "checks": []}
-        return readback(**kwargs)
-
-    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
+    verify_child = _defer_child_readback(state, monkeypatch)
     state.complete_child()
     child = state.repository.get(state.child_id)
     assert child.status == "blocked" and child.metadata["recovery"]["state"] == "result_pending"
     original = copy.deepcopy(child.tool_calls[0].output)
     assert original["execution_state"] == "pending" and state.effect_count() == 1
-    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state)
     assert parent.status == "running", parent.final_output
     assert parent.final_output["xiaox_result"]["business_completed"] is False
     assert not parent.final_output["xiaox_result"].get("reconciliation_required")
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    source_available = True
-    response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
-    child = state.drain(state.child_id)
+    child = verify_child()
     assert child.status == "completed", child.to_dict()
     assert child.tool_calls[0].output == original and len(child.tool_calls) == 1
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    parent = state.drain(state.parent_id)
-    assert parent.status == "completed", parent.final_output
-    assert parent.final_output["xiaox_result"]["business_completed"] is True
-    assert state.resume_count == 1 and state.effect_count() == 1
-    assert state.queue.get(parent.run_id).state == "succeeded"
+    rows = state.store.receipt_snapshot(state.parent_id)
+    manifest = rows[0]["receipt"]["result_manifest"]
+    assert manifest["complete"] is True and manifest["conflicts"] == []
+    source = next(item for item in manifest["sources"] if item["run_id"] == child.run_id)
+    assert source["execution_status"] == "completed"
+    assert source["verification_status"] == "verified"
+    assert source["evidence"][0]["output"] == original
+    _read_parent(state)
+    _queue_original_parent(state.repository)
+    _drain_verified_parent(state)
+    _assert_execution_counts(state, resumes=1)
 
 
+@pytest.mark.parametrize(
+    "revised_reply", [False, True], ids=["repeated_candidate", "revised_reply"]
+)
 @pytest.mark.parametrize(
     "receipt_task",
     [
@@ -411,14 +198,28 @@ def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent
     ids=["missing_original_explanation"],
 )
 def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answer(
-    receipt_task, monkeypatch
+    receipt_task, monkeypatch, revised_reply
 ):
     from app.application.agent_runtime import goal_verifier
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
 
     state = receipt_task
+    original_parent = state.repository.get(state.parent_id)
+    original_inventory = require_goal_inventory(original_parent)
+    assert [(item["source"], item["kind"]) for item in original_inventory["goals"]] == [
+        ("创建客户", "write"),
+        ("说明原客户的独立核验依据", "reply"),
+    ]
+    original_requests = copy.deepcopy(original_parent.metadata["xiaox_runtime"]["model_requests"])
+    assert set(original_requests) == {
+        source["request_id"] for source in original_inventory["sources"].values()
+    }
     state.complete_child()
     review = goal_verifier.verify_runtime_goal
+    original_answer = "原客户已创建并核验"
+    corrected_answer = "原客户已创建并核验；依据是原审批客户的 SQL 独立回读与回执一致。"
+    state.answers = [original_answer, corrected_answer] if revised_reply else [original_answer]
+    reviewed = []
 
     def missing_goal(
         binding,
@@ -430,39 +231,104 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
         on_progress=None,
         replay_response=None,
     ):
+        if reviewed:
+            # The next candidate sees the committed original failure, not an
+            # invented gap or a replaced receipt for the already-completed write.
+            assert binding.run.metadata["runtime_goal_verification"] == reviewed[0]["report"]
+            assert rows == reviewed[0]["rows"]
         report = review(
             binding, config, rows=rows, output=output, consume_format_retry=consume_format_retry
         )
-        report.pop("report_digest")
-        report.update(status="needs_work", accepted=False, feedback="原目标仍有一项条件待核对")
-        # Keep the completed write covered. Only the distinct, original reply
-        # obligation is missing; relabeling a successful write cannot authorize
-        # its compensation or manufacture a new goal.
-        report["review"]["goals"][1]["status"] = "unmet"
-        return {**report, "report_digest": canonical_digest(report)}
+        if output == original_answer:
+            report.pop("report_digest")
+            report.update(status="needs_work", accepted=False, feedback="原目标仍有一项条件待核对")
+            # Only the distinct original reply is missing. A completed write
+            # cannot be relabeled as missing to authorize its replay.
+            report["review"]["goals"][1]["status"] = "unmet"
+            report["report_digest"] = canonical_digest(report)
+        else:
+            assert output == corrected_answer and revised_reply
+        reviewed.append(
+            {
+                "output": output,
+                "report": copy.deepcopy(report),
+                "rows": copy.deepcopy(rows),
+                "runtime": copy.deepcopy(binding.metadata),
+            }
+        )
+        return report
 
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", missing_goal)
     assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    blocked = state.drain(state.parent_id)
-    before = blocked.final_output["xiaox_result"]
-    assert blocked.status == "blocked" and before["retryable"] is True
-    assert before["rounds"] == 3 and before["failure_stage"] == "goal_verification"
-    assert not blocked.metadata["xiaox_runtime"].get("goal_format_retry_used")
-    assert "条件待核对" in before["failure_reason"]
-    assert before["goal_response"] == "原客户已创建并核验"
-    detail = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert detail.status_code == 200
-    public = json.dumps(detail.json(), ensure_ascii=False)
-    assert "条件待核对" not in public
-    assert "原客户已创建并核验" not in public
-    assert '"goal_response"' not in public
-    events = state.client.get(f"/api/agent/runs/{state.parent_id}/events")
-    assert events.status_code == 200
-    replay = json.dumps(events.json(), ensure_ascii=False)
-    assert "runtime.goal.verified" in replay
-    assert "条件待核对" not in replay and "原客户已创建并核验" not in replay
+    parent = state.drain(state.parent_id)
+    before = parent.final_output["xiaox_result"]
+    runtime = parent.metadata["xiaox_runtime"]
+    control = runtime["react_progress"]
+    first_runtime = reviewed[0]["runtime"]
+    rejected = reviewed[0]["report"]
+    assert [item["output"] for item in reviewed] == state.answers
+    assert not runtime.get("goal_format_retry_used")
+    assert rejected["status"] == "needs_work" and "条件待核对" in rejected["feedback"]
+    assert runtime["verification_budget"] == first_runtime["verification_budget"]
+    assert (
+        runtime.get("model_requests", {})
+        == first_runtime.get("model_requests", {})
+        == original_requests
+    )
+    assert control["limits"] == first_runtime["react_progress"]["limits"]
+    assert runtime["generation"] == first_runtime["generation"]
+    assert runtime["active_seconds"] >= first_runtime.get("active_seconds", 0)
+    assert state.store.receipt_snapshot(state.parent_id) == reviewed[0]["rows"]
+    turns = runtime["lifecycle"]["turns"]
+    assert list(turns) == state.native_turns
+    assert all(
+        (turn["thread_id"], turn["generation"], turn["host_attempt"], turn["state"])
+        == ("original-thread", runtime["generation"], index, "completed")
+        for index, turn in enumerate(turns.values(), 1)
+    )
+    _assert_execution_counts(state, resumes=1)
+    assert len(parent.tool_calls) == 1
+    if revised_reply:
+        assert parent.status == "completed" and before["ok"] is True, before
+        assert before["rounds"] == 2 and before["failure_kind"] == ""
+        assert before["goal_response"] == corrected_answer
+        assert control["execution_turns"] == control["repair_turns"] == 1
+        assert control["no_progress"] == 0
+    else:
+        assert parent.status == "blocked" and before["retryable"] is False, before
+        assert before["rounds"] == 4 and before["failure_stage"] == "recovery"
+        assert before["failure_kind"] == before["error_code"] == "react_no_progress_exhausted"
+        assert "没有新的已核验进展" in before["failure_reason"]
+        assert control["no_progress"] == control["limits"]["no_progress"] == 3
+        assert control["execution_turns"] == 1 and control["repair_turns"] == 3
+        job = parent.metadata["runtime_goal_verification_task"]
+        assert job["output"] == original_answer and job["attempts"] == 1
+        assert job["terminal_code"] == "react_no_progress_exhausted"
+        assert parent.metadata["runtime_goal_verification"] == rejected
+    review_events = [
+        event for event in parent.events if event.event_type == "runtime.goal.verified"
+    ]
+    assert [event.data["status"] for event in review_events] == (
+        ["needs_work", "verified"] if revised_reply else ["needs_work"]
+    )
+    assert review_events[0].data["report_digest"] == rejected["report_digest"]
+    for suffix in ("", "/events"):
+        response = state.client.get(f"/api/agent/runs/{state.parent_id}{suffix}")
+        assert response.status_code == 200
+        public = json.dumps(response.json(), ensure_ascii=False)
+        assert "条件待核对" not in public
+        if revised_reply:
+            assert json.dumps(original_answer, ensure_ascii=False) not in public
+        else:
+            assert original_answer not in public
+        if suffix:
+            assert "runtime.goal.verified" in public
+        else:
+            assert '"goal_response"' not in public
     refreshed = state.repository.get(state.parent_id)
-    assert refreshed.status == "blocked"
+    assert refreshed.status == parent.status
+    for key in ("runtime_goal_verification", "runtime_goal_verification_task"):
+        assert refreshed.metadata[key] == parent.metadata[key]
     for field in (
         "failure_stage",
         "failure_kind",
@@ -472,31 +338,21 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
     ):
         assert refreshed.final_output["xiaox_result"][field] == before[field]
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    assert state.resume_count == 1 and state.effect_count() == 1
-    goal_digest = refreshed.metadata["runtime_goal_digest"]
-    generation = refreshed.metadata["xiaox_runtime"]["generation"]
-    monkeypatch.setattr(goal_verifier, "verify_runtime_goal", review)
-    # Compensation changes the candidate, not the completed business action.
-    # An unchanged candidate cannot gain a fourth review of the same evidence.
-    state.corrected_answer = "原客户已创建并核验；依据是原审批客户的 SQL 独立回读与回执一致。"
-    options = {
-        "run_id": state.parent_id,
-        "task": "继续原任务",
-        "system_prompt": "original instructions",
-        "runtime_context": {**state.store.get(state.parent_id).context, "turn_id": "user-retry"},
-        "settings": state.settings,
-        "completion_mode": "business",
-    }
-    queued = gateway.run_runtime_task(**options)
-    assert queued["execution_state"] == "queued", queued
-    assert gateway.run_runtime_task(**options)["deduplicated"] is True
-    completed = state.drain(state.parent_id)
-    assert completed.status == "completed", completed.final_output
-    assert completed.metadata["runtime_goal_digest"] == goal_digest
-    assert completed.metadata["xiaox_runtime"]["generation"] == generation + 1
-    assert completed.metadata["xiaox_runtime"]["active_seconds"] >= before["active_seconds"]
-    assert state.resume_count == 2 and state.effect_count() == 1
-    assert completed.final_output["xiaox_result"]["failure_kind"] == ""
+    assert refreshed.metadata["runtime_goal_digest"] == rejected["goal_digest"]
+    if not revised_reply:
+        # A new request must not revive an exhausted progress budget. New-answer
+        # compensation is covered above while the original allowance remains.
+        result = gateway.run_runtime_task(
+            run_id=state.parent_id,
+            task="继续原任务",
+            system_prompt="original instructions",
+            runtime_context={**state.store.get(state.parent_id).context, "turn_id": "user-retry"},
+            settings=state.settings,
+            completion_mode="business",
+        )
+        assert result["ok"] is False and result["error_code"] == "run_inactive", result
+        assert state.repository.get(state.parent_id).to_dict() == refreshed.to_dict()
+    _assert_execution_counts(state, resumes=1)
 
 
 def test_repository_rejection_keeps_candidate_out_of_durable_public_result(receipt_task):
@@ -560,8 +416,7 @@ def test_unfinished_owner_or_model_cannot_be_closed_by_read(receipt_task, pendin
 
         state.store.update(state.parent_id, block)
     before = state.repository.get(state.parent_id).to_dict()
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    after = state.repository.get(state.parent_id).to_dict()
+    after = _read_parent(state).to_dict()
     if pending in {"open_effect", "queue_unknown"}:
         # The existing receipt cache may touch its timestamp; no state, result,
         # event or queue promotion is allowed while the parent effect is unsettled.
@@ -577,9 +432,7 @@ def test_child_failure_and_unknown_are_never_promoted(receipt_task, outcome):
     state = receipt_task
     state.outcome = outcome
     state.complete_child()
-    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state)
     assert parent.status == "blocked", parent.to_dict()
     assert parent.final_output["xiaox_result"]["business_completed"] is False
     # A failed tool without an original no-effect receipt is uncertain even
@@ -603,8 +456,6 @@ def test_foreign_http_owner_cannot_trigger_reconciliation(receipt_task, trusted_
 
 
 def test_foreign_child_receipt_cannot_complete_the_parent(receipt_task):
-    from app.db.models.agent import AgentRunRecord
-
     state = receipt_task
     state.complete_child()
     with state.actor.factory.begin() as db:
@@ -612,8 +463,7 @@ def test_foreign_child_receipt_cannot_complete_the_parent(receipt_task):
         payload = json.loads(record.payload_json)
         payload["user_id"] = "other-owner"
         record.user_id, record.payload_json = "other-owner", json.dumps(payload)
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    assert state.repository.get(state.parent_id).status != "completed"
+    assert _read_parent(state).status != "completed"
     assert state.queue.get(state.parent_id).state == "waiting_approval"
 
 
@@ -639,9 +489,6 @@ def test_queue_reconciliation_cannot_shrink_goal_or_bypass_active_lease(receipt_
 
 
 def test_waiting_input_rows_do_not_starve_later_approval_continuations(receipt_task):
-    from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
-
     state = receipt_task
     state.complete_child()
     older = AgentRun(
@@ -664,20 +511,10 @@ def test_waiting_input_rows_do_not_starve_later_approval_continuations(receipt_t
 
 
 def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt_task, monkeypatch):
-    from app.application.agent_orchestrator import verification_readback
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
     state = receipt_task
-    readback = verification_readback.verify_independent_result
-    source_available = False
-
-    def delayed_readback(**kwargs):
-        if not source_available:
-            return {"status": "inconclusive", "code": "source_pending", "checks": []}
-        return readback(**kwargs)
-
-    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
+    verify_child = _defer_child_readback(state, monkeypatch)
     state.complete_child()
     binding = state.store.get(state.parent_id)
     call = binding.metadata["calls"]["only-write"]
@@ -686,11 +523,7 @@ def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt
     older = read_call_receipt(state.store, binding, call)
     assert older["status"] == "unknown" and older["child_updated_at"]
     assert state.effect_count() == 1
-    source_available = True
-    response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
-    state.drain(state.child_id)
+    verify_child()
     current = state.store.receipt_snapshot(state.parent_id)[0]["receipt"]
     assert current["status"] == "completed" and current["verified"] is True
     assert older["child_updated_at"] < current["child_updated_at"]
@@ -709,11 +542,6 @@ def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt
 
 @pytest.mark.parametrize("reason", ["cancelled", "paused"])
 def test_durable_revocation_survives_a_missing_final_state_write(receipt_task, reason):
-    from app.infrastructure.xiaox.receipt_projection import (
-        refresh_xiaox_receipts,
-        resume_ready_xiaox_runs,
-    )
-
     state = receipt_task
     # Runtime cleanup revokes first and releases ownership even if the final run
     # write fails. The older waiting status is not authority to undo that stop.
@@ -727,15 +555,13 @@ def test_durable_revocation_survives_a_missing_final_state_write(receipt_task, r
         refresh_xiaox_receipts(stopped, repository=state.repository).to_dict() == stopped.to_dict()
     )
     assert state.queue.get(state.parent_id).state == "waiting_approval"
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 def test_failed_wakeup_transaction_recovers_after_reopen_without_losing_child(
     receipt_task, monkeypatch
 ):
     from sqlalchemy.exc import OperationalError
-
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
     state = receipt_task
     state.complete_child()
@@ -753,24 +579,21 @@ def test_failed_wakeup_transaction_recovers_after_reopen_without_losing_child(
     assert state.queue.get(state.parent_id).state == "waiting_approval"
     monkeypatch.setattr(state.queue, "enqueue_in_session", enqueue)
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
-    assert resume_ready_xiaox_runs(repository=reopened) == 1
-    assert resume_ready_xiaox_runs(repository=reopened) == 0
+    _queue_original_parent(reopened)
     resumed = reopened.get(state.parent_id)
     assert len(resumed.metadata["runtime_requests"]) == 1
     assert (
         resumed.metadata["xiaox_runtime"]["calls"]["only-write"]["child_run_id"] == state.child_id
     )
     assert state.queue.get(state.parent_id).state == "queued"
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 @pytest.mark.parametrize("action", ["resume", "retry"])
 def test_explicit_control_requeues_yielded_parent_once_after_verified_child(receipt_task, action):
     state = receipt_task
     state.complete_child()
-    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state)
     execution = state.queue.get(state.parent_id)
     rows = state.store.receipt_snapshot(state.parent_id)
     assert parent.status == "running"
@@ -778,7 +601,7 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert execution.state == "waiting_approval"
     assert not execution.lease_owner and not execution.lease_expires_at
     assert not parent.metadata["xiaox_runtime"]["coordinator_active"]
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
     previous_events = {event.event_id for event in parent.events}
 
     def transitions(run):
@@ -804,7 +627,7 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert queued.metadata["runtime_goal_digest"] == parent.metadata["runtime_goal_digest"]
     assert queued.metadata["xiaox_runtime"]["calls"] == parent.metadata["xiaox_runtime"]["calls"]
     assert state.store.receipt_snapshot(state.parent_id) == rows
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
     duplicate = state.client.post(url, json=body)
     if action == "resume":
@@ -823,12 +646,9 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert unchanged.metadata["runtime_requests"] == queued.metadata["runtime_requests"]
     assert unchanged.metadata["_xiaox_queued_request"] == queued.metadata["_xiaox_queued_request"]
     assert transitions(unchanged) == transitions(queued)
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
-    completed = state.drain(state.parent_id)
-    assert completed.status == "completed", completed.final_output
-    assert completed.final_output["xiaox_result"]["business_completed"] is True
-    assert state.queue.get(state.parent_id).state == "succeeded"
+    completed = _drain_verified_parent(state)
     assert state.queue.get(state.parent_id).execution_count == execution.execution_count + 1
     assert completed.metadata["xiaox_runtime"]["thread_id"] == "original-thread"
     assert state.store.receipt_snapshot(state.parent_id) == rows
@@ -838,4 +658,4 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
         ("queued", "running"),
         ("running", "completed"),
     ]
-    assert state.effect_count() == state.resume_count == 1
+    _assert_execution_counts(state, resumes=1)

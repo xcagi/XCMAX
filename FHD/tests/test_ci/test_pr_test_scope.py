@@ -48,7 +48,9 @@ def merge_repo(tmp_path):
         "FHD/config/business_contract_floor.json": json.dumps(
             {"required_tests": {"core": "tests/test_core.py::test_core"}}
         ),
-        "FHD/config/business_contracts.json": json.dumps({"contracts": []}),
+        "FHD/config/business_contracts.json": json.dumps(
+            {"contracts": [{"scenario_id": "core", "tests": ["tests/test_core.py::test_core"]}]}
+        ),
         "FHD/config/ci_test_scopes.json": json.dumps(
             {
                 "schema": 1,

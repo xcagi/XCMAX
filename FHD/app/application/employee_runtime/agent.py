@@ -12,9 +12,6 @@ from typing import Any
 
 from app.application.employee_runtime import executor as _ex
 from app.application.employee_runtime.chat_results import (
-    build_collaboration_context_result,
-    build_interactive_chat_fallback_result,
-    build_interactive_chat_reply_result,
     is_collaboration_context_payload,
     is_interactive_chat_payload,
 )
@@ -88,7 +85,11 @@ class EmployeeAgent:
                 build_employee_gate,
             )
 
-            return build_employee_gate(self.employee_id, manifest, config, workspace_root)
+            gate = build_employee_gate(self.employee_id, manifest, config, workspace_root)
+            # A successfully loaded pack may declare no extra workspace rules.
+            # Keep that explicit verdict distinct from a missing/unrestored gate;
+            # the canonical action schema and actor permission still apply.
+            return gate if gate is not None else lambda name, args: {"ok": True}
         except RECOVERABLE_ERRORS:
             logger.exception("employee authorization initialization failed closed")
             return lambda name, args: {
@@ -278,22 +279,31 @@ class EmployeeAgent:
             payload["skip_collaboration"] = True
         if workspace_root:
             payload["workspace_root"] = workspace_root
-        from app.application.employee_runtime.task_continuity import maybe_continue_employee_task
-
-        if not scoped_workbook:
-            routed = maybe_continue_employee_task(
-                employee_id,
-                task,
-                payload,
-                user_id=user_id,
-                session_id=session_id,
-                workspace_root=workspace_root,
-                runtime_context=trusted_context,
-            )
-            if routed is not None:
-                return routed
         logger.info("employee_agent_run task_len=%s", len(task or ""))
         try:
+            from app.application.employee_runtime.task_continuity import (
+                continuity_command,
+                retired_continuity_command,
+            )
+
+            # A retired command has no execution or data-read path. Preserve its
+            # original explicit rejection before asking about any parent ledger;
+            # canonical commands and historical reads still need every gate.
+            if not scoped_workbook and workspace_root:
+                command = continuity_command(task, payload)
+                if command is not None and (rejected := retired_continuity_command(command)):
+                    return rejected
+            from app.application.employee_runtime.agent_runner import _employee_runtime_context
+            from app.infrastructure.xiaox.hierarchy_tools import (
+                narrow_hierarchy_actions,
+                scoped_hierarchy_data,
+            )
+
+            _, _, context_keys = narrow_hierarchy_actions(
+                _employee_runtime_context(employee_id, trusted_context, workspace_root), None, None
+            )
+            trusted_context = scoped_hierarchy_data(trusted_context, context_keys) or {}
+            payload = scoped_hierarchy_data(payload, context_keys) or {}
             pack = load_employee_pack_from_disk(employee_id)
             if scoped_workbook and not is_trusted_workbook_pack(employee_id, pack):
                 return {
@@ -336,6 +346,86 @@ class EmployeeAgent:
                     summary=str(gate.get("reason") or gate.get("message") or ""),
                 )
                 return self._blocked_result(pack, task, handler_list, gate, t0)
+
+            from app.application.employee_runtime.task_continuity import (
+                continuity_requested,
+                maybe_continue_employee_task,
+            )
+
+            if "assignments" in payload:
+                if (
+                    not isinstance(payload["assignments"], list)
+                    or scoped_workbook
+                    or is_interactive_chat_payload(payload)
+                    or is_collaboration_context_payload(payload)
+                    or trusted_context.get("_employee_assignment_plan") is True
+                    or continuity_requested(task, payload)
+                ):
+                    return {
+                        "success": False,
+                        "error_code": "employee_assignment_scope_denied",
+                        "message": "拆分提案不能与只读上下文、专用制表、续跑或已有拆分混用",
+                    }
+                from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
+
+                return EmployeeOrchestrator().run_with_dependencies(
+                    employee_id,
+                    task,
+                    assignments=payload["assignments"],
+                    runtime_context=trusted_context,
+                )
+
+            if not scoped_workbook and continuity_requested(task, payload):
+                from app.application.employee_runtime.agent_runner import (
+                    _xiaox_employee_tool_scope,
+                )
+
+                continuity_tools = (
+                    []
+                    if is_interactive_chat_payload(payload)
+                    or is_collaboration_context_payload(payload)
+                    else self._build_agent_tools(manifest, declared_config, trusted_context)
+                )
+                continuity_gate = self._build_agent_gate(
+                    manifest, declared_config, workspace_root, trusted_context
+                )
+                if continuity_gate is None:
+                    return self._cognition_failed_result(
+                        pack,
+                        task,
+                        handler_list,
+                        {"error": "员工工具授权门未恢复", "error_code": "gate_required"},
+                        t0,
+                    )
+                actions, check = _xiaox_employee_tool_scope(continuity_tools, continuity_gate)
+                narrowed, restricted, _ = narrow_hierarchy_actions(
+                    _employee_runtime_context(employee_id, trusted_context, workspace_root),
+                    actions,
+                    check,
+                )
+                assert narrowed is not None and restricted is not None
+                continuity_context = {
+                    **trusted_context,
+                    "employee_id": employee_id,
+                    "employee_tool_allowlist": narrowed,
+                    "_employee_gate_contract": _employee_gate_contract(
+                        manifest, declared_config, continuity_tools
+                    ),
+                }
+                if workspace_root:
+                    continuity_context["workspace_root"] = workspace_root
+                routed = maybe_continue_employee_task(
+                    employee_id,
+                    task,
+                    payload,
+                    user_id=user_id,
+                    session_id=session_id,
+                    workspace_root=workspace_root,
+                    runtime_context=continuity_context,
+                    gate=restricted,
+                )
+                if routed is not None:
+                    return routed
 
             if (
                 not scoped_workbook
@@ -411,34 +501,46 @@ class EmployeeAgent:
                     "pack_version": pack.get("version"),
                 },
             )
-            mem_ctx = memory_mgr.recall(task, user_id=user_id, session_id=session_id)
+            mem_ctx = (
+                memory_mgr.recall(task, user_id=user_id, session_id=session_id)
+                if context_keys is None or "memory_context" in context_keys
+                else MemoryContext()
+            )
             config = self._augment_config_with_memory(config, mem_ctx)
             config = self._augment_config_with_persona(config, user_id)
 
             build_employee_context(employee_id, payload)
             perceived = self._perceive(config, payload)
 
-            defer_cognition = False
-            if "agent" in handler_list and not (
-                is_interactive_chat_payload(payload) or is_collaboration_context_payload(payload)
-            ):
-                defer_cognition = True
-                if handler_list != ["agent"]:
-                    return self._cognition_failed_result(
-                        pack,
-                        task,
-                        handler_list,
-                        {
-                            "error": "Xiaox 员工入口暂不支持混合执行器配置",
-                            "error_code": "employee_runtime_handlers_unsupported",
-                            "retryable": False,
-                        },
-                        t0,
-                    )
+            context_reply = is_collaboration_context_payload(payload)
+            reply_only = (
+                context_reply
+                or is_interactive_chat_payload(payload)
+                or bool(handler_list)
+                and set(handler_list) <= {"echo", "llm_md"}
+            )
+            defer_cognition = reply_only or "agent" in handler_list
+            if "agent" in handler_list and handler_list != ["agent"]:
+                return self._cognition_failed_result(
+                    pack,
+                    task,
+                    handler_list,
+                    {
+                        "error": "Xiaox 员工入口暂不支持混合执行器配置",
+                        "error_code": "employee_runtime_handlers_unsupported",
+                        "retryable": False,
+                    },
+                    t0,
+                )
 
             file_path_fast = str(payload.get("file_path") or payload.get("path") or "").strip()
-            direct_only = handler_list == ["direct_python"] and (
-                bool(file_path_fast) or is_deterministic_office_worker(employee_id, handler_list)
+            direct_only = (
+                not reply_only
+                and handler_list == ["direct_python"]
+                and (
+                    bool(file_path_fast)
+                    or is_deterministic_office_worker(employee_id, handler_list)
+                )
             )
             if direct_only:
                 reasoning: dict[str, Any] = {
@@ -456,101 +558,19 @@ class EmployeeAgent:
                     if defer_cognition
                     else _ex._cognition_fhd(config, perceived, memory, task)
                 )
-                if reasoning.get("error") and is_collaboration_context_payload(payload):
-                    from app.application.employee_runtime.metrics import (
-                        record_employee_run,
-                    )
-
-                    result = build_collaboration_context_result(
-                        self.employee_id,
-                        pack,
-                        manifest,
-                        task,
-                        handler_list,
-                        reasoning,
-                        t0,
-                        mem_ctx,
-                        degraded=True,
-                    )
-                    record_employee_run(
-                        employee_id,
-                        success=False,
-                        task=task,
-                        summary=self._summarize(result["result"]),
-                    )
-                    return result
                 if reasoning.get("error") and handler_list != ["direct_python"]:
-                    if is_interactive_chat_payload(payload):
-                        from app.application.employee_runtime.metrics import (
-                            record_employee_run,
-                        )
-
-                        record_employee_run(employee_id, success=False, task=task)
-                        return build_interactive_chat_fallback_result(
-                            self.employee_id,
-                            pack,
-                            manifest,
-                            task,
-                            handler_list,
-                            reasoning,
-                            t0,
-                        )
                     return self._cognition_failed_result(pack, task, handler_list, reasoning, t0)
 
-            if is_collaboration_context_payload(payload):
-                from app.application.employee_runtime.metrics import record_employee_run
-
-                result = build_collaboration_context_result(
-                    self.employee_id,
-                    pack,
-                    manifest,
-                    task,
-                    handler_list,
-                    reasoning,
-                    t0,
-                    mem_ctx,
-                )
-                record_employee_run(
-                    employee_id,
-                    success=True,
-                    task=task,
-                    summary=self._summarize(result["result"]),
-                )
-                return result
-
-            if is_interactive_chat_payload(payload):
-                from app.application.employee_runtime.metrics import record_employee_run
-
-                chat_result = build_interactive_chat_reply_result(
-                    self.employee_id,
-                    pack,
-                    manifest,
-                    task,
-                    handler_list,
-                    reasoning,
-                    t0,
-                    upstream,
-                    mem_ctx,
-                )
-                summary = self._summarize(chat_result["result"])
-                record_employee_run(employee_id, success=True, task=task, summary=summary)
-                memory_mgr.remember(
-                    task,
-                    summary,
-                    user_id=user_id,
-                    session_id=session_id,
-                    success=True,
-                )
-                return chat_result
-
             agent_tools = (
-                self._build_agent_tools(manifest, config, trusted_context)
-                if "agent" in handler_list
+                []
+                if reply_only
+                else self._build_agent_tools(manifest, config, trusted_context)
+                if defer_cognition
                 else None
             )
             agent_gate = (
                 self._build_agent_gate(manifest, config, workspace_root, trusted_context)
-                if "agent" in handler_list
+                if defer_cognition
                 else None
             )
             if defer_cognition:
@@ -559,18 +579,43 @@ class EmployeeAgent:
                     declared_config,
                     agent_tools or [],
                 )
-            result = _ex._actions_fhd(
-                config,
-                reasoning,
-                task,
-                employee_id,
-                pack_root,
-                workspace_root,
-                agent_tools=agent_tools,
-                agent_gate=agent_gate,
-                runtime_context=trusted_context,
-                on_event=on_event,
-            )
+            if reply_only:
+                from app.application.employee_runtime.agent_runner import run_agent_handler
+
+                receipt = run_agent_handler(
+                    actions_cfg,
+                    reasoning,
+                    task,
+                    employee_id,
+                    tools=[],
+                    workspace_root=workspace_root,
+                    gate=agent_gate,
+                    runtime_context=trusted_context,
+                    on_event=on_event,
+                    completion_mode="reply",
+                )
+                handler = "collaboration_context" if context_reply else "interactive_chat"
+                result = {
+                    "task": task,
+                    "handlers": handler_list,
+                    "outputs": [{**receipt, "handler": handler}],
+                    "summary": "collaboration context"
+                    if context_reply
+                    else "interactive chat reply",
+                }
+            else:
+                result = _ex._actions_fhd(
+                    config,
+                    reasoning,
+                    task,
+                    employee_id,
+                    pack_root,
+                    workspace_root,
+                    agent_tools=agent_tools,
+                    agent_gate=agent_gate,
+                    runtime_context=trusted_context,
+                    on_event=on_event,
+                )
             duration_ms = round((time.perf_counter() - t0) * 1000, 3)
             ok = _ex._handlers_execution_ok(result)
             pending = pending_employee_result(result)
@@ -599,7 +644,7 @@ class EmployeeAgent:
                 except RECOVERABLE_ERRORS:
                     logger.debug("publish task failed event skipped", exc_info=True)
 
-            if not pending:
+            if not pending and not context_reply:
                 memory_mgr.remember(
                     task,
                     self._summarize(result),
@@ -682,7 +727,13 @@ def restore_xiaox_employee_gate(
         raise ValueError("原员工当前不可执行")
     config = parse_employee_config_v2(manifest)
     employee = EmployeeAgent(employee_id)
-    tools = employee._build_agent_tools(manifest, config, original_runtime_context)
+    # A reply-only run froze an empty capability set. Restoring the pack's full
+    # catalog here would grant actions that the original run never possessed.
+    tools = (
+        []
+        if _employee_gate_contract(manifest, config, []) == expected
+        else employee._build_agent_tools(manifest, config, original_runtime_context)
+    )
     if _employee_gate_contract(manifest, config, tools) != expected:
         raise ValueError("原员工配置或工具授权契约已变化，不能恢复")
     workspace = original_runtime_context.get("workspace_root")
@@ -691,7 +742,12 @@ def restore_xiaox_employee_gate(
     gate = employee._build_agent_gate(manifest, config, workspace, original_runtime_context)
     if gate is None:
         raise ValueError("原员工工具授权门未恢复")
-    return _xiaox_employee_tool_scope(tools, gate)
+    from app.infrastructure.xiaox.hierarchy_tools import narrow_hierarchy_actions
+
+    actions, check = _xiaox_employee_tool_scope(tools, gate)
+    narrowed, restricted, _ = narrow_hierarchy_actions(original_runtime_context, actions, check)
+    assert narrowed is not None and restricted is not None
+    return narrowed, restricted
 
 
 __all__ = ["EmployeeAgent", "restore_xiaox_employee_gate"]

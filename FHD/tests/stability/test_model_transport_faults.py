@@ -6,6 +6,7 @@ LangGraph checkpoints and the Xiaox admission boundary are production code.
 
 from __future__ import annotations
 
+import copy
 import json
 import socket
 import threading
@@ -47,6 +48,28 @@ def provider():
 
         def do_POST(self):
             state.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if state.fault == "rate_limit" and len(state.requests) == 1:
+                self.send_response(429)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if state.fault == "rate_limit":
+                body = json.dumps(
+                    {
+                        "id": "original-completed",
+                        "model": "fault-model",
+                        "status": "completed",
+                        "output": [],
+                        "usage": {"input_tokens": 1500, "output_tokens": 500, "total_tokens": 2000},
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if state.fault == "headers_timeout":
                 state.release.wait(5)
                 return
@@ -120,7 +143,9 @@ def test_transport_fault_preserves_checkpoint_and_blocks_unsettled_replay(
             "fault-plan", 1, {"node_outputs": {"prepared": step.output}}, ["prepared"]
         )
         before = checkpoints.get("fault-plan", checkpoint_id)
-    deadline = store.get(run.run_id).metadata["deadline_at"]
+    initial = store.get(run.run_id)
+    original_requests = copy.deepcopy(initial.metadata["model_requests"])
+    deadline = initial.metadata["deadline_at"]
 
     app = FastAPI()
     app.state.xiaox_binding_store = store
@@ -159,7 +184,14 @@ def test_transport_fault_preserves_checkpoint_and_blocks_unsettled_replay(
         assert [item.to_dict() for item in saved.run.steps] == [step.to_dict()]
         assert saved.metadata["deadline_at"] == deadline
         assert saved.metadata["model_reconciliation_required"] is True
-        attempts = list(saved.metadata["model_requests"].values())
+        assert {
+            key: saved.metadata["model_requests"][key] for key in original_requests
+        } == original_requests
+        attempts = [
+            row
+            for key, row in saved.metadata["model_requests"].items()
+            if key not in original_requests
+        ]
         assert len(attempts) == 1 and attempts[0]["state"] == "unknown"
         assert attempts[0]["diagnostic"]["outcome"] == "unknown"
         assert attempts[0]["diagnostic"]["retryable"] is False
@@ -178,3 +210,60 @@ def test_transport_fault_preserves_checkpoint_and_blocks_unsettled_replay(
         assert error.value.code == "reconciliation_required"
         assert len(provider.requests) == 1
         assert ledger.get_model_wallet("71")["balance_units"] == 68
+
+
+def test_real_http_429_retries_with_original_budget_and_once_only_settlement(
+    provider, trusted_actor, tmp_path, monkeypatch
+):
+    provider.fault = "rate_limit"
+    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "limited-usage.json"))
+    monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
+    monkeypatch.setenv("MODEL_USAGE_WALLET_REQUIRED", "1")
+    actor = trusted_actor(user_id=71)
+    ledger.set_model_wallet_balance("71", 100)
+    route = ModelRoute(
+        base_url=provider.url + "/v1",
+        model="fault-model",
+        provider_id="local-fault-fixture",
+        upstream_vendor="fixture",
+        context_window=32000,
+        max_output_tokens=4000,
+    )
+    store, run, grant = make_binding(actor, runtime_config=route.runtime_identity())
+    initial = store.get(run.run_id)
+    original_requests = copy.deepcopy(initial.metadata["model_requests"])
+    deadline = initial.metadata["deadline_at"]
+    app = FastAPI()
+    app.state.xiaox_binding_store = store
+    app.state.xiaox_model_route = route
+    app.state.xiaox_run_id = run.run_id
+    app.include_router(model_gateway.router)
+    with TestClient(app) as client:
+        response = client.post(
+            model_gateway.MODEL_PATH,
+            headers={"authorization": f"Bearer {grant.model_token}"},
+            json={"model": route.model, "input": "continue"},
+        )
+    assert response.status_code == 200 and len(provider.requests) == 2
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    saved = reopened.get(run.run_id)
+    assert {
+        key: saved.metadata["model_requests"][key] for key in original_requests
+    } == original_requests
+    attempts = [
+        row for key, row in saved.metadata["model_requests"].items() if key not in original_requests
+    ]
+    assert [row["state"] for row in attempts] == ["failed", "completed"]
+    assert [row["attempt"] for row in attempts] == [1, 2]
+    assert len({row["request_group"] for row in attempts}) == 1
+    assert saved.metadata["deadline_at"] == deadline
+    assert attempts[0]["diagnostic"]["outcome"] == "not_started"
+    assert saved.metadata["model_reconciliation_required"] is False
+    assert ledger.get_model_wallet("71")["balance_units"] == 98
+    original = attempts[-1]
+    request_id = list(saved.metadata["model_requests"])[-1]
+    model_gateway._finish(
+        reopened, run.run_id, request_id, usage=original["usage"], usage_key=original["usage_key"]
+    )
+    assert len(reopened.get(run.run_id).run.llm_calls) == len(initial.run.llm_calls) + 2
+    assert ledger.get_model_wallet("71")["balance_units"] == 98

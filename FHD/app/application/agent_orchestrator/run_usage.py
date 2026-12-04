@@ -226,21 +226,9 @@ class RunUsageLedger:
         run.metadata["model_usage_ledger_status"] = "recorded"
 
     def refresh_llm_metadata(self, run: AgentRun) -> None:
-        run.metadata["llm_call_count"] = len(run.llm_calls)
-        run.metadata["llm_prompt_tokens_total"] = sum(
-            int(call.prompt_tokens or 0) for call in run.llm_calls
-        )
-        run.metadata["llm_completion_tokens_total"] = sum(
-            int(call.completion_tokens or 0) for call in run.llm_calls
-        )
-        run.metadata["llm_token_total"] = sum(int(call.total_tokens or 0) for call in run.llm_calls)
-        run.metadata["llm_cost_units_total"] = sum(
-            int(call.cost_units or 0) for call in run.llm_calls
-        )
-        if run.llm_calls:
-            last = run.llm_calls[-1]
-            run.metadata["llm_provider"] = last.provider or last.provider_id
-            run.metadata["llm_model"] = last.model
+        from app.application.agent_orchestrator.run_model_support import refresh_llm_totals
+
+        refresh_llm_totals(run)
         self.refresh_run_cost_metadata(run)
 
     @staticmethod

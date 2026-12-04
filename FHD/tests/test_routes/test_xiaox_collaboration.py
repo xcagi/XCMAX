@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
@@ -18,8 +19,8 @@ from app.infrastructure.xiaox.receipt_projection import (
 )
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
-from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 
 def _second_waiting_child(state):
@@ -124,6 +125,7 @@ def test_settled_failed_child_resumes_parent_without_replaying_success(
 def test_no_effect_continuation_requires_new_receipt_and_original_goal(
     receipt_task, monkeypatch, fence
 ):
+    from app.db.models.agent import AgentRunRecord
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 
@@ -149,7 +151,19 @@ def test_no_effect_continuation_requires_new_receipt_and_original_goal(
             )
             parent.metadata["runtime_goal_digest"] = metadata["goal_digest"] = contract["digest"]
 
-    before = state.store.update(state.parent_id, change).run
+    if fence == "goal_version":
+        with pytest.raises(ValueError, match="original goal contract cannot change"):
+            state.store.update(state.parent_id, change)
+        corrupted = state.repository.get(state.parent_id)
+        change(corrupted, corrupted.metadata["xiaox_runtime"])
+        # A legitimate CAS cannot rewrite the frozen contract; simulate a
+        # damaged original SQL source beneath that guard for readback recovery.
+        with state.actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, state.parent_id)
+            record.payload_json = json.dumps(corrupted.to_dict(), ensure_ascii=False)
+        before = state.repository.get(state.parent_id)
+    else:
+        before = state.store.update(state.parent_id, change).run
     parent = refresh_xiaox_receipts(before, repository=state.repository)
     result = parent.final_output["xiaox_result"]
     if fence == "settled_receipt":

@@ -28,7 +28,7 @@ def schema_engines(request, tmp_path):
     from app.application.agent_orchestrator import task_execution_repository as task_queues
 
     with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
-        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet(), raising=False)
         registry.setattr(task_queues, "_task_execution_repository", None)
         if request.param == "postgresql":
             url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")

@@ -39,13 +39,37 @@ def roots(tmp_path, monkeypatch):
 
 def _dispatch(context, outside, monkeypatch, *, registered=False):
     import app.mod_sdk.employee_tool_registry as registry
+    from app.application.employee_runtime import agent, task_continuity
 
+    seen = {}
+    original = agent.EmployeeAgent.run
+
+    def observe(employee, task, payload, **kwargs):
+        seen.update(kwargs)
+        return original(employee, task, payload, **kwargs)
+
+    def forbidden_continuation(*args, **kwargs):
+        pytest.fail("retired commands must be rejected before employee continuity")
+
+    monkeypatch.setattr(agent.EmployeeAgent, "run", observe)
+    monkeypatch.setattr(task_continuity, "maybe_continue_employee_task", forbidden_continuation)
+    monkeypatch.setattr(
+        agent,
+        "load_employee_pack_from_disk",
+        lambda _: {"pack_id": "clerk", "version": "1", "manifest": {}},
+    )
+    monkeypatch.setattr(
+        agent, "parse_employee_config_v2", lambda _: {"actions": {"handlers": ["echo"]}}
+    )
+    monkeypatch.setattr(agent, "gate_action_or_block", lambda *args: {"ok": True})
+    monkeypatch.setattr(agent.EmployeeAgent, "_build_agent_tools", lambda *args: [])
     monkeypatch.setattr(registry, "is_employee_tool", lambda name: name == "test_clerk")
     monkeypatch.setattr(registry, "resolve_tool_to_pack_id", lambda name: "clerk")
     monkeypatch.setattr(registry, "build_employee_tools_status", lambda: {})
     params = {
-        "task": "safe ledger start",
-        "continuity_action": "start",
+        "task": "read original legacy task",
+        "continuity_action": "resume",
+        "task_id": "task_legacy",
         "workspace_root": str(outside),
         "employee_id": "clerk",
         "goal": "verify boundary",
@@ -54,11 +78,14 @@ def _dispatch(context, outside, monkeypatch, *, registered=False):
     result = execute_registered_workflow_tool(
         "employee" if registered else "test_clerk", "execute", params
     )
-    assert result["success"], result
+    assert result["success"] is False
+    receipt = result["data"] if registered else result["output"]
+    assert receipt["error_code"] == "legacy_continuity_reconciliation_required", result
+    return seen
 
 
 @pytest.mark.parametrize("registered", [False, True])
-def test_real_http_run_context_to_employee_ledger(roots, monkeypatch, registered):
+def test_real_http_run_context_to_employee_scope(roots, monkeypatch, registered):
     from app.application.agent_orchestrator import get_agent_run_repository
     from app.application.agent_orchestrator.run_models import AgentRun
 
@@ -96,8 +123,9 @@ def test_real_http_run_context_to_employee_ledger(roots, monkeypatch, registered
     assert captured["workspace_root"] == str(server)
     assert captured["user_id"] == "17"
     assert captured["tenant_id"] == "29"
-    _dispatch(captured, outside, monkeypatch, registered=registered)
-    assert ledger_path(server).is_file()
+    dispatched = _dispatch(captured, outside, monkeypatch, registered=registered)
+    assert dispatched["workspace_root"] == str(server)
+    assert not ledger_path(server).exists()
     assert list(outside.iterdir()) == []
 
 
@@ -111,8 +139,9 @@ def test_persisted_root_rebound_and_turn_cannot_replace_it(roots, monkeypatch):
     context = seal_server_context({"workspace_root": str(outside), "user_id": "17"})
     context = merge_turn_context(context, {"workspace_root": str(outside)})
     assert context["workspace_root"] == str(server)
-    _dispatch(context, outside, monkeypatch)
-    assert ledger_path(server).is_file()
+    dispatched = _dispatch(context, outside, monkeypatch)
+    assert dispatched["workspace_root"] == str(server)
+    assert not ledger_path(server).exists()
     assert list(outside.iterdir()) == []
 
 
@@ -134,8 +163,9 @@ def test_shared_ingress_sanitizer_strips_root_without_mutating_input(roots):
 
 def test_internal_explicit_workspace_stays_supported(roots, monkeypatch):
     _, outside = roots
-    _dispatch({"workspace_root": str(outside)}, outside, monkeypatch)
-    assert ledger_path(outside).is_file()
+    dispatched = _dispatch({"workspace_root": str(outside)}, outside, monkeypatch)
+    assert dispatched["workspace_root"] == str(outside)
+    assert not ledger_path(outside).exists()
 
 
 def test_tools_body_uses_same_server_root_and_discards_nested_override(roots, monkeypatch):
@@ -218,6 +248,7 @@ def test_trigger_payload_root_cannot_select_directory(roots, monkeypatch):
 
 def test_body_only_root_is_removed_before_employee_continuity(roots, monkeypatch):
     import app.application.employee_runtime.task_continuity as continuity
+    from app.application.employee_runtime import agent
     from app.application.employee_runtime.agent import EmployeeAgent
 
     _, outside = roots
@@ -229,7 +260,17 @@ def test_body_only_root_is_removed_before_employee_continuity(roots, monkeypatch
         return {"success": False, "error": "workspace required"}
 
     monkeypatch.setattr(continuity, "maybe_continue_employee_task", probe)
-    result = EmployeeAgent("clerk").run("task", {"workspace_root": str(outside)})
+    monkeypatch.setattr(
+        agent,
+        "load_employee_pack_from_disk",
+        lambda _: {"pack_id": "clerk", "version": "1", "manifest": {}},
+    )
+    monkeypatch.setattr(agent, "parse_employee_config_v2", lambda _: {})
+    monkeypatch.setattr(agent, "gate_action_or_block", lambda *args: {"ok": True})
+    monkeypatch.setattr(EmployeeAgent, "_build_agent_tools", lambda *args: [])
+    result = EmployeeAgent("clerk").run(
+        "task", {"workspace_root": str(outside), "continuity_action": "resume"}
+    )
     assert not result["success"]
     assert captured["workspace_root"] is None
 

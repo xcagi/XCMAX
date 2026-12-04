@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
@@ -73,10 +74,73 @@ def public_task_body(effects):
     body = effects["plan"]["public_body"]
     proposal = effects.get("optimization", {})
     if proposal.get("status") == "proposed":
-        body += "\n\n经独立试验选出的辅助方案：\n" + str(
-            proposal.get("candidate", {}).get("plan", "")
-        )
+        if proposal.get("surface") == "replanning_strategy":
+            body += "\n\n以下为隔离重放选出的重新规划策略候选，尚未证明线上业务提升。"
+            body += "只替换指定源码常量，保留宿主权限、目标核验、预算和执行实现；仍须原独立验收与发布审批。\n"
+            body += json_dumps(proposal["source_patch"])
+        else:
+            body += "\n\n经独立试验选出的辅助方案：\n" + str(
+                proposal.get("candidate", {}).get("plan", "")
+            )
     return body
+
+
+def _verify_replanning_patch(protocol, proposal, target_sha):
+    """Independent source readback limits an optimizer to one host text constant."""
+    from urllib.parse import quote
+
+    path = "FHD/app/application/agent_runtime/instructions.py"
+    symbol = "REPLANNING_STRATEGY_PROMPT"
+    patch = proposal.get("source_patch") or {}
+    if (
+        patch.get("path") != path
+        or patch.get("symbol") != symbol
+        or patch.get("source_sha") != protocol["source_sha"]
+        or not isinstance(patch.get("replacement"), str)
+        or not 1 <= len(patch["replacement"]) <= 16000
+    ):
+        raise ValueError("replanning candidate changed its approved source boundary")
+    repo = protocol["repository"]
+    comparison = github("GET", f"/repos/{repo}/compare/{protocol['source_sha']}...{target_sha}")
+    files = comparison.get("files")
+    if (
+        not isinstance(files, list)
+        or len(files) != 1
+        or files[0].get("filename") != path
+        or files[0].get("status") != "modified"
+    ):
+        raise ValueError("replanning candidate modified files outside the strategy prompt")
+    trees, values, hashes = [], [], []
+    for sha in (protocol["source_sha"], target_sha):
+        response = github("GET", f"/repos/{repo}/contents/{quote(path, safe='/')}?ref={sha}")
+        if response.get("encoding") != "base64":
+            raise ValueError("replanning source readback is unavailable")
+        raw = base64.b64decode("".join(response["content"].split()), validate=True)
+        if len(raw) > 262144:
+            raise ValueError("replanning source readback exceeds the bounded size")
+        tree = ast.parse(raw)
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == symbol for target in node.targets)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ]
+        if len(assignments) != 1:
+            raise ValueError("replanning prompt constant changed shape")
+        trees.append(tree)
+        values.append(assignments[0])
+        hashes.append(hashlib.sha256(raw).hexdigest())
+    if (
+        hashlib.sha256(values[0].value.value.encode()).hexdigest() != patch.get("expected_sha256")
+        or values[1].value.value != patch["replacement"]
+    ):
+        raise ValueError("replanning source prompt differs from the approved proposal")
+    values[1].value = values[0].value
+    if ast.dump(trees[0], include_attributes=False) != ast.dump(trees[1], include_attributes=False):
+        raise ValueError("replanning optimizer changed protected host behavior")
+    return {"before_source_sha256": hashes[0], "after_source_sha256": hashes[1]}
 
 
 def _ensure_issue(request_id, protocol, effects):
@@ -132,9 +196,15 @@ def _ensure_runner(request_id, protocol, effects):
                 if not feedback_executor_configured() or not allocation:
                     return {
                         **effects,
-                        "model_allocation": {"status": "waiting", "reason": CREDENTIAL_BLOCK},
+                        "model_allocation": {
+                            "status": "waiting",
+                            "reason": CREDENTIAL_BLOCK,
+                        },
                     }
-                allocation = {**allocation, "execution_isolation": HEADER_ONLY_PLATFORM_PROFILE}
+                allocation = {
+                    **allocation,
+                    "execution_isolation": HEADER_ONLY_PLATFORM_PROFILE,
+                }
             if allocation and allocation["status"] != "admitted":
                 return {**effects, "model_allocation": allocation}
             if budgeted:
@@ -494,6 +564,14 @@ def verify_execution(request_id, state):
                 run_id=str(run_id),
                 target_sha=execution["target_sha"],
             )
+            proposal = state.get("optimization") or {}
+            if (
+                proposal.get("surface") == "replanning_strategy"
+                and proposal.get("status") == "proposed"
+            ):
+                result["replanning_source_patch"] = _verify_replanning_patch(
+                    protocol, proposal, execution["target_sha"]
+                )
         except ValueError as exc:
             return {
                 "status": "failed",
@@ -501,6 +579,22 @@ def verify_execution(request_id, state):
                 "score": None,
                 "domain_status": "UNRATED",
             }
+        if result.get("status") == "checks_passed":
+            from modstore_server.retort_training_candidates import (
+                verify_host_training_source,
+            )
+
+            try:
+                host_source = verify_host_training_source(request_id, execution["target_sha"])
+            except ValueError:
+                return {
+                    "status": "checks_failed",
+                    "reason": "training_host_approved_source_changed",
+                    "score": None,
+                    "domain_status": "UNRATED",
+                }
+            if host_source is not None:
+                result["host_decomposition_source"] = host_source
         result["evidence_archive"] = _retain_artifact(request_id, matches[0]["digest"], root)
     result.update(
         artifact_id=matches[0]["id"],

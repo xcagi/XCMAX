@@ -6,11 +6,18 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Sequence
 from typing import Any
 
-from pydantic import ValidationError
-
+from app.domain.task_lifecycle.goal_review_models import (
+    GOAL_REVIEW_BATCH_SIZE,
+    goal_review_spans,
+    obligation_review_errors,
+    review_obligations,
+    validate_inventory_contract,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    REPAIRABLE_GOAL_REVIEW_ERRORS as REPAIRABLE_GOAL_REVIEW_ERRORS,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     FileCitation as FileCitation,
 )
@@ -32,9 +39,17 @@ from app.domain.task_lifecycle.goal_review_models import (
 from app.domain.task_lifecycle.goal_review_models import (
     goal_source_catalogue as goal_source_catalogue,
 )
+from app.domain.task_lifecycle.goal_review_models import (
+    plan_navigation_entries as plan_navigation_entries,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    review_schema as review_schema,
+)
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
+    goal_receipt_evidence,
+    verification_supports_business_completion,
 )
 
 
@@ -53,11 +68,6 @@ def canonical_digest(value: Any) -> str:
 
 
 GOAL_PROTOCOL = "xcmax.agent-goal.v2"
-REPAIRABLE_GOAL_REVIEW_ERRORS = (
-    "goal_id_duplicate:",
-    "goal_source_unknown:",
-    "goal_source_mismatch:",
-)
 _SCOPE_FIELDS = (
     "user_id",
     "actor_id",
@@ -107,6 +117,7 @@ def build_goal_contract(
     history: list[dict[str, Any]] | None = None,
     attachments: list[dict[str, Any]] | None = None,
     context_evidence: list[dict[str, Any]] | None = None,
+    obligations: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist the user's request; this contract neither plans nor authorizes actions."""
     if not isinstance(run.message, str) or not run.message.strip():
@@ -126,7 +137,10 @@ def build_goal_contract(
         ],
     }
     contract = {"protocol": GOAL_PROTOCOL, "scope": goal_scope(run), "request": request}
+    if obligations is not None:
+        contract["obligations"] = copy.deepcopy(obligations)
     try:
+        validate_inventory_contract(contract)
         return {**contract, "digest": canonical_digest(contract)}
     except (TypeError, ValueError) as exc:
         raise AgentRuntimeContractError("invalid_goal", "原始任务数据不能持久化") from exc
@@ -135,7 +149,7 @@ def build_goal_contract(
 def validate_goal_contract(value: Any) -> dict[str, Any]:
     if (
         not isinstance(value, dict)
-        or set(value) != {"protocol", "scope", "request", "digest"}
+        or set(value) - {"obligations"} != {"protocol", "scope", "request", "digest"}
         or value.get("protocol") != GOAL_PROTOCOL
         or not isinstance(value.get("scope"), dict)
         or not isinstance(value.get("request"), dict)
@@ -145,6 +159,10 @@ def validate_goal_contract(value: Any) -> dict[str, Any]:
         != canonical_digest({key: item for key, item in value.items() if key != "digest"})
     ):
         raise AgentRuntimeContractError("goal_changed", "原始目标合同无效或已改变")
+    try:
+        validate_inventory_contract(value)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise AgentRuntimeContractError("goal_changed", "原始义务清单无效或已改变") from exc
     return copy.deepcopy(value)
 
 
@@ -163,6 +181,7 @@ def validate_runtime_goal(run: Any) -> str:
         history=history,
         attachments=contract["request"].get("attachments"),
         context_evidence=contract["request"].get("context_evidence"),
+        obligations=contract.get("obligations"),
     ):
         raise AgentRuntimeContractError("goal_changed", "原任务、历史或授权范围已改变")
     return str(contract["digest"])
@@ -182,119 +201,6 @@ def goal_answers(run: Any) -> list[dict[str, Any]]:
     ]
 
 
-def plan_navigation_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
-    if contract["scope"].get("requested_deliverable") != "action_plan":
-        return []
-    return next(
-        (
-            evidence["entries"]
-            for evidence in contract["request"].get("context_evidence") or []
-            if evidence.get("source") == "desktop_navigation"
-        ),
-        [],
-    )
-
-
-def review_schema(
-    contract: dict[str, Any],
-    *,
-    action_catalog: dict[str, list[str]] | None = None,
-    file_evidence: dict[str, dict[str, Any]] | None = None,
-    receipt_ids: tuple[str, ...] = (),
-    source_block_ids: tuple[str, ...] = (),
-    response_block_ids: tuple[str, ...] = (),
-    answers: Sequence[dict[str, Any]] = (),
-) -> dict[str, Any]:
-    schema = GoalReview.model_json_schema()
-    assessment = schema["$defs"]["GoalAssessment"]
-    properties = assessment["properties"]
-    properties["evidence_ids"]["items"]["enum"] = ["response", *receipt_ids]
-    assessment["allOf"] = [
-        {
-            "if": {"properties": {"kind": {"enum": ["reply", "planned_action"]}}},
-            "then": {
-                "properties": {"evidence_ids": {"items": {"const": "response"}, "maxItems": 1}}
-            },
-        }
-    ]
-    sources = goal_source_catalogue(contract, answers)
-    properties["source_id"]["enum"] = list(sources)
-    source_kinds: dict[tuple[str, ...], list[str]] = {}
-    for identity, source in sources.items():
-        source_kinds.setdefault(tuple(source["allowed_kinds"]), []).append(identity)
-    for source_types, identities in source_kinds.items():
-        bound: dict[str, Any] = {"properties": {"kind": {"enum": list(source_types)}}}
-        if source_types == ("reply", "constraint"):
-            bound["properties"].update(
-                status={"enum": ["satisfied", "unmet"]},
-                evidence_ids={"items": {"const": "response"}, "maxItems": 1},
-            )
-            bound["if"] = {"properties": {"kind": {"const": "constraint"}}}
-            bound["then"] = {"properties": {"evidence_ids": {"minItems": 1}}}
-        assessment["allOf"].append(
-            {"if": {"properties": {"source_id": {"enum": identities}}}, "then": bound}
-        )
-    plan_content = schema["properties"]["plan_content"]
-    if contract["scope"].get("plan_delivery_version") == 1:
-        plan_content.pop("default")
-        plan_content.pop("anyOf")
-        plan_content["enum"] = ["steps", "narrative"]
-        schema["required"].append("plan_content")
-    else:
-        schema["properties"].pop("plan_content")
-    kinds = properties["kind"]["enum"]
-    if contract["scope"].get("requested_deliverable") == "action_plan":
-        kinds.remove("read")
-        kinds.remove("write")
-        # Use the same tenant-visible business identities as MCP tools/list.
-        # Transport tool names and inaccessible tool/action pairs are not business operations.
-        if action_catalog:
-            schema["$defs"]["PlannedToolCall"]["oneOf"] = [
-                {"properties": {"tool_id": {"const": tool_id}, "action": {"enum": actions}}}
-                for tool_id, actions in action_catalog.items()
-            ]
-        elif action_catalog is not None:
-            properties["planned_calls"]["maxItems"] = 0
-    else:
-        kinds.remove("planned_action")
-    if entries := plan_navigation_entries(contract):
-        ids = schema["$defs"]["PlannedNavigation"]["properties"]["navigation_id"]
-        ids["enum"] = [entry["id"] for entry in entries]
-    else:
-        properties.pop("planned_navigation")
-        schema["$defs"].pop("PlannedNavigation")
-    if file_evidence is None:
-        properties.pop("file_basis")
-        properties.pop("file_citations")
-        schema["$defs"].pop("FileCitation")
-    else:
-        schema["properties"]["feedback_disposition"].pop("default")
-        schema["required"].append("feedback_disposition")
-        properties["file_basis"].pop("anyOf")
-        properties["file_basis"].pop("default")
-        properties["file_basis"]["enum"] = ["independent", "passages", "complete"]
-        assessment["allOf"].append(
-            {
-                "if": {"properties": {"kind": {"enum": ["read", "reply"]}}},
-                "then": {"required": ["file_basis"]},
-            }
-        )
-        if source_block_ids and response_block_ids:
-            schema["$defs"]["FileCitation"] = {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["source_block_id", "response_block_id"],
-                "properties": {
-                    "source_block_id": {"type": "string", "enum": list(source_block_ids)},
-                    "response_block_id": {"type": "string", "enum": list(response_block_ids)},
-                },
-            }
-        else:
-            properties["file_citations"].update(maxItems=0, items=False)
-            schema["$defs"].pop("FileCitation")
-    return schema
-
-
 def goal_evidence_snapshot(
     contract: dict[str, Any],
     rows: list[dict[str, Any]],
@@ -302,7 +208,10 @@ def goal_evidence_snapshot(
     answers: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deduplicate aliases while binding complete receipts, including failed attempts."""
+    from app.domain.task_lifecycle.execution_migration import no_effect_repair_sources
+
     contract = validate_goal_contract(contract)
+    repaired = no_effect_repair_sources(rows)
     evidence: dict[str, dict[str, Any]] = {}
     tasks: dict[str, str] = {}
     effects: dict[str, str] = {}
@@ -310,10 +219,8 @@ def goal_evidence_snapshot(
     for row in rows:
         child = str(row.get("child_run_id") or "")
         task = str(row.get("child_task_id") or "")
-        operation = {key: copy.deepcopy(row.get(key)) for key in ("tool_id", "action", "params")}
+        operation, receipt, has_receipt = goal_receipt_evidence(row)
         fingerprint = canonical_digest(operation)
-        raw_receipt = row.get("receipt")
-        receipt = copy.deepcopy(raw_receipt) if isinstance(raw_receipt, dict) else {}
         item = {
             "evidence_id": child,
             "task_id": task,
@@ -323,22 +230,31 @@ def goal_evidence_snapshot(
             "state": row.get("state"),
             "created_at": row.get("created_at"),
             "receipt": receipt,
+            **(
+                {
+                    "goal_node_id": row.get("goal_node_id"),
+                    "repair_source_node_ids": row.get("repair_source_node_ids", []),
+                }
+                if child in repaired or row.get("repair_source_node_ids")
+                else {}
+            ),
         }
+        tracks_effect = not item["read_only"] and child not in repaired
         if (
             not child
             or not task
-            or not isinstance(raw_receipt, dict)
+            or not has_receipt
             or row.get("fingerprint") != fingerprint
             or receipt.get("run_id") != child
             or receipt.get("task_id") != task
             or tasks.get(task, child) != child
             or (child in evidence and evidence[child] != item)
-            or (not item["read_only"] and fingerprint in effects and effects[fingerprint] != child)
+            or (tracks_effect and fingerprint in effects and effects[fingerprint] != child)
         ):
             conflicts.append(child or task or "missing_child_identity")
         else:
             evidence[child], tasks[task] = item, child
-            if not item["read_only"]:
+            if tracks_effect:
                 effects[fingerprint] = child
     snapshot = {
         "goal_digest": contract["digest"],
@@ -358,6 +274,7 @@ def _verified_evidence(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
         and row["receipt"].get("status") == "completed"
         and row["receipt"].get("success") is True
         and row["receipt"].get("verified") is True
+        and verification_supports_business_completion(row["receipt"].get("verification"))
         and not execution_result_outcome_unknown(row["receipt"], include_execution=True)
         and not execution_result_error(row["receipt"])
     }
@@ -606,6 +523,7 @@ def validate_goal_review(
     *,
     file_evidence: dict[str, dict[str, Any]] | None = None,
     require_completion: bool = True,
+    source_batch: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """A model can associate facts with goals; it cannot mint execution evidence."""
     review = GoalReview.model_validate(raw)
@@ -631,7 +549,35 @@ def validate_goal_review(
     verified = _verified_evidence(snapshot)
     if file_evidence is None:
         file_evidence = runtime_file_evidence(contract, snapshot)
-    errors = list(snapshot["conflicts"])
+    errors = list(snapshot["conflicts"]) + obligation_review_errors(
+        contract,
+        review.goals,
+        snapshot["answers"],
+        require_completion=require_completion,
+        source_batch=source_batch,
+    )
+    spans = goal_review_spans(contract, snapshot["answers"])
+    if source_batch is not None or len(spans) > GOAL_REVIEW_BATCH_SIZE:
+        expected = {row["span_id"]: row for row in source_batch or spans}
+        covered = set()
+        for goal in review.goals:
+            if goal.source_id.startswith("history:") and not goal.source_span_ids:
+                continue  # The ordinary history-scope checks below still apply.
+            if len(goal.source_span_ids) != 1:
+                errors.append(f"目标 {goal.goal_id} 缺少唯一原文段绑定")
+                continue
+            span_id = goal.source_span_ids[0]
+            span = expected.get(span_id)
+            if (
+                span is None
+                or goal.source_id != span["source_id"]
+                or goal.source not in span["text"]
+            ):
+                errors.append(f"目标 {goal.goal_id} 与原文段或核验批次不一致")
+            else:
+                covered.add(span_id)
+        if expected.keys() - covered:
+            errors.append("原始来源段未完整覆盖：" + ",".join(sorted(expected.keys() - covered)))
     if file_evidence is not None:
         if review.feedback_disposition is None:
             errors.append("附件核验缺少反馈结论")
@@ -729,7 +675,7 @@ def validate_goal_review(
             continue
         if goal.status == "unmet":
             if require_completion:
-                errors.append(f"目标 {goal.goal_id} 尚未完成")
+                errors.append(f"目标 {goal.goal_id} 尚未完成：{goal.source[:160]}")
             continue
         # 只引用正文的约束只能约束回复本身，按正文目标核对，不要求业务回执。
         if goal.kind in {"reply", "planned_action"} or (
@@ -777,10 +723,12 @@ def validate_goal_review(
         for key, row in evidence.items()
         if not row["read_only"] and row["receipt"].get("success") is True
     }
-    if successful_writes - used_writes:
+    if source_batch is None and successful_writes - used_writes:
         errors.append("存在未被原始目标覆盖的写入回执")
     bound = constraints.get("objective")
-    if bound:
+    if bound and (
+        source_batch is None or any(row["source_id"] == "objective" for row in source_batch)
+    ):
         bound_goals = [goal for goal in review.goals if goal.source_id == "objective"]
         if not bound_goals:
             errors.append("未核对宿主绑定的经营目标")
@@ -857,6 +805,7 @@ def goal_report_coverage(
     result = {"completed": False, "required": 0, "verified": 0, "mode": "business", "errors": []}
     try:
         snapshot = goal_evidence_snapshot(contract, rows, output, answers)
+        result["required"] = len(review_obligations(contract, snapshot["answers"]))
         if (
             not isinstance(report, dict)
             or report.get("protocol") != GOAL_PROTOCOL
@@ -888,6 +837,17 @@ def goal_report_coverage(
         from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
 
         errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers or ()))
+        spans = goal_review_spans(contract, snapshot["answers"])
+        required_spans = [span["span_id"] for span in spans]
+        source_proof = report.get("source_coverage")
+        if len(spans) > GOAL_REVIEW_BATCH_SIZE and (
+            not isinstance(source_proof, dict)
+            or source_proof.get("version") != 1
+            or source_proof.get("manifest_digest") != canonical_digest(spans)
+            or source_proof.get("required_span_ids") != required_spans
+            or source_proof.get("covered_span_ids") != required_spans
+        ):
+            errors.append("大规模目标缺少完整原文覆盖证明")
         plan_verified = _plan_proofs_match(review, report.get("plan_capabilities", []))
         if not plan_verified:
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")
@@ -899,7 +859,14 @@ def goal_report_coverage(
             and report.get("status") == "verified"
             and report.get("accepted") is True
             and all(g["status"] != "unmet" for g in goals),
-            "required": len(goals),
+            "required": result["required"] if contract.get("obligations") else len(goals),
+            "source_required": len(spans),
+            "source_coverage_proven": bool(
+                isinstance(source_proof, dict)
+                and source_proof.get("manifest_digest") == canonical_digest(spans)
+                and source_proof.get("covered_span_ids") == required_spans
+                and not errors
+            ),
             "verified": sum(
                 g["status"] == "satisfied"
                 and (g.get("file_basis") not in {"passages", "complete"} or complete)
@@ -916,6 +883,6 @@ def goal_report_coverage(
             "mode": mode,
             "errors": errors + review["violations"] + review["uncovered_sources"],
         }
-    except (TypeError, ValueError, KeyError, ValidationError):
+    except (TypeError, ValueError, KeyError):
         result["errors"] = ["原始目标核验报告无效"]
         return result

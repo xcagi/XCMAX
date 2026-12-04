@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
 from app.application.agent_orchestrator import stale_run_reconciler, step_execution
-from app.db.models.agent import AgentTaskExecutionRecord
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from app.infrastructure.xiaox.receipt_projection import (
     refresh_xiaox_receipts,
     resume_ready_xiaox_runs,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
-from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 
 @pytest.mark.parametrize("outcome", ["completed", "unknown"])
@@ -243,15 +244,24 @@ def test_parked_queue_label_alone_cannot_exempt_an_interrupted_parent(
         state.repository.get(state.parent_id), repository=state.repository
     )
     assert parent.status == "running"
-    if tamper in {"goal", "coordinator"}:
+    if tamper == "goal":
 
-        def change(run, binding):
-            if tamper == "goal":
-                run.metadata["runtime_goal_contract"]["request"]["text"] = "different request"
-            else:
-                binding["coordinator_active"] = True
+        def change(run, _binding):
+            run.metadata["runtime_goal_contract"]["request"]["text"] = "different request"
 
-        state.store.update(parent.run_id, change)
+        with pytest.raises(ValueError, match="original goal contract cannot change"):
+            state.store.update(parent.run_id, change)
+        # Inject source corruption beneath the CAS immutability guard so the
+        # restart reconciler still exercises the original damaged-goal case.
+        with state.actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, parent.run_id)
+            payload = json.loads(record.payload_json)
+            payload["metadata"]["runtime_goal_contract"]["request"]["text"] = "different request"
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
+    elif tamper == "coordinator":
+        state.store.update(
+            parent.run_id, lambda _run, binding: binding.update(coordinator_active=True)
+        )
     else:
         with state.actor.factory.begin() as db:
             execution = db.get(AgentTaskExecutionRecord, parent.run_id)
@@ -549,3 +559,83 @@ def test_first_synchronous_queue_rechecks_child_execution_after_projection(
     with state.actor.factory() as db:
         assert SessionBook(db).get("agent", str(state.actor.tenant_id), state.child_id) == control
     assert state.resume_count == 0 and state.effect_count() == 1
+
+
+def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
+    from app.application.agent_orchestrator.run_models import AgentArtifact, AgentRun
+    from tests.test_application.test_xiaox_binding import make_binding
+
+    store, run, grant = make_binding(trusted_actor())
+    generation = grant.binding.metadata["generation"]
+    call, _ = store.claim_call(
+        run.run_id,
+        "report",
+        tool_id="shipment_orders",
+        action="generate",
+        params={},
+        read_only=True,
+        generation=generation,
+    )
+    child_id = "run-child-report"
+    digest = "a" * 64
+    artifact = AgentArtifact(
+        artifact_id="art-1",
+        artifact_type="file",
+        name="发货单.xlsx",
+        uri=f"/api/agent/runs/{child_id}/artifacts/art-1",
+        metadata={"run_id": child_id, "sha256": digest},
+    )
+    child = AgentRun(user_id=run.user_id, message="生成发货单", status="completed", run_id=child_id)
+    child.metadata["runtime_context"] = {"tenant_id": run.metadata["runtime_context"]["tenant_id"]}
+    child.artifacts.append(artifact)
+    store.repository.save(child)
+    store.record_call(
+        run.run_id,
+        "report",
+        child_run_id=child_id,
+        receipt={
+            "task_id": call["child_task_id"],
+            "run_id": child_id,
+            "status": "completed",
+            "success": True,
+            "verified": True,
+            "artifacts": [artifact.to_dict()],
+            "verification": {
+                "accepted": True,
+                "status": "not_required",
+                "steps": [
+                    {
+                        "accepted": True,
+                        "status": "not_required",
+                        "code": "read_only_output_contract_checked",
+                        "checks": [
+                            {
+                                "check_id": "output_schema",
+                                "status": "passed",
+                                "source": "host_tool_contract",
+                                "evidence": {"schema_sha256": "0" * 64},
+                            }
+                        ],
+                    },
+                    {
+                        "accepted": True,
+                        "status": "verified",
+                        "checks": [
+                            {
+                                "source": "run_artifact",
+                                "status": "passed",
+                                "evidence": {
+                                    "run_id": child_id,
+                                    "artifact_id": "art-1",
+                                    "sha256": digest,
+                                },
+                            }
+                        ],
+                    },
+                ],
+            },
+        },
+    )
+    persisted = store.repository.get(run.run_id)
+    assert [artifact.name for artifact in persisted.artifacts] == ["发货单.xlsx"]
+    assert persisted.metadata["artifact_count"] == 1

@@ -11,6 +11,7 @@ from fastapi import Depends, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.application.agent_orchestrator import AgentOrchestrator
+from app.application.agent_orchestrator.run_events import EventCursorExpired
 from app.fastapi_routes.domains.agent.route_support import (
     internal_error_response as _internal_error_response,
 )
@@ -43,6 +44,8 @@ def list_agent_run_events(
             return error
         events = orchestrator.list_events(run_id, after_event_id=after_event_id)
         return _success([_public_event_dict(event) for event in events], count=len(events))
+    except EventCursorExpired as exc:
+        return JSONResponse(exc.to_dict(), status_code=409)
     except RECOVERABLE_ERRORS:
         return _internal_error_response("list agent run events")
 
@@ -70,7 +73,12 @@ async def stream_agent_run_events(
             _, error = _owned_run(current_orchestrator, run_id, principal)
             if error is not None:
                 break
-            events = current_orchestrator.list_events(run_id, after_event_id=cursor)
+            try:
+                events = current_orchestrator.list_events(run_id, after_event_id=cursor)
+            except EventCursorExpired as exc:
+                if await authorize():
+                    yield f"event: stream.resync_required\ndata: {json.dumps(exc.to_dict())}\n\n"
+                break
             for event in events:
                 if not await authorize():
                     yield "event: stream.closed\ndata: {}\n\n"

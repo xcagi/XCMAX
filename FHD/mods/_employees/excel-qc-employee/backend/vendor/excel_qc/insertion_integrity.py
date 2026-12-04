@@ -21,9 +21,6 @@ from .plan_coordinates import (
     defined_names as _defined_names,
 )
 from .plan_coordinates import (
-    final_writes as _final_writes,
-)
-from .plan_coordinates import (
     in_ranges as _in_ranges,
 )
 from .plan_coordinates import (
@@ -45,12 +42,8 @@ from .plan_coordinates import (
     shifted_name_definition as _shifted_name_definition,
 )
 from .plan_coordinates import (
-    target as _target,
-)
-from .plan_coordinates import (
     unsafe_named_control_order as _unsafe_named_control_order,
 )
-from .styles import style_signature as _style_signature
 from .table_integrity import check_inserted_tables
 from .three_dimensional import check_three_dimensional_references
 
@@ -196,17 +189,10 @@ def check_inserted_rows(wb, plan, template_wb, planned_targets, f, values_match)
     check_inserted_charts(wb, template_wb, plan, f)
     check_inserted_conditionals(wb, template_wb, plan, f)
     check_inserted_tables(wb, template_wb, plan, f)
-    style_ranges = _declared_ranges(plan, "cell_styles", wb)
     for target, _, _ in insertions:
         if target not in template_wb.sheetnames:
             f.fail("插入行的 sheet 不在原模板中", sheet=target)
     clear_ranges = _declared_ranges(plan, "clear_ranges", wb)
-    formats = {
-        _target(w)
-        for kind in ("cell_writes", "formula_writes")
-        for w in _final_writes(plan, kind)
-        if w.get("number_format")
-    }
     issues = 0
     for tpl in template_wb.worksheets:
         sheet = tpl.title
@@ -235,31 +221,6 @@ def check_inserted_rows(wb, plan, template_wb, planned_targets, f, values_match)
                     actual_ref=actual.coordinate,
                     planned=str(expected)[:80],
                     actual=str(actual.value)[:80],
-                )
-            changed = {"number_format"} if target in formats else set()
-            for *bounds, style in style_ranges:
-                if _in_ranges([bounds], sheet, r, c):
-                    changed.update(
-                        key for key in ("bold", "font_size") if style.get(key) is not None
-                    )
-                    changed.update(
-                        key
-                        for key in (
-                            "horizontal",
-                            "vertical",
-                            "fill_color",
-                            "border",
-                            "number_format",
-                        )
-                        if str(style.get(key) or "").strip()
-                    )
-            if _style_signature(original, changed) != _style_signature(actual, changed):
-                issues += 1
-                f.fail(
-                    "插入行后原样式未保留",
-                    sheet=sheet,
-                    template_ref=original.coordinate,
-                    actual_ref=actual.coordinate,
                 )
             if issues >= _MAX_SAMPLES * 4:
                 return

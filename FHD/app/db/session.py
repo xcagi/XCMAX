@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import sys
 import time
 from contextlib import closing, contextmanager
 from functools import wraps
@@ -113,7 +114,12 @@ def _unit_of_work(session_factory, *, label: str):
                 # late to undo a committed transaction. Preserve their error.
                 if transaction is None or transaction._rollback_can_be_called():
                     db.rollback()
-                    logger.error("%s事务失败，已回滚", label)
+                    failure = sys.exc_info()[1]
+                    logger.error(
+                        "%s事务失败，已回滚: %s",
+                        label,
+                        type(failure).__name__ if failure is not None else "unknown",
+                    )
 
 
 def _db_session_scope():

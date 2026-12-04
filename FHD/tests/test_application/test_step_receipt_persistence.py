@@ -84,6 +84,9 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
         assert stored_step["output"] == stored_call["output"]
         assert stored_step["finished_at"] == stored_call["finished_at"] != ""
         assert stored_step["attempt_count"] == stored_call["metadata"]["attempt_count"] == 1
+        assert stored_call["metadata"]["execution_status"] == (
+            "unknown" if unknown else "succeeded"
+        )
         if unknown:
             assert {key: stored_step["output"][key] for key in receipt} == receipt
             assert stored_step["output"].get("error_code") != "tool_timeout_unknown"
@@ -134,7 +137,14 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
 
     def sink(name):
         def apply(*args, **kwargs):
-            readback()  # The receipt must already be visible to another connection.
+            persisted = readback()  # Visible to a separate SQL connection before optional I/O.
+            if name == "observation":
+                # A crash inside this sink must retain the independently checked
+                # result, not only the older pending execution receipt.
+                report = persisted["tool_calls"][0]["metadata"]["verification"]
+                assert report["status"] == ("failed" if unknown else "verified")
+                assert report["accepted"] is (not unknown)
+                assert persisted["metadata"]["verification"]["accepted"] is (not unknown)
             observed.append(name)
             if failed_sink == name:
                 raise RuntimeError(f"synthetic {name} failure after commit")
@@ -168,7 +178,7 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
         observe=sink("observation"),
     )
     try:
-        sink_reached = failed_sink and not (unknown and failed_sink == "artifacts")
+        sink_reached = failed_sink == "artifacts" and not unknown
         if sink_reached:
             with pytest.raises(RuntimeError, match=f"synthetic {failed_sink} failure"):
                 execution.execute_step(run, step, runtime_context=context, node_outputs={})
@@ -185,10 +195,30 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
         expected_events = ["tool.started"]
         if unknown or failed_sink != "artifacts":
             expected_events.append("verification.failed" if unknown else "verification.verified")
+        if failed_sink == "observation":
+            expected_events.append("observation.deferred")
         if not sink_reached:
             expected_events.append("tool.failed" if unknown else "tool.completed")
         assert_events(persisted, expected_events)
         reopened_repo = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
         assert reopened_repo.get(run.run_id).to_dict() == persisted
+        if failed_sink == "observation":
+            from app.application.agent_orchestrator.observation_contract import (
+                recover_tool_observations,
+            )
+
+            # A new observer process reads the frozen SQL receipt. No executor,
+            # new model request or second business write is involved.
+            original = reopened_repo.get(run.run_id)
+            assert original.metadata["observation_recovery_pending"] is True
+            resumed = copy.deepcopy(original)
+            assert recover_tool_observations(resumed) == 1
+            assert reopened_repo.save_if_unchanged(resumed, original)
+            after = reopened_repo.get(run.run_id)
+            assert after.status == original.status
+            assert after.tool_calls[0].output == original.tool_calls[0].output
+            assert after.steps[0].attempt_count == 1
+            assert recover_tool_observations(after) == 0
+            assert dispatched == [1]
     finally:
         engine.dispose()

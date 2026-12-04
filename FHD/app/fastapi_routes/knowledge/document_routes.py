@@ -180,6 +180,24 @@ class DocumentRoutes:
                 metadata.setdefault("chunk_overlap", req.chunk_overlap)
             if req.acl:
                 metadata["acl"] = req.acl
+            if extra_metadata:
+                from app.application.dataset_rag.document_lifecycle import (
+                    agent_ingest_read_repository,
+                )
+                from app.application.dataset_rag.models import _clean_key
+                from app.application.dataset_rag.source_authority import bind_source_authority
+                from app.fastapi_routes.dataset_access import dataset_access_context_from_request
+
+                access = dataset_access_context_from_request(request)
+                bind_source_authority(
+                    metadata,
+                    storage_path=agent_ingest_read_repository().storage_path,
+                    dataset_id=_clean_key(dataset_id, default="default"),
+                    tenant_id=str(
+                        req.tenant_id or (access.tenant_id if access is not None else "")
+                    ),
+                    access_context=access,
+                )
             return dispatch()(
                 request=request,
                 action="ingest_document",

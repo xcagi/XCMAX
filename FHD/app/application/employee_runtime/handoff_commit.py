@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -326,6 +327,7 @@ def _read_handoff(
         tool_id=request["tool_id"],
         action=request["action"],
         params=request["params"],
+        read_run=repository.get,
     )
     if (
         receipt.get("success")
@@ -539,6 +541,7 @@ def _child_receipt(
     tool_id: str,
     action: str,
     params: dict[str, Any],
+    read_run: Callable[[str], AgentRun | None] | None = None,
 ) -> dict[str, Any]:
     context = dict(child.metadata.get("runtime_context") or {})
     linked = (parent.metadata.get("child_results") or {}).get(child.run_id)
@@ -634,8 +637,34 @@ def _child_receipt(
             "child_task_id": child.run_id,
             "execution_status": child.status,
         }
+    # Admission now records the child before execution. Its queued snapshot is
+    # an identity link, never a completion receipt; a lost completion ACK is
+    # recoverable only from the original call and independent source evidence.
+    if read_run is None:
+        return _unknown_handoff(task_id, parent.run_id, child.run_id)
+    from app.application.agent_orchestrator.run_audit_scope import (
+        _independently_verified_child,
+        project_child_results,
+    )
+
+    if "subtask_contract" in child.metadata:
+        verified = project_child_results(parent, read_run).get(child.run_id) or {}
+        if verified.get("success") is not True or verified.get("source") != "child_run":
+            return _unknown_handoff(task_id, parent.run_id, child.run_id)
+        final_output = verified["final_output"]
+    else:
+        # Historical handoffs retain their exact original proof. Their employee
+        # scope was checked above; the admin-employee projection rule is unrelated.
+        original = read_run(child.run_id)
+        if (
+            original is None
+            or original.to_dict() != child.to_dict()
+            or not _independently_verified_child(original, read_run, contracted=False)
+        ):
+            return _unknown_handoff(task_id, parent.run_id, child.run_id)
+        final_output = original.final_output
     result = {
-        "final_output": child.final_output,
+        "final_output": final_output,
         "parent_task_id": task_id,
         "child_task_id": child.run_id,
         "status": child.status,

@@ -171,6 +171,7 @@ class RelayTaskDelivery:
         *,
         shared: bytes | None,
         ref: str = "",
+        binding: JsonObject | None = None,
     ) -> None:
         relay_status = str(result.pop("_relay_status", "") or "").strip()
         if not relay_status:
@@ -180,27 +181,38 @@ class RelayTaskDelivery:
             result.setdefault("error_code", relay_status)
             result.setdefault("error_message", str(result.get("error") or "").strip())
         body = e2ee.seal_result(result, shared, ref=ref) if shared else result
-        with self.ports.http_client(self.ports.timeout()) as client:
-            client.post(
-                self.ports.api_url(
-                    f"/api/mobile/v1/relay/desktop/tasks/{task_id}/complete", base_url
-                ),
-                json={
-                    "relay_id": relay_id,
-                    "desktop_token": desktop_token,
-                    "status": relay_status,
-                    "result": body,
-                },
-            ).raise_for_status()
+        if binding is not None:
+            from app.application.super_employee.relay import ORIGIN_KEY
+
+            body = {**body, ORIGIN_KEY: binding}
+        self._post_raw_result(task_id, relay_id, desktop_token, base_url, relay_status, body)
 
     def complete(self, task: JsonObject, relay_id: str, desktop_token: str, base_url: str) -> None:
         task_id = str(task.get("task_id") or "")
+        from app.application.super_employee.relay import ORIGIN_KEY, result_binding
+
         started = self.ports.monotonic()
+        binding = result_binding(task)
+        error_receipt: JsonObject = {"e2ee_error": True}
+        if binding is not None:
+            error_receipt[ORIGIN_KEY] = binding
         try:
             config = self.ports.read_config()
             private_key = str(config.get("e2ee_private_key") or "").strip()
             envelope = task.get("payload")
             if not e2ee.is_envelope(envelope) or not private_key:
+                if binding is not None:
+                    self._safe_post(
+                        task_id,
+                        relay_id,
+                        desktop_token,
+                        base_url,
+                        error_receipt,
+                        started,
+                        shared=None,
+                        status="failed",
+                    )
+                    return
                 # 兼容尚未生成密钥的旧执行端（服务端对其不强制加密）。
                 try:
                     result = self.ports.execute_task(task)
@@ -225,14 +237,22 @@ class RelayTaskDelivery:
                     relay_id,
                     desktop_token,
                     base_url,
-                    {"e2ee_error": True},
+                    error_receipt,
                     started,
                     shared=None,
                     status="failed",
                 )
                 return
             self._safe_post(
-                task_id, relay_id, desktop_token, base_url, result, started, shared=shared, ref=ref
+                task_id,
+                relay_id,
+                desktop_token,
+                base_url,
+                result,
+                started,
+                shared=shared,
+                ref=ref,
+                binding=binding,
             )
         finally:
             self._release(task_id)
@@ -249,13 +269,22 @@ class RelayTaskDelivery:
         shared: bytes | None,
         ref: str = "",
         status: str = "",
+        binding: JsonObject | None = None,
     ) -> None:
         try:
             if status:
                 self._post_raw_result(task_id, relay_id, desktop_token, base_url, status, result)
                 return
             self._post_result(
-                task_id, relay_id, desktop_token, base_url, result, started, shared=shared, ref=ref
+                task_id,
+                relay_id,
+                desktop_token,
+                base_url,
+                result,
+                started,
+                shared=shared,
+                ref=ref,
+                binding=binding,
             )
         except RECOVERABLE_ERRORS:
             self.logger.warning("mobile relay task %s result report failed", task_id)

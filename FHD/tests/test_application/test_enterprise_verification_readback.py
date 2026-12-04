@@ -32,14 +32,22 @@ def cognition(dynamic_chat_runtime, monkeypatch, tmp_path):
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     state = dynamic_chat_runtime
+    state.inventory_requirements = lambda prompt: [
+        {
+            "source": prompt["original_request"]["text"],
+            "kind": "constraint",
+            "acceptance": "保留原订单和审批边界；实际交付效果须由绑定objective的原业务回执核验。",
+        },
+        {
+            "source_id": "objective",
+            "source": prompt["host_scope"]["constraints"]["objective"],
+            "kind": "write",
+        },
+    ]
     actor = state.actor
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, _ = _seed_order(actor)
     repository = state.repository
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: repository,
-    )
     goals = GoalService(actor.factory)
     execution = EnterpriseExecutionService(
         goals=goals,
@@ -205,7 +213,15 @@ def test_plan_verifies_only_original_child_admission_and_preserves_business_appr
     assert len(state.assessments) == 1
     assert state.assessments[0]["success"] is True, state.assessments
     assert state.assessments[0]["complexity"]["status"] == "assessed"
-    assert waiting.status == "waiting_user"
+    result = (waiting.final_output or {}).get("xiaox_result") or {}
+    assert waiting.status == "waiting_user", {
+        "status": waiting.status,
+        "execution_state": result.get("execution_state"),
+        "exit_status": result.get("exit_status"),
+        "error_code": result.get("error_code"),
+        "error": result.get("error"),
+        "output": result.get("output"),
+    }
     business_child_id = waiting.metadata["xiaox_runtime"]["calls"]["confirm"]["child_run_id"]
     business_child = repository.get(business_child_id)
     assert business_child.steps[0].risk == "high" and not business_child.tool_calls

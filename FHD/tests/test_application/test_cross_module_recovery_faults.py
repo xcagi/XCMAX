@@ -24,7 +24,7 @@ from app.application.agent_runtime import goal_verification_task as checkpoint
 from app.db.models.agent_approval import AgentApprovalConsumption
 from app.db.models.purchase_unit import PurchaseUnit
 from app.infrastructure.tenant_scope import tenant_scope
-from app.infrastructure.xiaox.binding import XiaoxBindingStore
+from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
@@ -141,6 +141,7 @@ def test_approval_ack_loss_reopens_one_consumption_and_one_queue_claim(
 def test_verification_queue_fault_recovers_original_business_without_reexecution(
     pending_business_review, monkeypatch, phase
 ):
+    from app.application.agent_runtime import xiaox_runtime
     from app.infrastructure.xiaox import queued_runtime
 
     state = pending_business_review
@@ -197,8 +198,26 @@ def test_verification_queue_fault_recovers_original_business_without_reexecution
         )
         == 1
     )
+    assert queued.status == "queued"
+    begin = checkpoint.begin_verification
+    starts = []
+
+    def observe_begin(store, run_id, **kwargs):
+        job = begin(store, run_id, **kwargs)
+        current = store.get(run_id)
+        assert run_id == state.parent_id and current.run.status == "running"
+        assert current.metadata["active_phase"] == "verification"
+        starts.append(job["job_id"])
+        return job
+
+    monkeypatch.setattr(xiaox_runtime, "begin_verification", observe_begin)
     saved = state.drain(state.parent_id)
-    assert saved.final_output["xiaox_result"]["business_completed"] is True
+    result = saved.final_output["xiaox_result"]
+    assert result["business_completed"] is True, {
+        key: result.get(key)
+        for key in ("error_code", "message", "execution_state", "exit_status", "exit_reason")
+    }
+    assert starts == [queued.metadata[checkpoint.JOB_KEY]["job_id"]]
     assert state.queue.get(state.parent_id).state == "succeeded"
     assert XiaoxBindingStore(restored).receipt_snapshot(state.parent_id) == state.original_rows
     assert state.names() == ["verification-only-customer"]
@@ -210,6 +229,7 @@ def test_queued_verification_rechecks_revocation_before_consuming_the_original_r
     pending_business_review, monkeypatch
 ):
     from app.db.models.user import User
+    from app.infrastructure.xiaox.receipts import read_call_receipt
 
     state = pending_business_review
     original_customer = _customer_identity(state)
@@ -227,9 +247,30 @@ def test_queued_verification_rechecks_revocation_before_consuming_the_original_r
     assert not settled.lease_expires_at
     assert state.queue.claim("unauthorized-retry", lease_seconds=60, run_id=state.parent_id) is None
     assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == 0
-    assert (
-        XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
-    )
+    # Historical facts come from the original SQL row, not a fresh readback that
+    # now lacks authority. Preserve the full original receipt, including hashes.
+    before = state.repository.get(state.parent_id).to_dict()
+    original_calls = before["metadata"]["xiaox_runtime"]["calls"]
+    assert [
+        {"call_id": call_id, **call} for call_id, call in original_calls.items()
+    ] == state.original_rows
+    before_children = {
+        call["child_run_id"]: state.repository.get(call["child_run_id"]).to_dict()
+        for call in original_calls.values()
+    }
+    store = XiaoxBindingStore(state.repository)
+    binding = store.get(state.parent_id)
+    for call in original_calls.values():
+        with pytest.raises(XiaoxBindingError) as denied:
+            read_call_receipt(store, binding, call)
+        assert denied.value.code == "result_read_permission_unavailable"
+    with pytest.raises(XiaoxBindingError) as denied:
+        store.receipt_snapshot(state.parent_id)
+    assert denied.value.code == "result_read_permission_unavailable"
+    assert state.repository.get(state.parent_id).to_dict() == before
+    assert {
+        child_id: state.repository.get(child_id).to_dict() for child_id in before_children
+    } == before_children
     assert state.names() == ["verification-only-customer"]
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
     assert _customer_identity(state) == original_customer

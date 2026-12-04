@@ -46,6 +46,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from app.utils.time import utc_now_naive
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 pytestmark = [
     pytest.mark.e2e,
@@ -212,6 +213,17 @@ def browser_runtime(tmp_path, monkeypatch, trusted_actor):
         (store.create(runs[0].run_id).mcp_token, store.create(runs[1].run_id).mcp_token),
         SQLAlchemyTaskExecutionRepository(session_factory=actor.factory),
     )
+    for run in runs:
+        store.update(
+            run.run_id,
+            lambda current, _metadata: freeze_inventory(
+                current,
+                [
+                    {"source": "Submit", "kind": "write"},
+                    {"source": "verify the controlled fixture", "kind": "read"},
+                ],
+            ),
+        )
     try:
         yield runtime
     finally:
@@ -306,7 +318,12 @@ def _call(runtime, run_index, tool, arguments, session_id=None, *, assertion="")
             f"{result.get('error_code')}, cause={evidence.get('error_code')}\n"
             f"{evidence.get('message') or evidence.get('content') or evidence}"
         )
-    assert runtime.receipts[run_index]["verified"] is True, runtime.receipts[run_index]
+    receipt = runtime.receipts[run_index]
+    if tool == "browser_wait_for":
+        assert receipt["contract_checked"] and receipt["execution_receipt_verified"], receipt
+        assert receipt["verified"] is False and receipt["business_effect_verified"] is False
+    else:
+        assert receipt["verified"] is True, receipt
     assert result.get("session_id")
     if session_id:
         assert result["session_id"] == session_id

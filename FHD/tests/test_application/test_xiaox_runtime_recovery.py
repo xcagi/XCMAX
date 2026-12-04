@@ -148,7 +148,7 @@ def test_original_active_time_controls_verification_recovery_not_waiting_wall_ti
 
     def interrupted(*_args, **_kwargs):
         if exhausted:
-            from app.application.agent_orchestrator.budget import record_runtime_time
+            from app.application.agent_runtime.verification_budget import record_runtime_time
 
             stopped = time.time()
             store.update(
@@ -198,6 +198,13 @@ def test_recovered_missing_goals_reach_next_execution_only_with_a_review_budget(
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals(
+        [
+            {"source": "整理销售数据", "kind": "read"},
+            {"source": "说明统计口径", "kind": "reply"},
+        ]
+    )
+    contract = store.run.metadata["runtime_goal_contract"]
     original_verifier = goal_verifier.verify_runtime_goal
 
     def interrupted(*_args, **_kwargs):
@@ -213,21 +220,26 @@ def test_recovered_missing_goals_reach_next_execution_only_with_a_review_budget(
     second = asyncio.run(invoke(store, verification_only_transport))
     assert not second["ok"] and second["verification_state"] == "needs_work"
     assert verification_only_transport.config is None and verification_only_transport.inputs == []
-    assert store.run.metadata["runtime_goal_verification_task"]["gaps"][0]["goal_id"] == "explain"
+    assert (
+        store.run.metadata["runtime_goal_verification_task"]["gaps"][0]["goal_id"]
+        == missing["goal_id"]
+    )
     if not verification_calls_remaining:
         metadata = store.run.metadata["xiaox_runtime"]
-        metadata["model_requests"] = {
-            str(index): {"purpose": "verification", "state": "completed"}
-            for index in range(metadata["verification_budget"]["model_calls"])
-        }
+        metadata["model_requests"].update(
+            {
+                str(index): {"purpose": "verification", "state": "completed"}
+                for index in range(metadata["verification_budget"]["model_calls"])
+            }
+        )
     store.reviews = [review(done, {**missing, "status": "satisfied", "evidence_ids": ["response"]})]
     compensation = Transport(store, completed("销售统计口径为已确认订单。"))
     last = asyncio.run(invoke(store, compensation))
     if verification_calls_remaining:
         assert last["ok"]
         feedback = json.loads(compensation.inputs[0])
-        assert feedback["completed_goal_ids"] == ["sales"]
-        assert [item["goal_id"] for item in feedback["remaining_goals"]] == ["explain"]
+        assert feedback["completed_goal_ids"] == [done["goal_id"]]
+        assert [item["goal_id"] for item in feedback["remaining_goals"]] == [missing["goal_id"]]
     else:
         assert not last["ok"] and last["retryable"] is False
         assert last["terminal_code"] == "goal_verification_budget_exhausted"
@@ -252,10 +264,12 @@ def test_review_calls_consumed_by_format_repair_stop_same_turn_compensation(
     def consumed_review(*args, **kwargs):
         report = original_verifier(*args, **kwargs)
         metadata = store.run.metadata["xiaox_runtime"]
-        metadata["model_requests"] = {
-            "settled-review-" + str(index): {"purpose": "verification", "state": "completed"}
-            for index in range(metadata["verification_budget"]["model_calls"])
-        }
+        metadata["model_requests"].update(
+            {
+                "settled-review-" + str(index): {"purpose": "verification", "state": "completed"}
+                for index in range(metadata["verification_budget"]["model_calls"])
+            }
+        )
         return report
 
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", consumed_review)
@@ -333,7 +347,7 @@ def test_finalization_storage_failure_still_releases_owned_coordinator(
     setup_runtime, monkeypatch, failure_stage
 ):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     transport = Transport(store)
     failure = RuntimeError("injected finalization storage outage")
     close, snapshot, update = store.close, store.receipt_snapshot, store.update
@@ -354,12 +368,12 @@ def test_finalization_storage_failure_still_releases_owned_coordinator(
             raise failure
         return snapshot(run_id)
 
-    def update_with_failure(run_id, mutation):
+    def update_with_failure(run_id, mutation, **options):
         candidate = copy.deepcopy(store.run)
         mutation(candidate, candidate.metadata["xiaox_runtime"])
         if failure_stage == "terminal_write" and "xiaox_result" in candidate.final_output:
             raise failure
-        return update(run_id, mutation)
+        return update(run_id, mutation, **options)
 
     monkeypatch.setattr(store, "close", close_with_failure)
     monkeypatch.setattr(store, "receipt_snapshot", snapshot_with_failure)
@@ -405,12 +419,12 @@ def test_original_callback_error_survives_finalization_storage_failure(
     else:
         update = store.update
 
-        def terminal_unavailable(run_id, mutation):
+        def terminal_unavailable(run_id, mutation, **options):
             candidate = copy.deepcopy(store.run)
             mutation(candidate, candidate.metadata["xiaox_runtime"])
             if "xiaox_result" in candidate.final_output:
                 unavailable()
-            return update(run_id, mutation)
+            return update(run_id, mutation, **options)
 
         monkeypatch.setattr(store, "update", terminal_unavailable)
 
@@ -433,7 +447,7 @@ def test_late_cancellation_during_browser_release_keeps_original_cancellation(
     setup_runtime, monkeypatch, fail_lease_write
 ):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     started, finish = threading.Event(), threading.Event()
     close = store.close
 
@@ -550,12 +564,12 @@ def test_cancellation_survives_revocation_and_terminal_write_failure(
     if fail_terminal_write:
         update = store.update
 
-        def terminal_unavailable(run_id, mutation):
+        def terminal_unavailable(run_id, mutation, **options):
             candidate = copy.deepcopy(store.run)
             mutation(candidate, candidate.metadata["xiaox_runtime"])
             if "xiaox_result" in candidate.final_output:
                 raise RuntimeError("injected terminal-write outage")
-            return update(run_id, mutation)
+            return update(run_id, mutation, **options)
 
         monkeypatch.setattr(store, "update", terminal_unavailable)
 
@@ -576,7 +590,7 @@ def test_cancellation_survives_revocation_and_terminal_write_failure(
 
 def test_stale_coordinator_cleanup_cannot_revoke_a_new_generation(setup_runtime, monkeypatch):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     transport = ShutdownTransport(store)
     released = []
     monkeypatch.setattr(

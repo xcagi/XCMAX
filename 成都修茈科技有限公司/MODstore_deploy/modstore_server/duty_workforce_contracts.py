@@ -86,9 +86,11 @@ def _duty_manifest_roots() -> Iterable[Path]:
     monorepo = str(os.environ.get("XCMAX_MONOREPO_ROOT") or "").strip()
     if monorepo:
         yield Path(monorepo).expanduser() / "FHD" / "mods" / "_employees"
+        yield Path(monorepo).expanduser() / "FHD" / "mods_admin" / "_employees"
     try:
         fhd_root = resolve_work_contracts_path().parent.parent
         yield fhd_root / "mods" / "_employees"
+        yield fhd_root / "mods_admin" / "_employees"
     except RECOVERABLE_ERRORS:
         pass
 

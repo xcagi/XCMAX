@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   verify-integration:
-    if: github.ref == 'refs/heads/main' && github.repository == '42433422/XCMAX'
+    if: github.ref == 'refs/heads/main' && github.repository == 'xcagi/XCMAX'
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.batch.outputs.source }}

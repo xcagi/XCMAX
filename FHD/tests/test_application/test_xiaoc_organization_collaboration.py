@@ -17,7 +17,6 @@ from app.application.employee_runtime.task_continuity import (
 )
 from app.domain.employee.collaboration_graph import CollaborationGraph
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.test_application.test_task_continuity_acceptance import _effects, _install, _run
 
 
 def _graph():
@@ -39,8 +38,9 @@ def test_unrelated_cycle_does_not_block_valid_collaboration():
     graph.add("unrelated", ["unrelated"])
     plan = EmployeeOrchestrator(graph).build_plan("lead", "review", include_root=False)
     assert plan is not None
-    assert [node.node_id for node in plan.nodes] == ["warehouse", "sales", "finance"]
-    assert plan.nodes[1].depends_on == ["warehouse"]
+    assert [node.params["employee_id"] for node in plan.nodes] == ["warehouse", "sales", "finance"]
+    assert plan.nodes[1].depends_on == [plan.nodes[0].node_id]
+    assert all(node.node_id != node.params["employee_id"] for node in plan.nodes)
 
 
 def _completed_run(plan):
@@ -52,7 +52,7 @@ def _completed_run(plan):
             params=dict(node.params),
             depends_on=node.depends_on,
             status="completed",
-            output={"success": True, "employee_id": node.node_id},
+            output={"success": True, "employee_id": node.params["employee_id"]},
         )
         for node in plan.nodes
     ]
@@ -136,7 +136,11 @@ def test_failed_child_preserves_completed_collaboration_receipts():
     run.status = "failed"
     failed = run.steps[1]
     failed.status = "failed"
-    failed.output = {"success": False, "employee_id": failed.node_id, "error": "read failed"}
+    failed.output = {
+        "success": False,
+        "employee_id": failed.params["employee_id"],
+        "error": "read failed",
+    }
     run.final_output["node_outputs"][failed.node_id] = dict(failed.output)
 
     result = _project_collaboration_result("lead", plan, run)
@@ -144,8 +148,9 @@ def test_failed_child_preserves_completed_collaboration_receipts():
     assert result["success"] is False and result["independent_verified"] is False
     assert result["status"] == "failed"
     assert result["partial_completion"] is True
-    assert result["completed_node_ids"] == ["finance", "warehouse"]
-    assert result["remaining_node_ids"] == ["sales"]
+    task_ids = plan.metadata["employee_task_ids"]
+    assert result["completed_node_ids"] == sorted([task_ids["finance"], task_ids["warehouse"]])
+    assert result["remaining_node_ids"] == [task_ids["sales"]]
     assert result["node_outputs"] == {
         step.node_id: step.output for step in run.steps if step.status == "completed"
     }
@@ -200,16 +205,17 @@ def test_employee_collaboration_sql_runtime_retains_success_after_sibling_failur
     ]
     assert len(calls) == 2
     assert stored is not None and stored.status == "failed"
-    assert {step.node_id: step.status for step in stored.steps} == {
+    assert {step.params["employee_id"]: step.status for step in stored.steps} == {
         "warehouse": "failed",
         "sales": "pending",
         "finance": "completed",
     }, [(step.node_id, step.output, step.error) for step in stored.steps]
     assert result["success"] is False and result["partial_completion"] is True
-    assert result["completed_node_ids"] == ["finance"]
-    assert result["remaining_node_ids"] == ["sales", "warehouse"]
+    task_ids = {step.params["employee_id"]: step.node_id for step in stored.steps}
+    assert result["completed_node_ids"] == [task_ids["finance"]]
+    assert result["remaining_node_ids"] == sorted([task_ids["sales"], task_ids["warehouse"]])
     assert result["node_outputs"] == {
-        "finance": {
+        task_ids["finance"]: {
             "success": True,
             "employee_id": "finance",
             "message": "read complete",
@@ -225,63 +231,48 @@ def _specs():
     ]
 
 
-def test_split_is_atomic_idempotent_and_responsibility_bound(tmp_path):
-    _install(tmp_path, "child_work")
-    scope = {"tenant_id": "t1", "user_id": "u1"}
-    parent = _run(tmp_path, "lead", continuity_action="start", **scope)["task_id"]
-
-    def split(specs):
-        return _run(
-            tmp_path, "lead", continuity_action="split", task_id=parent, children=specs, **scope
-        )
-
-    invalid = _specs()
-    invalid[1] = {"employee_id": ""}
-    assert split(invalid)["error_code"] == "invalid_child_spec"
-    first = split(_specs())
-    children = first["task"]["child_task_ids"]
-    assert len(children) == 3
-    assert split(_specs())["task"]["child_task_ids"] == children
-    changed = _specs()
-    changed[-1]["params"]["token"] = "different"
-    assert split(changed)["error_code"] == "split_plan_conflict"
-    wrong = _run(tmp_path, "lead", continuity_action="child_return", task_id=children[0], **scope)
-    assert wrong["success"] is False
-    assert not _effects(tmp_path, "child_work")
-    for spec, child in zip(_specs(), children):
-        assert _run(
-            tmp_path, spec["employee_id"], continuity_action="child_return", task_id=child, **scope
-        )["business_success"]
-    read = _run(tmp_path, "lead", continuity_action="read", task_id=parent, **scope)
-    assert read["business_success"]
-    assert len(_effects(tmp_path, "child_work")) == 3
-
-
-def test_sealed_split_rechecks_employee_identity_before_new_work(tmp_path):
-    _install(tmp_path, "child_work")
+@pytest.mark.parametrize("operation", ["split", "child_return"])
+@pytest.mark.parametrize("employee", ["lead", "sales", "foreign"])
+def test_retired_split_never_replays_or_changes_historical_children(tmp_path, operation, employee):
+    path = ledger_path(tmp_path)
+    path.parent.mkdir()
+    parent = "task_legacy_parent"
+    children = ["task_legacy_sales", "task_legacy_warehouse", "task_legacy_finance"]
+    original = json.dumps(
+        {
+            "tasks": {
+                parent: {
+                    "task_id": parent,
+                    "owner_employee": "lead",
+                    "child_task_ids": children,
+                    "tenant_id": "t1",
+                    "user_id": "u1",
+                    "status": "unknown",
+                }
+            },
+            "side_effects": {"already-sent": {"invocations": 1}},
+        }
+    ).encode()
+    path.write_bytes(original)
     folder = tmp_path / "employees"
-    folder.mkdir(exist_ok=True)
+    folder.mkdir()
     for name in ("sales", "warehouse", "finance"):
         (folder / f"{name}.json").write_text(
             json.dumps({"employee_id": name, "tenant_id": "t1"}), encoding="utf-8"
         )
-    # The sealed binding is supplied by the host, not the child request.
+    # Neither a historical grant nor a caller-constructed identity revives the
+    # old split engine. Live collaboration DAG coverage remains above.
     runtime = TaskContinuityRuntime(
-        ledger_path(tmp_path),
+        path,
         workspace=tmp_path,
         runtime_context={"_actor_authorization": {}, "user_id": "u1", "tenant_id": "t1"},
     )
-    scope = {"tenant_id": "t1", "user_id": "u1"}
-    parent = runtime.dispatch("lead", "review", {"op": "start", **scope})["task_id"]
-    foreign = folder / "finance.json"
-    foreign.write_text(
-        json.dumps({"employee_id": "finance", "tenant_id": "another"}), encoding="utf-8"
-    )
-    request = {"op": "split", "task_id": parent, "children": _specs(), **scope}
-    assert runtime.dispatch("lead", "", request)["error_code"] == "handoff_cross_tenant"
-    foreign.write_text(json.dumps({"employee_id": "finance", "tenant_id": "t1"}), encoding="utf-8")
-    children = runtime.dispatch("lead", "", request)["task"]["child_task_ids"]
-    (folder / "sales.json").unlink()
-    denied = runtime.dispatch("sales", "", {"op": "child_return", "task_id": children[0], **scope})
-    assert denied["success"] is False
-    assert not _effects(tmp_path, "child_work")
+    request = {"op": operation, "task_id": parent, "children": _specs()}
+    for change in ({}, {"tenant_id": "another"}, {"user_id": "another"}):
+        denied = runtime.dispatch(employee, "resume", {**request, **change})
+        assert denied["success"] is False
+        assert denied["error_code"] == "legacy_continuity_reconciliation_required"
+        assert denied["requires_reconciliation"] is True
+        assert "task" not in denied
+        assert path.read_bytes() == original
+    assert len(list(folder.iterdir())) == 3

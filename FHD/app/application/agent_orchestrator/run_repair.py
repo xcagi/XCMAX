@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import copy
+import math
+import time
+from datetime import UTC, datetime
+from threading import Event
 from typing import Any
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
@@ -10,11 +14,8 @@ from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
 from app.application.agent_orchestrator.run_usage import RunUsageLedger
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
-from app.domain.task_lifecycle.results import (
-    execution_result_envelopes,
-    execution_result_requires_reconciliation,
-    execution_result_states,
-)
+from app.domain.task_lifecycle.failure_protocol import recovery_decision
+from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -70,7 +71,17 @@ class RunRepair:
             return False
         if not self.can_auto_execute(step):
             return False
-        for source_name, overrides in self.repair_sources(run, runtime_context):
+        sources = self.repair_sources(run, runtime_context)
+        automatic = not any(
+            self.repair_override_for_step(step, overrides) is not None for _, overrides in sources
+        )
+        if automatic:
+            override = self._automatic_read_retry(run, step, runtime_context)
+            if override is None:
+                return False
+            sources.append(("tool_spec.automatic_retry", {step.node_id: override}))
+        previous = copy.deepcopy(run) if automatic else None
+        for source_name, overrides in sources:
             override = self.repair_override_for_step(step, overrides)
             if override is None:
                 continue
@@ -124,6 +135,8 @@ class RunRepair:
                 "next_params": copy.deepcopy(step.params),
                 "reason": str(override.get("reason") or override.get("message") or ""),
             }
+            if automatic:
+                repair_record["deadline_at"] = override["deadline_at"]
             step.repair_history.append(repair_record)
             step.status = "pending"
             step.output = {}
@@ -156,9 +169,120 @@ class RunRepair:
                     "max_repair_attempts": limit,
                 },
             )
-            self.repository.save(run)
+            if previous is not None:
+                if not self.repository.save_if_unchanged(run, previous):
+                    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+
+                    current = self.repository.get(run.run_id) or previous
+                    run.__dict__.update(copy.deepcopy(current.__dict__))
+                    raise WorkerLeaseLost("original read changed before automatic retry checkpoint")
+            else:
+                self.repository.save(run)
             return True
         return False
+
+    def _automatic_read_retry(
+        self, run: AgentRun, step: AgentStep, context: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Discover safe defaults from the original ToolSpec and persisted call.
+
+        The same repair owner keeps its SQL counters and immutable parameters.
+        Delay consumes the original first call's time allowance, never a fresh
+        restart window, and no database transaction is held while waiting.
+        """
+        from app.application.agent_orchestrator.business_write_guard import recheck_worker_claim
+        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+        from app.application.tool_execution_deadline import remaining_invocation_seconds
+        from app.domain.task_lifecycle.budget import budget_exceeded_payload
+        from app.infrastructure.chat_stream_lifetime import current_lifetime
+        from app.infrastructure.llm.retry_policy import retry_delay
+
+        spec = self.dependencies.action_spec(step.tool_id, step.action)
+        if (
+            spec is None
+            or run.status not in {"running", "retrying"}
+            or step.status != "failed"
+            or not spec.read_only
+            or not spec.idempotent
+            or spec.risk != "low"
+            or step.output.get("failure_category") != "transient"
+            or step.output.get("retryable") is not True
+            or step.output.get("error_code") != "tool_unavailable"
+            or step.attempt_count >= DEFAULT_MAX_ATTEMPTS
+            or self._limit_from_tool_spec(step, DEFAULT_MAX_ATTEMPTS - 1) <= 0
+        ):
+            return None
+        calls = [call for call in run.tool_calls if call.step_id == step.step_id]
+        if not calls or calls[-1].output != step.output or calls[-1].params != step.params:
+            return None
+        try:
+            started = datetime.fromisoformat(calls[0].started_at.replace("Z", "+00:00"))
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=UTC)
+            deadline = started.timestamp() + float(calls[0].metadata["timeout_seconds"])
+            for key in ("xiaox_runtime", "codex_runtime"):
+                runtime = run.metadata.get(key) or {}
+                value = runtime.get("execution_deadline_at", runtime.get("deadline_at"))
+                if value is not None:
+                    if not math.isfinite(float(value)):
+                        return None
+                    deadline = min(deadline, float(value))
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return None
+        delay = retry_delay(step.attempt_count, str(step.output.get("retry_after_seconds") or ""))
+        if delay > 5.0:
+            # A long provider cooldown belongs to the existing queue/dependency
+            # owner, never a shortened Retry-After or a blocked tool worker.
+            return None
+
+        def permitted() -> bool:
+            command = self.repository.latest_task_control(run.run_id)
+            return (
+                math.isfinite(deadline)
+                and time.time() + delay < deadline
+                and remaining_invocation_seconds(delay + 0.001) > delay
+                and not (
+                    command
+                    and command.status == "requested"
+                    and command.action in {"pause", "cancel"}
+                )
+                and budget_exceeded_payload(run, additional_cost_units=spec.cost_units) is None
+                and actor_tool_denial(step.tool_id, step.action, context, step.params) is None
+            )
+
+        if not permitted():
+            return None
+        recheck_worker_claim()
+        original = self.repository.get(run.run_id)
+        if original is None:
+            return None
+        self._require_original_read(run, original)
+        lifetime = current_lifetime.get()
+        stopped = lifetime.stopped if lifetime is not None else Event()
+        if stopped.wait(delay):
+            return None
+        delay = 0.0
+        recheck_worker_claim()
+        current = self.repository.get(run.run_id)
+        if current is None:
+            return None
+        self._require_original_read(run, current)
+        if not permitted():
+            return None
+        return {
+            "retry": True,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS - 1,
+            "deadline_at": deadline,
+            "reason": "registered transient read; original call and budget retained",
+        }
+
+    @staticmethod
+    def _require_original_read(run: AgentRun, current: AgentRun) -> None:
+        if current.to_dict() != run.to_dict():
+            from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+
+            run.__dict__.update(copy.deepcopy(current.__dict__))
+            raise WorkerLeaseLost("original read changed during automatic retry backoff")
 
     @staticmethod
     def requires_reconciliation(run: AgentRun, step: AgentStep) -> bool:
@@ -166,13 +290,7 @@ class RunRepair:
         return bool(
             requires_retry_reconciliation(run)
             or output.get("retryable") is False
-            or output.get("error_code") == "tool_billing_blocked"
-            or execution_result_requires_reconciliation(output)
-            or any(
-                execution_result_states(item) & {"timeout", "timed_out"}
-                or "unknown" in str(item.get("error_code") or "").lower()
-                for item in execution_result_envelopes(output)
-            )
+            or recovery_decision(output)["recovery_action"] not in {"retry", "repair"}
         )
 
     @staticmethod

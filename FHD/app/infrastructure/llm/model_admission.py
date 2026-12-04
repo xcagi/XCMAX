@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -24,11 +26,14 @@ from app.domain.model_admission_errors import (
     ModelConcurrencyLimitError,
     ModelRateLimitError,
 )
+from app.utils.deployment import distributed_rate_limit_required
 from app.utils.resilience.rate_limiter import (
     RateLimitBackendError,
     check_rate_limit,
     ensure_rate_limit_backend,
 )
+
+logger = logging.getLogger(__name__)
 
 _MODEL_IDENTITY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "xcagi_model_rate_limit_identity", default=None
@@ -44,6 +49,8 @@ _MODEL_GATE_LOCK = threading.Lock()
 _MODEL_INFLIGHT = 0
 _MODEL_ROUTE_INFLIGHT: dict[str, int] = {}
 _MODEL_ACTOR_INFLIGHT: dict[str, int] = {}
+_MODEL_LEASE_SECONDS = 660
+_MODEL_LEASE_RENEW_SECONDS = 30
 
 
 @dataclass
@@ -218,6 +225,145 @@ def _is_transient_provider_failure(exc: BaseException) -> bool:
 
 
 @contextmanager
+def _shared_model_slot(
+    client: Any,
+    key: str,
+    route: str,
+    actor: str,
+    limits: tuple[int, int, int],
+    threshold: int,
+    cooldown: float,
+) -> Iterator[None]:
+    """Put the existing gate's state in Redis using bounded WATCH transactions.
+
+    All workers use Redis time, account/route isolation and a single half-open
+    probe lease. Active calls renew their own token; a lost worker expires after
+    the bounded lease. Expiry releases capacity only, never authorizes replay.
+    """
+    from redis.exceptions import RedisError, WatchError
+
+    prefix = "xcagi:{model-admission}:"
+
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    state_key = prefix + "circuit:" + digest(key)
+    slots = (
+        prefix + "global",
+        prefix + "route:" + route,
+        prefix + "actor:" + digest(actor),
+    )
+    token = secrets.token_hex(16)
+    lease_seconds = _MODEL_LEASE_SECONDS
+
+    def transition(outcome: str | None = None, expected: str = "") -> str:
+        for _ in range(8):
+            try:
+                with client.pipeline() as pipe:
+                    pipe.watch(state_key, *slots)
+                    seconds, micros = pipe.time()
+                    now = float(seconds) + float(micros) / 1_000_000
+                    state = json.loads(pipe.get(state_key) or "{}")
+                    generation = state.get("generation") or token
+                    if outcome == "renew":
+                        if any(
+                            (expires := pipe.zscore(slot, token)) is None or expires <= now
+                            for slot in slots
+                        ):
+                            raise RateLimitBackendError("原模型准入租约已失效，不能重新创建")
+                        if (
+                            state.get("generation") == expected
+                            and state.get("probe_token") == token
+                        ):
+                            state["probe_until"] = now + lease_seconds
+                    elif outcome is None:
+                        failures = int(state.get("failures", 0))
+                        probe = failures >= threshold
+                        delay = float(state.get("opened_at", 0)) + cooldown - now
+                        if probe and (delay > 0 or float(state.get("probe_until", 0)) > now):
+                            raise ModelCircuitOpenError(max(1, int(delay)))
+                        if any(
+                            int(pipe.zcount(slot, f"({now}", "+inf")) >= limit
+                            for slot, limit in zip(slots, limits)
+                        ):
+                            raise ModelConcurrencyLimitError()
+                        if probe:
+                            generation = token
+                            state.update(probe_token=token, probe_until=now + lease_seconds)
+                        state["generation"] = generation
+                    elif state.get("generation") == expected:
+                        if state.get("probe_token") == token:
+                            state.pop("probe_token", None)
+                            state.pop("probe_until", None)
+                        if outcome == "success":
+                            state["failures"] = 0
+                            # A newer successful probe fences late old results.
+                            if int(state.get("opened_at", 0)):
+                                state.update(generation=secrets.token_hex(16), opened_at=0)
+                        elif outcome == "failure":
+                            state["failures"] = int(state.get("failures", 0)) + 1
+                            if state["failures"] >= threshold:
+                                state.update(opened_at=now, generation=secrets.token_hex(16))
+                    pipe.multi()
+                    for slot in slots:
+                        pipe.zremrangebyscore(slot, "-inf", now)
+                        if outcome in (None, "renew"):
+                            pipe.zadd(slot, {token: now + lease_seconds})
+                            pipe.expire(slot, lease_seconds * 2)
+                        else:
+                            pipe.zrem(slot, token)
+                    # Keep generation tombstones past all outstanding leases so
+                    # late successes cannot clear a newer circuit after expiry.
+                    pipe.set(state_key, json.dumps(state), ex=lease_seconds * 2)
+                    pipe.execute()
+                    return str(generation)
+            except WatchError:
+                continue
+            except (RedisError, TypeError, ValueError, AttributeError) as exc:
+                raise RateLimitBackendError("分布式模型准入状态不可用，已拒绝新调用") from exc
+        raise RateLimitBackendError("分布式模型准入竞争超限，已拒绝新调用")
+
+    generation = transition()
+    stopped = threading.Event()
+    lease_uncertain = threading.Event()
+
+    def renew_active_call() -> None:
+        while not stopped.wait(_MODEL_LEASE_RENEW_SECONDS):
+            try:
+                transition("renew", generation)
+            except RateLimitBackendError:
+                lease_uncertain.set()
+                logger.warning("Shared model admission renewal failed; original token retained")
+
+    keeper = threading.Thread(target=renew_active_call, name="xcagi-model-lease", daemon=True)
+    succeeded = False
+    try:
+        keeper.start()
+        yield
+        succeeded = True
+    finally:
+        stopped.set()
+        if keeper.is_alive():
+            keeper.join(timeout=2)
+        error = sys.exc_info()[1] if not succeeded else None
+        outcome = (
+            "neutral"
+            if lease_uncertain.is_set()
+            else "success"
+            if succeeded
+            else "failure"
+            if error is not None and _is_transient_provider_failure(error)
+            else "neutral"
+        )
+        try:
+            transition(outcome, generation)
+        except RateLimitBackendError:
+            # The original completion/exception remains authoritative. Shared
+            # capacity recovers through its bounded lease, never a second call.
+            logger.warning("Shared model admission release failed; lease retained", exc_info=True)
+
+
+@contextmanager
 def model_call_slot(
     provider: Any,
     *,
@@ -246,6 +392,23 @@ def model_call_slot(
     actor_limit = max(1, min(actor_limit, concurrency - 1, route_limit - 1))
     # Request kwargs/provider metadata are not an authenticated actor binding.
     actor = _MODEL_CONCURRENCY_IDENTITY.get() or "anonymous"
+    from app.utils.resilience.rate_limiter import _get_redis_client
+
+    shared = _get_redis_client()
+    if shared is not None:
+        with _shared_model_slot(
+            shared,
+            key,
+            route_key,
+            actor,
+            (concurrency, route_limit, actor_limit),
+            threshold,
+            cooldown,
+        ):
+            yield
+        return
+    if distributed_rate_limit_required():
+        raise RateLimitBackendError("分布式模型准入要求 Redis 后端，但当前不可用")
     now = time.monotonic()
     with _MODEL_GATE_LOCK:
         circuit = _MODEL_BREAKERS.get(key) or _ModelCircuit()

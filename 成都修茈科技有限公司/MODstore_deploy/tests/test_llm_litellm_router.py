@@ -75,8 +75,9 @@ def test_router_model_info_uses_litellm_limits_without_guessing_total_window(mon
         ),
     )
     dep = router_mod._deployment("primary", "deepseek", "deepseek-chat", "sk-test", None)
+    assert dep["model_info"]["id"].startswith("modstore-route-")
     assert dep["model_info"] == {
-        "id": "primary",
+        "id": dep["model_info"]["id"],
         "provider": "deepseek",
         "model": "deepseek-chat",
         "max_input_tokens": 65536,
@@ -173,6 +174,49 @@ def test_router_passes_mature_fallback_and_cooldown_params(monkeypatch):
     assert captured["routing_strategy"]
 
 
+def test_shared_cooldown_identity_tracks_physical_route_not_alias_or_worker_secret(monkeypatch):
+    def identity(
+        provider="openai",
+        model="model-a",
+        key="sk-tenant-a",
+        base="https://a.invalid/v1",
+        alias="primary",
+    ):
+        return router_mod._deployment(alias, provider, model, key, base)["model_info"]["id"]
+
+    first = identity()
+    monkeypatch.setattr(router_mod, "_CACHE_FINGERPRINT_KEY", b"another-worker-random-secret")
+    assert identity(alias="fallback-0") == first
+    assert identity(key="sk-tenant-b") != first
+    assert identity(model="model-b") != first
+    assert identity(base="https://b.invalid/v1") != first
+    assert identity(provider="deepseek") != first
+    assert "sk-tenant-a" not in first
+
+
+def test_shared_redis_receives_distinct_route_ids(monkeypatch):
+    from litellm.router_utils.cooldown_cache import CooldownCache
+
+    captured = []
+    monkeypatch.setenv("MODSTORE_REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setattr(
+        router_mod,
+        "_load_litellm",
+        lambda: SimpleNamespace(
+            Router=lambda **kwargs: captured.append(kwargs) or object(),
+        ),
+    )
+    for key in ("sk-owner-one", "sk-owner-two"):
+        deployment = router_mod._deployment("modstore-primary", "openai", "model", key, None)
+        router_mod._get_router([deployment], [])
+    assert len(captured) == 2
+    assert all(row["redis_url"] == "redis://localhost:6379/0" for row in captured)
+    identifiers = [row["model_list"][0]["model_info"]["id"] for row in captured]
+    assert CooldownCache.get_cooldown_cache_key(
+        identifiers[0]
+    ) != CooldownCache.get_cooldown_cache_key(identifiers[1])
+
+
 @pytest.mark.parametrize("finish_reason", ["stop", "length", "content_filter"])
 def test_normalize_response_marks_fallback(finish_reason):
     response = SimpleNamespace(
@@ -235,6 +279,9 @@ async def test_chat_returns_none_when_disabled(monkeypatch):
 @pytest.mark.parametrize("fallback", [False, True])
 async def test_chat_normalizes_router_response(monkeypatch, fallback):
     class FakeRouter:
+        def __init__(self, deployments):
+            self.model_id = deployments[int(fallback)]["model_info"]["id"]
+
         async def acompletion(self, **_kwargs):
             return SimpleNamespace(
                 choices=[
@@ -245,13 +292,15 @@ async def test_chat_normalizes_router_response(monkeypatch, fallback):
                 usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                 model="deepseek-chat" if fallback else "gpt-4o-mini",
                 _hidden_params={
-                    "model_id": "modstore-fallback-0" if fallback else "modstore-primary",
+                    "model_id": self.model_id,
                     "additional_headers": {"x-litellm-attempted-fallbacks": int(fallback)},
                 },
             )
 
     monkeypatch.setattr(router_mod, "available", lambda: True)
-    monkeypatch.setattr(router_mod, "_get_router", lambda *_a, **_k: FakeRouter())
+    monkeypatch.setattr(
+        router_mod, "_get_router", lambda deployments, *_a, **_k: FakeRouter(deployments)
+    )
 
     out = await router_mod.chat(
         "openai",

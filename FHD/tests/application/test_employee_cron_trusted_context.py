@@ -14,6 +14,7 @@ from app.fastapi_routes.admin_control.employees import LocalEmployees
 def cron_http(monkeypatch, tmp_path):
     from app.application import desktop_admin_gate, session_account_meta
     from app.application.employee_runtime import scheduler
+    from app.fastapi_routes.admin_control import employee_execution
     from app.fastapi_routes.domains.misc import helpers
     from app.infrastructure.auth import dependencies
     from app.infrastructure.tenant_scope import current_tenant_id
@@ -42,6 +43,15 @@ def cron_http(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(desktop_admin_gate, "is_desktop_runtime", lambda: False)
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        employee_execution,
+        "_trusted_context",
+        lambda request, user, tenant: {
+            "user_id": user,
+            "tenant_id": tenant,
+            "_actor_authorization": {"trusted": True},
+        },
+    )
     calls = []
 
     def execute(job_id, **kwargs):
@@ -119,6 +129,11 @@ def test_cron_overwrites_nested_authority_and_preserves_work(cron_http):
     assert args["task"] == "safe task"
     assert args["user_id"] == 7 and args["session_id"] == "valid-admin"
     assert args["workspace_root"] == root
+    assert args["runtime_context"] == {
+        "user_id": 7,
+        "tenant_id": 11,
+        "_actor_authorization": {"trusted": True},
+    }
     assert args["input_data"] == {
         "message": "keep",
         "user_id": 7,

@@ -18,7 +18,13 @@ class SuperEmployee(Protocol):
 class MobileRelay(Protocol):
     def list_desktops(self, *, user_id: int) -> Rows: ...
     def create_task(
-        self, *, user_id: int, relay_id: str, kind: str, payload: Row
+        self,
+        *,
+        user_id: int,
+        relay_id: str,
+        kind: str,
+        payload: Row,
+        runtime_context: Row | None = None,
     ) -> Row | None: ...
     def get_task(self, *, user_id: int, task_id: str) -> Row | None: ...
 

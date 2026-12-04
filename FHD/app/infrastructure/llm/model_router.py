@@ -14,7 +14,7 @@
     5. 默认                  → small（成本优先）
 
 环境变量（优先级高于配置文件）：
-    - ``FHD_MODEL_ROUTING_ENABLED``：总开关（默认 ``false``，行为与现状一致）
+    - ``FHD_MODEL_ROUTING_ENABLED``：总开关（默认自动启用，显式 ``0`` 关闭）
     - ``FHD_MODEL_SMALL``：小模型名称（默认 ``deepseek-chat``）
     - ``FHD_MODEL_LARGE``：大模型名称（默认 ``deepseek-reasoner``）
 
@@ -26,10 +26,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+if TYPE_CHECKING:
+    from app.infrastructure.xiaox.policy import RuntimeSettings
 
 from app.domain.task_lifecycle.task_complexity import validated_complexity_level
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -92,9 +98,15 @@ class RoutingRequest:
     tool_count: int = 0
     conversation_history_len: int = 0
     profile: str | None = None
+    required_capabilities: tuple[str, ...] = ()
     task_complexity: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if any(
+            name not in ("tools", "vision", "schema", "context")
+            for name in self.required_capabilities
+        ):
+            raise ValueError("Unknown model capability requirement")
         # 防御性规范化，避免外部传入非法类型时炸掉路由判定
         self.message = str(self.message or "")
         if self.intent is not None:
@@ -178,7 +190,11 @@ class ModelRouter:
     def __init__(self, config_path: str | None = None) -> None:
         self._config_path = config_path or _DEFAULT_CONFIG_PATH
         self._config = self._load_config()
-        self._enabled = _coerce_bool(os.environ.get("FHD_MODEL_ROUTING_ENABLED"), False)
+        self._enabled = _coerce_bool(os.environ.get("FHD_MODEL_ROUTING_ENABLED"), True)
+        self._observation_lock = Lock()
+        self._selections = 0
+        self._switches = 0
+        self._last_selection = "not_used"
 
     # ---------------- 配置加载 ----------------
 
@@ -277,13 +293,98 @@ class ModelRouter:
     def status(self) -> dict[str, Any]:
         """诊断快照：当前是否启用、默认层级与模型名。"""
         config = self._config
+        with self._observation_lock:
+            activity = {
+                "qualified_selections": self._selections,
+                "primary_changes": self._switches,
+                "last_selection": self._last_selection,
+            }
         return {
             "enabled": self.enabled,
+            "mode": "qualified_account_routes" if self.enabled else "explicitly_disabled",
             "default_tier": config.default_tier,
             "small_model": config.small_model,
             "large_model": config.large_model,
             "config_path": self._config_path,
+            **activity,
         }
+
+    def select_qualified(
+        self,
+        request: RoutingRequest,
+        candidates: list[RuntimeSettings],
+        *,
+        quality_scores: Mapping[str, float] | None = None,
+    ) -> RuntimeSettings:
+        """Choose only from the caller's already authorized and qualified routes.
+
+        A configured model name is a preference, never permission to discover or
+        call that model. Capacity ordering is used when no named candidate exists;
+        it makes no unsupported claim about price or reasoning quality.
+        """
+        if not candidates:
+            raise ValueError("Qualified model candidates are required")
+        if request.required_capabilities:
+            from app.infrastructure.xiaox.policy import RuntimePolicyError
+
+            compatible = []
+            for candidate in candidates:
+                try:
+                    candidate.require_capabilities(request.required_capabilities)
+                except RuntimePolicyError:
+                    continue
+                compatible.append(candidate)
+            if not compatible:
+                raise RuntimePolicyError(
+                    "No authorized route has qualified the required capabilities"
+                )
+            candidates = compatible
+        routes = [candidate.require_qualified() for candidate in candidates]
+        decision = self.route(request)
+        selected = 0
+        reason = "explicitly_disabled"
+        if self.enabled:
+            matching = [
+                index
+                for index, route in enumerate(routes)
+                if decision.model_name in (route.model, route.response_model)
+                or route.model == f"{route.provider_id}/{decision.model_name}"
+            ]
+            if matching:
+                selected = matching[0]
+                reason = "configured_qualified_model"
+            else:
+                choose = max if decision.model_tier == "large" else min
+                selected = choose(
+                    range(len(routes)),
+                    key=lambda index: (
+                        routes[index].context_window - routes[index].max_output_tokens,
+                        routes[index].max_output_tokens,
+                    ),
+                )
+                reason = f"qualified_{decision.model_tier}_capacity"
+                peers = [
+                    index
+                    for index, route in enumerate(routes)
+                    if (route.context_window, route.max_output_tokens)
+                    == (routes[selected].context_window, routes[selected].max_output_tokens)
+                ]
+                # Independent task outcomes only break a capacity tie. Unknown
+                # or undersampled peers retain their original ordering.
+                scores = quality_scores or {}
+                if len(peers) > 1 and all(
+                    type(scores.get(routes[index].identity)) in (int, float)
+                    and math.isfinite(scores[routes[index].identity])
+                    and 0 <= scores[routes[index].identity] <= 1
+                    for index in peers
+                ):
+                    selected = max(peers, key=lambda index: scores[routes[index].identity])
+                    reason += "_observed_task_outcomes"
+        with self._observation_lock:
+            self._selections += 1
+            self._switches += int(selected != 0)
+            self._last_selection = reason
+        return candidates[selected]
 
     @staticmethod
     def is_simple_intent(intent: str | None) -> bool:

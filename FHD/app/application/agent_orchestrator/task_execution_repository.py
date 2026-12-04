@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import copy
 import logging
-import os
 import random
 import threading
-import weakref
 from datetime import datetime
-from typing import cast
+from typing import TYPE_CHECKING, cast
+from weakref import WeakSet
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
@@ -21,13 +20,22 @@ from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
     TaskExecutionRepository,
+    _approval_timeout_run,
     _deadline,
+    _same_execution_run,
     _task_id_of,
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
 from app.domain.task_lifecycle.adapters import APPROVAL_STATES, LEASED_STATES
+
+if TYPE_CHECKING:
+    from app.application.agent_orchestrator.run_repository import AgentRunRepository
+
+
+_LOCAL_EXECUTION_QUEUES: WeakSet[InMemoryTaskExecutionRepository] = WeakSet()
+_LOCAL_EXECUTION_QUEUES_LOCK = threading.Lock()
 
 
 class InMemoryTaskExecutionRepository:
@@ -37,16 +45,19 @@ class InMemoryTaskExecutionRepository:
         jitter_ratio: float = 0.2,
         approval_timeout_seconds: float = 86400.0,
         rng: random.Random | None = None,
+        run_repository: AgentRunRepository | None = None,
     ) -> None:
         self._rows: dict[str, AgentTaskExecution] = {}
         self._lock = threading.RLock()
         self._jitter_ratio = jitter_ratio
         self._approval_timeout_seconds = approval_timeout_seconds
         self._rng = rng or random.Random()
+        self._run_repository = run_repository
         from app.domain.task_lifecycle.control import MemoryBook
 
         self._book = MemoryBook()
-        remember_open_repository(self)
+        with _LOCAL_EXECUTION_QUEUES_LOCK:
+            _LOCAL_EXECUTION_QUEUES.add(self)
 
     def enqueue(
         self,
@@ -477,6 +488,17 @@ class InMemoryTaskExecutionRepository:
             age = (moment - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
             if age < self._approval_timeout_seconds:
                 continue
+            run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
+            if (
+                _same_execution_run(run, row)
+                and run is not None
+                and run.metadata.get("runtime_type") == "xiaox"
+            ):
+                continue
+            updated = _approval_timeout_run(run, row, current=current, requested_at=started)
+            if updated is not None and run is not None and self._run_repository is not None:
+                if not self._run_repository.save_if_unchanged(updated, run):
+                    continue
             previous = row.state
             row.state = "rejected"
             row.last_error_code = "approval_timeout"
@@ -499,31 +521,23 @@ class InMemoryTaskExecutionRepository:
 
 
 _task_execution_repository: TaskExecutionRepository | None = None
-_OPEN_REPOSITORIES: weakref.WeakSet = weakref.WeakSet()
 
 
-def remember_open_repository(repository: object) -> None:
-    """Keep a live queue visible to the executor without a second state machine."""
-    _OPEN_REPOSITORIES.add(repository)
-
-
-def locate_task_execution(run_id: str, *, fallback_id: str = ""):
-    """Return the open queue row for this task, or nothing when no lifecycle exists."""
+def locate_task_execution(
+    run_id: str, *, fallback_id: str = ""
+) -> tuple[TaskExecutionRepository | None, AgentTaskExecution | None]:
+    """Use the worker's bound queue, or the configured queue outside a worker."""
     wanted = str(run_id or "")
     if not wanted:
         return None, None
     candidates = tuple(dict.fromkeys(item for item in (wanted, str(fallback_id or "")) if item))
-    repositories = list(_OPEN_REPOSITORIES)
-    if _task_execution_repository is not None:
-        repositories.append(_task_execution_repository)
-    for candidate in candidates:
-        for repository in repositories:
-            row = repository.get(candidate)
-            if row is not None:
-                return repository, row
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return None, None
-    repository = get_task_execution_repository()
+    from app.application.agent_orchestrator.task_dispatcher import (
+        current_worker_execution_repository,
+    )
+
+    repository = current_worker_execution_repository()
+    if repository is None:
+        repository = get_task_execution_repository()
     for candidate in candidates:
         row = repository.get(candidate)
         if row is not None:
@@ -531,13 +545,37 @@ def locate_task_execution(run_id: str, *, fallback_id: str = ""):
     return None, None
 
 
+def find_unbound_local_execution(
+    run_id: str, task_id: str
+) -> tuple[InMemoryTaskExecutionRepository | None, AgentTaskExecution | None]:
+    """Identify local lifecycle records that cannot authorize writes outside their queue."""
+    from app.application.agent_orchestrator.task_dispatcher import (
+        current_worker_execution_repository,
+    )
+
+    if current_worker_execution_repository() is not None:
+        return None, None
+    with _LOCAL_EXECUTION_QUEUES_LOCK:
+        queues = tuple(_LOCAL_EXECUTION_QUEUES)
+    for candidate in dict.fromkeys((run_id, task_id)):
+        for repository in queues:
+            if row := repository.get(candidate):
+                return repository, row
+    return None, None
+
+
 def get_task_execution_repository() -> TaskExecutionRepository:
-    from app.application.agent_orchestrator.run_repository import agent_memory_mode_enabled
+    from app.application.agent_orchestrator.run_repository import (
+        agent_memory_mode_enabled,
+        get_agent_run_repository,
+    )
 
     global _task_execution_repository
     if _task_execution_repository is None:
         if agent_memory_mode_enabled():
-            _task_execution_repository = InMemoryTaskExecutionRepository()
+            _task_execution_repository = InMemoryTaskExecutionRepository(
+                run_repository=get_agent_run_repository()
+            )
         else:
             try:
                 repository = SQLAlchemyTaskExecutionRepository()
@@ -553,10 +591,6 @@ def set_task_execution_repository_for_tests(
 ) -> None:
     global _task_execution_repository
     _task_execution_repository = repository
-    if repository is None:
-        _OPEN_REPOSITORIES.clear()
-    else:
-        remember_open_repository(repository)
 
 
 __all__ = [

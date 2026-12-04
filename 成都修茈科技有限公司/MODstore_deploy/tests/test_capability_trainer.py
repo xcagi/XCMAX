@@ -12,6 +12,141 @@ from cryptography.fernet import Fernet
 from modstore_server import capability_trainer as trainer
 
 
+def _ready_discovery(monkeypatch, paths=()):
+    for key, value in {
+        "XCAGI_LLM_MODEL": "approved-model",
+        "XCAGI_LLM_BASE_URL": "https://platform.test/v1",
+        "XCAGI_LLM_API_KEY": "private-model-key",
+        "DISPATCH_TOKEN": "private-service-token",
+        "API_BASE": "https://service.test",
+        "GITHUB_SHA": "a" * 40,
+    }.items():
+        monkeypatch.setenv(key, value)
+    return trainer.discover_exams(paths, source_sha="a" * 40)
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        (
+            "FHD/app/application/agent_runtime/xiaox_runtime.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
+        (
+            "成都修茈科技有限公司/MODstore_deploy/modstore_server/workflow_nl_graph.py",
+            {"workflow_nl_prompt"},
+        ),
+        (
+            "成都修茈科技有限公司/MODstore_deploy/modstore_server/rag_service.py",
+            {"rag_context_prompt"},
+        ),
+        ("FHD/mods/employee/mod.json", {"employee_prompt"}),
+        ("FHD/app/application/workflow/workflow_types.py", {"workflow_nl_prompt"}),
+        (
+            "FHD/app/neuro_bus/routing/learning_consumer.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
+        (
+            "FHD/app/application/neuro_learning.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
+        (
+            "FHD/app/infrastructure/neuro_learning.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
+        ("README.md", set()),
+    ],
+)
+def test_discover_selects_existing_exam_surfaces_without_exposing_secrets(
+    monkeypatch, path, expected
+):
+    discovered = _ready_discovery(monkeypatch, [path])
+    assert set(discovered["surfaces"]) == expected
+    assert discovered["status"] == ("READY" if expected else "NOT_APPLICABLE")
+    assert discovered["production_acceptance"] is False
+    assert discovered["max_candidates"] == 1 and discovered["max_cases"] == 20
+    assert trainer._discovery_identity_valid(discovered)
+    serialized = json.dumps(discovered)
+    assert all(
+        private not in serialized
+        for private in (
+            "private-model-key",
+            "private-service-token",
+            "platform.test",
+            "service.test",
+            path,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "key,value,prerequisite",
+    [
+        ("XCAGI_LLM_API_KEY", "", "model_credential"),
+        ("DISPATCH_TOKEN", "", "training_service_credential"),
+        ("API_BASE", "https://user:secret@service.test", "training_service_endpoint"),
+        (
+            "XCAGI_LLM_BASE_URL",
+            "https://platform.test/?token=secret",
+            "approved_endpoint",
+        ),
+    ],
+)
+def test_discovery_blocks_missing_or_unsafe_config_without_model_calls(
+    monkeypatch, key, value, prerequisite
+):
+    _ready_discovery(monkeypatch)
+    monkeypatch.setenv(key, value)
+    result = trainer.discover_exams(source_sha="a" * 40)
+    assert result["status"] == "BLOCKED" and prerequisite in result["missing_prerequisites"]
+
+
+def test_exam_discovery_is_bound_to_frozen_promptfoo_evidence(tmp_path, monkeypatch):
+    discovered = _ready_discovery(monkeypatch)
+    inventory = tmp_path / "discovery.json"
+    inventory.write_text(json.dumps(discovered))
+    monkeypatch.setenv("XCAGI_TRAINING_DISCOVERY_FILE", str(inventory))
+    built, result = frozen_evaluation(tmp_path, monkeypatch)
+    bundle_path = Path(built["bundle"])
+    bundle = json.loads(bundle_path.read_text())
+    assert bundle["exam_identity"]["source_sha"] == "a" * 40
+    assert bundle["exam_identity"]["discovery_sha256"] == discovered["sha256"]
+    trainer.seal_evaluation(bundle_path, result)
+    bundle["exam_identity"]["model_config_sha256"] = "f" * 64
+    bundle_path.write_text(json.dumps(bundle))
+    with pytest.raises(ValueError, match="training_exam_identity_unbound"):
+        trainer.seal_evaluation(bundle_path, result)
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
+    with pytest.raises(ValueError, match="training_discovery_identity_changed"):
+        frozen_evaluation(tmp_path, monkeypatch)
+
+
+def test_existing_exam_workflow_uses_protected_main_change_discovery():
+    import yaml
+
+    root = Path(__file__).resolve().parents[3]
+    for path in (
+        root / "FHD/.github/workflows/capability-trainer.yml",
+        root / ".github/workflows/fhd-capability-trainer.yml",
+    ):
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        assert workflow["on"]["push"]["branches"] == ["main"]
+        assert "pull_request" not in workflow["on"]
+        assert "github.ref_protected" in workflow["jobs"]["train"]["if"]
+        steps = workflow["jobs"]["train"]["steps"]
+        discovery = next(step for step in steps if step.get("id") == "discovery")
+        assert "--source-sha" in discovery["run"]
+        assert "git -c core.quotePath=false diff --name-only" in discovery["run"]
+        prepare = next(
+            step
+            for step in steps
+            if step.get("name") == "Prepare regression cases and promptfoo config"
+        )
+        assert (
+            prepare["env"]["XCAGI_TRAINING_DISCOVERY_FILE"] == "/tmp/training-exam-discovery.json"
+        )
+
+
 @pytest.fixture
 def corpus_key(monkeypatch):
     monkeypatch.setenv("MODSTORE_LLM_MASTER_KEY", Fernet.generate_key().decode("ascii"))
@@ -102,7 +237,10 @@ def test_workflow_corpus_preserves_private_reproduction_input(tmp_path, corpus_k
     assert written[0]["task"] == cluster["samples"][0]["task"]
     assert written[0]["generation_context"] == cluster["samples"][0]["generation_context"]
     assert cluster == original
-    assert trainer.training_identity(cluster) == ("workflow_nl_prompt", "workflow_nl_generator")
+    assert trainer.training_identity(cluster) == (
+        "workflow_nl_prompt",
+        "workflow_nl_generator",
+    )
     assert trainer.append_cases(tmp_path, [cluster]) == []
     changed = deepcopy(cluster)
     changed["samples"][0]["generation_context"]["target_employee_pack_id"] = "other-worker@1.0"
@@ -238,7 +376,10 @@ def test_mine_cli_reports_counts_without_private_samples(tmp_path, monkeypatch, 
     assert "private-" not in output
     assert str(ledger) not in output
     cluster = trainer.mine(ledger)[0]
-    assert trainer.training_identity(cluster) == ("employee_prompt", "private-pack-sentinel")
+    assert trainer.training_identity(cluster) == (
+        "employee_prompt",
+        "private-pack-sentinel",
+    )
     assert cluster["samples"][0]["task"] == "private-task-sentinel"
 
 

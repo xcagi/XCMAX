@@ -148,6 +148,44 @@ def test_timely_pending_receipt_keeps_state_without_hiding_unknown_effect(
     assert raw["success"] is True
 
 
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {"execution_state": "queued"},
+        {"execution_accepted": True},
+        {"result": {"status": "blocked"}},
+        {"pending_approval": True},
+        {"requires_token": True},
+        {"needs_user_input": True},
+        {"execution": {"outcome": "unknown"}},
+    ],
+)
+def test_tool_receipt_has_same_outcome_before_and_after_deadline_adapter(monkeypatch, receipt):
+    from app.application.agent_orchestrator.verification_cognition import (
+        normalize_tool_execution_result,
+    )
+    from app.domain.task_lifecycle.results import execution_result_pending_state
+
+    monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
+    raw = {"success": True, "task_id": "original-task", "request_id": "original-request", **receipt}
+    direct = normalize_tool_execution_result(_step(), raw, {})
+    bounded = execute_with_tool_deadline(
+        SimpleNamespace(execute=lambda *_args, **_kwargs: raw),
+        _step(),
+        runtime_context={},
+        timeout_seconds=30,
+    )
+    for result in (direct, bounded):
+        assert result["success"] is False and result["retryable"] is False
+        assert result["task_id"] == raw["task_id"]
+        assert result["request_id"] == raw["request_id"]
+    assert execution_result_pending_state(direct) == execution_result_pending_state(bounded)
+    assert bool(direct.get("reconciliation_required")) == bool(
+        bounded.get("reconciliation_required")
+    )
+    assert raw["success"] is True
+
+
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
 def test_invalid_timeout_never_dispatches(timeout):
     result = execute_with_tool_deadline(
@@ -274,15 +312,21 @@ def test_employee_cannot_hide_early_http_timeout_from_outer_invocation(
     import httpx
 
     from app.application.employee_runtime import executor as employee
+    from app.application.tool_execution_deadline import invocation_deadline
 
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
     monkeypatch.setattr(employee, "get_employee_tools", lambda employee_id: [])
     calls = []
+    cancelled = []
 
     async def request(self, *args, **kwargs):
         calls.append(args)
         if timeout_kind == "budget":
-            await asyncio.sleep(10)
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
         raise httpx.ReadTimeout("response unknown")
 
     class Client:
@@ -309,7 +353,18 @@ def test_employee_cannot_hide_early_http_timeout_from_outer_invocation(
             if specialized
             else ctx["http_post"]("https://stub.invalid", {"secret": "not-in-receipt"})
         )
-        output = asyncio.run(request)
+
+        async def invoke():
+            if timeout_kind == "budget":
+                # Start the shorter inherited I/O budget after SDK/event-loop
+                # setup, so cold imports cannot consume it before HTTP entry.
+                with invocation_deadline(time.monotonic() + 0.5):
+                    return await request
+            return await request
+
+        output = asyncio.run(invoke())
+        assert output["outcome"] == "unknown"
+        assert time.monotonic() < runtime_context["deadline_monotonic"]
         if claimed_success == "raises":
             raise ValueError("employee processing failed after unknown request")
         return {"success": claimed_success, "data": {"output": output}}
@@ -318,11 +373,10 @@ def test_employee_cannot_hide_early_http_timeout_from_outer_invocation(
         SimpleNamespace(execute=execute),
         _step(),
         runtime_context={},
-        # Exercise a timeout after provider entry, allowing SDK setup under CI
-        # load; the mocked request still waits 10 seconds and cannot complete.
-        timeout_seconds=0.5 if timeout_kind == "budget" else 30,
+        timeout_seconds=30,
     )
     assert len(calls) == 1 and result["outcome"] == "unknown"
+    assert cancelled == ([True] if timeout_kind == "budget" else [])
     assert result["retryable"] is False and result["reconciliation_required"]
     assert result["io_reconciliation"] == [{"kind": "http_timeout", "method": "POST"}]
     if claimed_success == "raises":

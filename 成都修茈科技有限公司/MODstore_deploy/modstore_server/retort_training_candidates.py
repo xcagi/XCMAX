@@ -14,6 +14,25 @@ from uuid import NAMESPACE_URL, uuid5
 
 from modstore_server.customer_service_tools import json_dumps, json_loads
 from modstore_server.models import RetortEvolutionRun, User, get_session_factory
+from modstore_server.retort_experiment_surfaces import (
+    HOST_DECOMPOSITION_SURFACE,
+)
+from modstore_server.retort_experiment_surfaces import (
+    verify_customer_training_release as verify_customer_training_release,
+)
+
+
+def verify_host_training_source(request_id, target_sha):
+    from modstore_server.retort_experiment_surfaces import verify_host_source
+
+    with get_session_factory()() as db:
+        row = db.get(RetortEvolutionRun, request_id)
+        source = (json_loads(row.effects_json, {}) if row else {}).get("training_candidate") or {}
+    return (
+        verify_host_source(source, target_sha)
+        if source.get("surface") == HOST_DECOMPOSITION_SURFACE
+        else None
+    )
 
 
 def _candidate(body):
@@ -296,6 +315,34 @@ def create_training_candidate(body):
                 if previous.user_id != owner_id or source.get("submission_digest") != source_digest:
                     raise ValueError("training_candidate_request_conflict")
                 return request_id
+
+        def persist(specific):
+            request = {key: template[key] for key in ("criterion_ids", "checks", "container_image")}
+            request.update(
+                request_id=request_id,
+                title=template["name"],
+                goal=policy["goal"],
+                repository=configuration()["repository"],
+                source_sha=body["source_sha"],
+            )
+            return service.create_run(
+                request,
+                owner_id,
+                training_candidate={
+                    **specific,
+                    "template_id": template_id,
+                    "surface": surface,
+                    "submission_digest": source_digest,
+                    "failure_run_ids": body["failure_run_ids"],
+                    "workflow_run_id": body["workflow_run_id"],
+                    "recovery": freeze_recovery_policy(policy.get("recovery")),
+                },
+            )
+
+        if surface == HOST_DECOMPOSITION_SURFACE:
+            from modstore_server.retort_experiment_surfaces import host_training_source
+
+            return persist(host_training_source(body, policy=policy))
         observed = {
             str(sample["run_id"]): sample
             for cluster in mine(ledger_path(), days=14, min_count=1)
@@ -311,6 +358,11 @@ def create_training_candidate(body):
             if isinstance(observed[run_id].get("task"), str) and observed[run_id]["task"].strip()
         }
         bundle = json.loads(body["bundle_json"])
+        exam = bundle.get("exam_identity")
+        if exam is not None and (
+            not isinstance(exam, dict) or exam.get("source_sha") != body["source_sha"]
+        ):
+            raise ValueError("training_exam_source_unbound")
         cases = bundle["case_sha256"]
         if not cases or not set(cases).issubset(source_hashes):
             raise ValueError("training_reproduction_source_unbound")
@@ -384,20 +436,8 @@ def create_training_candidate(body):
             raise ValueError("training_experiment_surface_unbound")
         growthbook = freeze_experiment_policy(growthbook)
         _customer_candidate_sources(bundle, growthbook, sources)
-        request = {key: template[key] for key in ("criterion_ids", "checks", "container_image")}
-        request.update(
-            request_id=request_id,
-            title=template["name"],
-            goal=policy["goal"],
-            repository=repository,
-            source_sha=body["source_sha"],
-        )
-        return service.create_run(
-            request,
-            owner_id,
-            training_candidate={
-                "template_id": template_id,
-                "surface": surface,
+        return persist(
+            {
                 **(
                     {"employee_id": resource}
                     if surface == "employee_prompt"
@@ -410,65 +450,13 @@ def create_training_candidate(body):
                         ),
                     }
                 ),
-                "submission_digest": source_digest,
-                "failure_run_ids": body["failure_run_ids"],
-                "workflow_run_id": body["workflow_run_id"],
                 "prompt_path": prompt_path,
                 "growthbook": growthbook,
-                "recovery": freeze_recovery_policy(policy.get("recovery")),
                 "private_evidence": {
                     key: body[key] for key in ("files", "bundle_json", "result_json")
                 },
-            },
+            }
         )
-
-
-def verify_customer_training_release(spec, effects, delivery):
-    """A customer training trial consumes the approved prompt from its real release."""
-    from modstore_server.retort_experiment_surfaces import (
-        WORKFLOW_CUSTOMER_MEASUREMENT,
-        WORKFLOW_NL_PROMPT_PATH,
-        WORKFLOW_NL_RESOURCE,
-    )
-
-    source = effects.get("training_candidate")
-    life = spec.get("lifecycle") or {}
-    if not source or life.get("measurement_scope") != WORKFLOW_CUSTOMER_MEASUREMENT:
-        return
-    from fastapi import HTTPException
-
-    from modstore_server import workflow_nl_graph
-    from modstore_server.capability_trainer import prompt_from_source
-    from modstore_server.customer_ticket_github import configuration, github
-
-    if (
-        life.get("surface") != "workflow_nl_prompt"
-        or source.get("surface") != "workflow_nl_prompt"
-        or source.get("resource_id") != WORKFLOW_NL_RESOURCE
-        or source.get("prompt_path") != WORKFLOW_NL_PROMPT_PATH
-        or source.get("growthbook") != spec
-        or not re.fullmatch(r"[0-9a-f]{40}", str(delivery.get("release_sha", "")))
-    ):
-        raise ValueError("training_customer_release_unbound")
-    try:
-        repository = configuration()["repository"]
-        content = github(
-            "GET",
-            f"/repos/{repository}/contents/{quote(WORKFLOW_NL_PROMPT_PATH, safe='/')}"
-            f"?ref={delivery['release_sha']}",
-        )
-        if content.get("encoding") != "base64":
-            raise ValueError("training_release_source_unavailable")
-        released = prompt_from_source(
-            base64.b64decode("".join(content["content"].split()), validate=True).decode("utf-8"),
-            surface="workflow_nl_prompt",
-        )
-    except (HTTPException, KeyError, TypeError, ValueError, SyntaxError) as exc:
-        raise ValueError("training_customer_release_prompt_unavailable") from exc
-    if released != life["treatment_prompt"]:
-        raise ValueError("training_customer_release_prompt_changed")
-    if workflow_nl_graph.SYSTEM_PROMPT != life["treatment_prompt"]:
-        raise ValueError("training_customer_runtime_prompt_changed")
 
 
 def training_plan(request_id):
@@ -477,6 +465,10 @@ def training_plan(request_id):
         source = json_loads(row.effects_json, {}).get("training_candidate") if row else None
     if not source:
         return ""
+    if source.get("surface") == HOST_DECOMPOSITION_SURFACE:
+        from modstore_server.retort_experiment_surfaces import host_training_plan
+
+        return host_training_plan(source)
     life = source["growthbook"]["lifecycle"]
     return "\n\n以下是待审批的产品 prompt 替换数据；离线通过仅允许进入审批，必须完成正式发布与在线实验。\n" + json_dumps(
         {
@@ -519,6 +511,14 @@ def read_training_impact(request_id, state):
         source = effects.get("training_candidate")
         if not source:
             return None
+        if source.get("surface") == HOST_DECOMPOSITION_SURFACE:
+            return {
+                "status": "waiting_customer_impact",
+                "reason": "host_decomposition_independent_production_outcomes_required",
+                "source": "original_retort_source_delivery",
+                "release_sha": state.get("delivery", {}).get("release_sha"),
+                "verified_at": None,
+            }
         recheck = effects.get("training_regression_recheck")
         if recheck is not None:
             progress = effects.get("experiment") or {}
@@ -529,7 +529,10 @@ def read_training_impact(request_id, state):
                     isinstance(recheck, dict)
                     and recheck.get("source") == "original_experiment_outbox"
                     and recheck.get("reason")
-                    in {"workflow_execution_stop_loss", "workflow_postpromotion_source_unverified"}
+                    in {
+                        "workflow_execution_stop_loss",
+                        "workflow_postpromotion_source_unverified",
+                    }
                     and recheck.get("request_id") == request_id
                     and recheck.get("release_sha") == progress.get("release_sha")
                     and recheck.get("release_sha") == delivery.get("release_sha")
@@ -655,7 +658,12 @@ def postpromotion_effect_snapshot(db, row, policy, effects, *, observed_at):
         return None
     start = start.astimezone(UTC)
     now = observed_at.astimezone(UTC)
-    source_digests, subjects, failed_subjects, unique_executions = [], set(), set(), set()
+    source_digests, subjects, failed_subjects, unique_executions = (
+        [],
+        set(),
+        set(),
+        set(),
+    )
     successes = failures = 0
     unverified = False
     query = (
@@ -795,7 +803,10 @@ def request_postpromotion_regression_rechecks():
             for row in rows:
                 original = row.effects_json
                 effects = json_loads(original, {})
-                source, experiment = effects.get("training_candidate"), effects.get("experiment")
+                source, experiment = (
+                    effects.get("training_candidate"),
+                    effects.get("experiment"),
+                )
                 if (
                     not isinstance(source, dict)
                     or not isinstance(experiment, dict)

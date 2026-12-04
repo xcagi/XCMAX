@@ -358,12 +358,21 @@ class ConversationService(NeuroEventPublisherMixin):
             with source_guard(db) if source_guard is not None else nullcontext(True) as current:
                 if not current:
                     return None
-                session = lock_conversation_session(
-                    db,
-                    session_id=session_id,
-                    user_id=self._normalize_user_id(user_id),
-                    expected_revision=expected_revision,
-                )
+                try:
+                    session = lock_conversation_session(
+                        db,
+                        session_id=session_id,
+                        user_id=self._normalize_user_id(user_id),
+                        expected_revision=expected_revision,
+                    )
+                except ConversationRevisionError as exc:
+                    # A deleted conversation is a terminal outcome for its queued
+                    # reply: there is nothing left to replace, and retrying the
+                    # settlement would roll back a transaction on every poll.
+                    if str(exc) == "conversation was deleted":
+                        logger.info("skip queued reply settlement for deleted conversation")
+                        return None
+                    raise
                 messages = db.query(AIConversation).filter(
                     AIConversation.session_id == session_id,
                     AIConversation.user_id == user_id,

@@ -42,7 +42,11 @@ class ExecutionPolicy:
     def relay_real_workspace(self, context: dict[str, Any]) -> str:
         ctx = context if isinstance(context, dict) else {}
         source = str(ctx.get("source") or "").strip().lower()
-        is_relay = ctx.get("force_cli_direct") is True or source == "mobile_relay"
+        is_relay = (
+            self._scope.relay_cli_trusted
+            or ctx.get("force_cli_direct") is True
+            or source == "mobile_relay"
+        )
         if not is_relay:
             return ""
         return self._ports.verified_relay_root(ctx)

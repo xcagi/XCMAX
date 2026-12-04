@@ -135,7 +135,7 @@ def proxy(receiver, native_tool, tmp_path):
     ],
 )
 def test_committed_effect_with_lost_receipt_is_never_replayed(
-    proxy, receiver, tmp_path, monkeypatch, toxic, attributes
+    proxy, receiver, tmp_path, monkeypatch, toxic, attributes, request
 ):
     api, base_url = proxy
     _port_number, effects = receiver
@@ -191,6 +191,15 @@ def test_committed_effect_with_lost_receipt_is_never_replayed(
                 "SELECT request_id FROM effects ORDER BY rowid LIMIT 3"
             ).fetchall() == [("baseline",), (original,)]
 
+        scope_key = permissions.idempotency_scope_key(
+            {**context, "idempotency_key": original}, step.tool_id, step.action, step.params
+        )
+        with sqlite3.connect(ledger) as connection:
+            before = connection.execute(
+                "SELECT scope_key, fingerprint FROM tool_idempotency WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()
+        recovery_started = time.monotonic()
         api.delete("/proxies/external-receipt/toxics/lost-receipt").raise_for_status()
         # Observe recovered transport and original committed state through the
         # repaired path. A successful health probe alone is not recovery evidence.
@@ -206,7 +215,33 @@ def test_committed_effect_with_lost_receipt_is_never_replayed(
         assert calls == ["baseline", original]
         with sqlite3.connect(effects) as connection:
             assert connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 2
+            effect_count = connection.execute(
+                "SELECT COUNT(*) FROM effects WHERE request_id = ?", (original,)
+            ).fetchone()[0]
         with sqlite3.connect(ledger) as connection:
             assert connection.execute("SELECT COUNT(*) FROM tool_idempotency").fetchone()[0] == 2
+            after = connection.execute(
+                "SELECT scope_key, fingerprint FROM tool_idempotency WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()
+        assert before is not None and after == before and effect_count == 1
+        request.node.user_properties.append(
+            (
+                "xcagi.recovery_006",
+                json.dumps(
+                    {
+                        "evidence_kind": "measured_engineering_fixture",
+                        "scope": "side_effect_protection",
+                        "outcome": "protected_unknown",
+                        "duration_seconds": time.monotonic() - recovery_started,
+                        "identity_before": dict(zip(("ledger_scope_key", "fingerprint"), before)),
+                        "identity_after": dict(zip(("ledger_scope_key", "fingerprint"), after)),
+                        "completed_step_ids_before_fault": None,
+                        "completed_step_ids_after_recovery": None,
+                        "effect_counts": {original: effect_count},
+                    }
+                ),
+            )
+        )
     finally:
         permissions.clear_idempotent_replay_for_tests()

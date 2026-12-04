@@ -13,6 +13,17 @@ from modstore_server.employee_executor import (
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods" / "_employees"
+ADMIN_EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods_admin" / "_employees"
+
+
+def _employee_dir(employee_id: str) -> Path:
+    for root in (EMPLOYEE_ROOT, ADMIN_EMPLOYEE_ROOT):
+        candidate = root / employee_id
+        if candidate.is_dir():
+            return candidate
+    return EMPLOYEE_ROOT / employee_id
+
+
 ADDITIONAL_DIRECT_WORKERS = {
     "artifact-generator": "artifact_generator",
     "dbops-engineer": "dbops_engineer",
@@ -48,7 +59,7 @@ DIRECT_WORKER_VERSIONS["test-qa-runner"] = "2.0.3"
 
 
 def _load_worker(employee_id: str, module_name: str):
-    path = EMPLOYEE_ROOT / employee_id / "backend" / "employees" / f"{module_name}.py"
+    path = _employee_dir(employee_id) / "backend" / "employees" / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(f"test_{module_name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -57,7 +68,7 @@ def _load_worker(employee_id: str, module_name: str):
 
 
 def _manifest(employee_id: str) -> dict:
-    return json.loads((EMPLOYEE_ROOT / employee_id / "manifest.json").read_text(encoding="utf-8"))
+    return json.loads((_employee_dir(employee_id) / "manifest.json").read_text(encoding="utf-8"))
 
 
 def test_interview_contract_produces_structured_read_only_gap_report() -> None:

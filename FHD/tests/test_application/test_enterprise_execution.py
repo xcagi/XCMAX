@@ -29,6 +29,18 @@ CONTEXT = {"tenant_id": "7", "user_id": "19", "actor_id": "19", "mod_id": ""}
 @pytest.fixture
 def execution_env(dynamic_chat_runtime, trusted_actor):
     state = dynamic_chat_runtime
+    state.inventory_requirements = lambda prompt: [
+        {
+            "source": prompt["original_request"]["text"],
+            "kind": "constraint",
+            "acceptance": "原订单、数量和先审批限制必须成立；同一交付效果由宿主objective独立核验。",
+        },
+        {
+            "source_id": "objective",
+            "source": prompt["host_scope"]["constraints"]["objective"],
+            "kind": "write",
+        },
+    ]
     actor = trusted_actor(user_id=19, tenant_id=7, role="admin")
     projections = Projections()
     goals = GoalService(actor.factory, projections=projections)
@@ -160,19 +172,18 @@ def test_model_tool_attaches_one_child_to_original_parent_and_projects_its_state
     assert receipt["execution_state"] == "queued"
     assert receipt["success"] is False
     assert receipt["run_id"] == child_id and receipt["parent_task_id"] == "parent-task"
-    attach_events = [
-        event for event in stored_parent.events if event.event_type == "task.child_run_attached"
+    [admission] = [
+        event for event in stored_parent.events if event.event_type == "task.contract_admitted"
     ]
-    assert len(attach_events) == 1 and attach_events[0].data["child_run_id"] == child_id
+    assert admission.data["child_run_id"] == child_id
+    assert admission.data["contract_digest"] == child.metadata["subtask_contract"]["digest"]
 
     retried = execute_enterprise_cognition("plan", params, tool_context)
     assert retried["data"]["run_id"] == child_id and len(state.transports) == 0
     reloaded = repo.get(parent.run_id)
     assert [
-        event.to_dict()
-        for event in reloaded.events
-        if event.event_type == "task.child_run_attached"
-    ] == [event.to_dict() for event in attach_events]
+        event.to_dict() for event in reloaded.events if event.event_type == "task.contract_admitted"
+    ] == [admission.to_dict()]
     with factory() as db:
         assert db.query(AgentRunRecord).count() == db.query(AgentTaskRecord).count() == 2
 

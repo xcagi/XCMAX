@@ -85,6 +85,74 @@ def test_only_real_exact_route_qualification_can_enable_runtime(tmp_path):
 
 @pytest.mark.parametrize(
     "defect",
+    [None, "declaration", "wrong_response", "wrong_usage", "duplicate", "schema", "external_ref"],
+)
+def test_capability_matrix_requires_original_schema_and_matching_response(tmp_path, defect):
+    route = _route()
+    receipt = synthetic_qualification(route, tmp_path)
+    evidence_path = Path(receipt["evidence_refs"][0])
+    evidence = json.loads(evidence_path.read_text())
+    original = {
+        "completed": True,
+        "single_attempt": True,
+        "model": route.response_model,
+        "response_id": "qualified-response",
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        "output_schema": {
+            "type": "object",
+            "properties": {"accepted": {"type": "boolean"}},
+            "required": ["accepted"],
+            "additionalProperties": False,
+        },
+        "schema_response": {
+            "id": "qualified-response",
+            "model": route.response_model,
+            "status": "completed",
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": '{"accepted":true}'}],
+                }
+            ],
+        },
+    }
+    if defect == "wrong_response":
+        original["schema_response"]["id"] = "foreign-response"
+    elif defect == "wrong_usage":
+        original["schema_response"]["usage"]["input_tokens"] = 99
+    elif defect == "duplicate":
+        original["schema_response"]["output"][0]["content"][0]["text"] = (
+            '{"accepted":false,"accepted":true}'
+        )
+    elif defect == "schema":
+        original["schema_response"]["output"][0]["content"][0]["text"] = '{"accepted":"true"}'
+    elif defect == "external_ref":
+        original["output_schema"] = {"$ref": "https://no-network.test/schema"}
+    evidence["models"] = [] if defect == "declaration" else [original]
+    evidence["capabilities"] = {"schema": "PASS", "vision": "PASS"}  # Never trusted by the reader.
+    evidence_path.write_text(json.dumps(evidence))
+    receipt["evidence_sha256"][str(evidence_path)] = hashlib.sha256(
+        evidence_path.read_bytes()
+    ).hexdigest()
+    certificate = tmp_path / "qualification.json"
+    certificate.write_text(json.dumps(receipt))
+    settings = RuntimeSettings(route=route, qualification_file=certificate)
+    facts = settings.qualification_capabilities()
+    assert facts["tools"] == "PASS" and facts["vision"] == "UNKNOWN"
+    assert facts["schema"] == ("PASS" if defect is None else "UNKNOWN")
+    assert facts["observed_input_tokens"] == (0 if defect == "declaration" else 100)
+    if defect is None:
+        settings.require_capabilities(("schema", "tools", "context"))
+    else:
+        with pytest.raises(RuntimePolicyError, match="schema"):
+            settings.require_capabilities(("schema",))
+    with pytest.raises(RuntimePolicyError, match="vision"):
+        settings.require_capabilities(("vision",))
+
+
+@pytest.mark.parametrize(
+    "defect",
     ["deleted", "changed", "wrong_binding", "missing_digest", "outside", "symlink", "oversize"],
 )
 def test_pass_requires_the_original_bounded_local_evidence(tmp_path, defect):

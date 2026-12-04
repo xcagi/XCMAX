@@ -136,6 +136,7 @@ _DIAGNOSTIC_KINDS = frozenset(
         "delivery_failed",
         "runtime_failed",
         "unclassified_failure",
+        "state_conflict",
     }
 )
 _DIAGNOSTIC_SCANS = Counter(
@@ -155,7 +156,38 @@ _DIAGNOSTIC_SCAN_TIME = Gauge(
     "最近一次完整扫描完成的Unix时间；未完成扫描不更新",
     registry=_REGISTRY,
 )
+_RECOVERY_KINDS = frozenset(
+    {
+        "cancel_propagation",
+        "goal_verification",
+        "verification",
+        "outcome",
+        "continuation",
+        "delivery",
+        "feedback",
+        "telemetry",
+    }
+)
+_RECOVERY_SCANS = Counter(
+    "xcagi_agent_recovery_scans_total",
+    "原回执恢复扫描结果，不代表业务恢复成功",
+    ("kind", "outcome"),
+    registry=_REGISTRY,
+)
+_RECOVERY_SCAN_MS = Histogram(
+    "xcagi_agent_recovery_scan_duration_ms",
+    "原回执恢复扫描耗时",
+    ("kind",),
+    buckets=(10, 100, 1000, 5000, 30000, 120000, 300000),
+    registry=_REGISTRY,
+)
 _diagnostic_finding_labels: set[tuple[str, str]] = set()
+_TRACE_DELIVERY = Gauge(
+    "xcagi_trace_delivery",
+    "Local telemetry delivery health; SQL audit is independent",
+    ("measure",),
+    registry=_REGISTRY,
+)
 _CHAT_TTFT_MS = Histogram(
     "xcagi_chat_ttft_ms",
     "对话流式首 token 延迟（毫秒）",
@@ -261,6 +293,18 @@ def observe_diagnostic_scan(*, outcome: str) -> None:
         _DIAGNOSTIC_SCANS.labels(outcome="ok" if outcome == "ok" else "error").inc()
 
 
+def observe_recovery_scan(*, kind: str, outcome: str, duration_ms: float) -> None:
+    """Measure observer health only; business outcomes require independent evidence."""
+    if not _guard():
+        return
+    label = kind if kind in _RECOVERY_KINDS else "unknown"
+    _RECOVERY_SCANS.labels(
+        label, outcome if outcome in {"ok", "stopped", "error"} else "error"
+    ).inc()
+    if isfinite(duration_ms) and duration_ms >= 0:
+        _RECOVERY_SCAN_MS.labels(label).observe(duration_ms)
+
+
 def observe_diagnostic_fault(*, layer: str, kind: str) -> None:
     if _guard():
         _DIAGNOSTIC_FAULTS.labels(*_diagnostic_labels(layer, kind)).inc()
@@ -285,6 +329,27 @@ def observe_chat_ttft(duration_ms: float) -> None:
     if not _guard():
         return
     _CHAT_TTFT_MS.observe(max(0.0, float(duration_ms)))
+
+
+def observe_trace_delivery(status: dict) -> None:
+    if not _guard():
+        return
+    for key in (
+        "pending",
+        "oldest_pending_seconds",
+        "last_success",
+        "failures",
+        "dropped",
+        "local_queued",
+        "local_persisted",
+        "local_failed",
+        "local_pending",
+        "last_local_success",
+    ):
+        value = float(status.get(key) or 0)
+        _TRACE_DELIVERY.labels(measure=key).set(max(0, value) if isfinite(value) else 0)
+    _TRACE_DELIVERY.labels(measure="authorized").set(int(status.get("authorized") is True))
+    _TRACE_DELIVERY.labels(measure="degraded").set(int(bool(status.get("error"))))
 
 
 def snapshot() -> dict[str, float]:
@@ -314,6 +379,7 @@ __all__ = [
     "observe_memory_recall",
     "observe_model_call",
     "observe_plan_stage",
+    "observe_recovery_scan",
     "observe_run_terminal",
     "observe_tool_call",
     "render",

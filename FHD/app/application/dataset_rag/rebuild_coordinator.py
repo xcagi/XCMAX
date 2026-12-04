@@ -191,7 +191,8 @@ def _empty_rebuild_queue_summary(
     }
 
 
-def _recover_rebuild_jobs_locked(state: _DatasetState) -> None:
+def _recover_rebuild_jobs_locked(state: _DatasetState) -> bool:
+    recovered = False
     for job in state.rebuild_jobs.values():
         if job.status == "running" and (not owner_alive(job.worker_id)):
             now = _utc_now_iso()
@@ -200,6 +201,8 @@ def _recover_rebuild_jobs_locked(state: _DatasetState) -> None:
             job.worker_id = ""
             job.queued_at = now
             job.updated_at = now
+            recovered = True
+    return recovered
 
 
 def _rebuild_job_queue_position_locked(state: _DatasetState, job: DatasetRebuildJob) -> int:

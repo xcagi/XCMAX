@@ -1016,6 +1016,79 @@ void main() {
     expect(await repository.hasInflightRelay('pinned:trae'), isTrue);
   });
 
+  for (final lostResponse in [false, true]) {
+    test('canonical relay approval keeps the original turn across restart (lost: $lostResponse)', () async {
+      final api = _CanonicalRelayApprovalApi(
+          MemoryMobileSessionStore(const MobileSessionData(userId: 71,
+              accessToken: 'relay-user', serverMode: 'cloud', relayDesktopId: 'fresh-relay')),
+          lostResponse: lostResponse);
+      var repository = MobileRepository(client: api);
+      addTearDown(api.dispose);
+      const conversation = ConversationItem(id: 'pinned:trae', type: ConversationType.pinnedTrae,
+          title: 'Trae', subtitle: '', timestampText: '');
+      final progress = <RelayTaskProgress>[];
+      await expectLater(repository.streamMessage(conversation: conversation, body: '执行一次',
+          idempotencyKey: 'approved-original-turn', onStatus: progress.add),
+          throwsA(isA<MobileApiException>()
+              .having((error) => error.errorCode, 'code', 'CHAT_RECEIPT_PENDING')
+              .having((error) => error.body['execution_state'], 'state', 'waiting_approval')
+              .having((error) => error.body['agent_run_id'], 'run', 'run_original')
+              .having((error) => error.message, 'approval workspace', contains('任务」工作区'))));
+      expect(api.createdRelayTasks, 1);
+      expect(api.workspaceWrites, 0);
+      expect(progress.map((item) => item.status), contains('waiting_approval'));
+      expect(progress.map((item) => item.status), isNot(contains('queued')));
+      final store = (await repository.openOfflineStore())!;
+      expect(await store.inflightTaskId(conversation.id), 'run_original');
+      final dispatch = await store.turnDispatch(conversation.id, 'approved-original-turn');
+      expect(dispatch['client_request_id'], 'approved-original-turn');
+      await repository.dispose();
+      api.approved = true; // The existing task workspace owns human approval.
+      repository = MobileRepository(client: api);
+      addTearDown(repository.dispose);
+      expect(await repository.streamMessage(conversation: conversation, body: '',
+          idempotencyKey: 'approved-original-turn', resumeOnly: true), '原加密任务完成');
+      expect(api.createdRelayTasks, 1);
+      expect(api.workspaceWrites, 0);
+      expect(api.readKeys, everyElement('approved-original-turn'));
+      expect(api.readKeys.length, lostResponse ? 2 : 1);
+      expect(api.polledIds, ['relay_original']);
+      expect(await repository.hasInflightRelay(conversation.id), isFalse);
+    });
+  }
+
+  for (final wrongRun in [false, true]) {
+    test('canonical relay polling changes ID only for the original run (wrong: $wrongRun)', () async {
+      final api = _CanonicalRelayApprovalApi(
+          MemoryMobileSessionStore(const MobileSessionData(userId: 71,
+              accessToken: 'relay-user', serverMode: 'cloud', relayDesktopId: 'fresh-relay')));
+      final repository = MobileRepository(client: api);
+      addTearDown(api.dispose);
+      addTearDown(repository.dispose);
+      const conversation = ConversationItem(id: 'pinned:trae', type: ConversationType.pinnedTrae,
+          title: 'Trae', subtitle: '', timestampText: '');
+      await expectLater(repository.streamMessage(conversation: conversation, body: '执行一次',
+          idempotencyKey: 'original-poll-turn'), throwsA(isA<MobileApiException>()));
+      api.approved = true;
+      api.wrongRun = wrongRun;
+      final resumed = repository.resumeRelayTask(conversationId: conversation.id);
+      if (wrongRun) {
+        await expectLater(resumed, throwsA(isA<MobileApiException>()
+            .having((error) => error.body['execution_state'], 'state', 'unknown')
+            .having((error) => error.body['task_id'], 'original run', 'run_original')));
+        expect(await (await repository.openOfflineStore())!.inflightTaskId(conversation.id),
+            'run_original');
+        expect(api.polledIds, everyElement('run_original'));
+      } else {
+        expect(await resumed, '原加密任务完成');
+        expect(api.polledIds, ['run_original', 'run_original', 'relay_original']);
+        expect(await repository.hasInflightRelay(conversation.id), isFalse);
+      }
+      expect(api.createdRelayTasks, 1);
+      expect(api.workspaceWrites, 0);
+    });
+  }
+
   test('lost relay creation response resumes by the persisted original key after repository restart', () async {
     final api = _LostRelayCreationApi(MemoryMobileSessionStore(const MobileSessionData(
         userId: 71, accessToken: 'relay-user', serverMode: 'cloud', relayDesktopId: 'fresh-relay')));
@@ -1202,12 +1275,28 @@ void main() {
       );
 
       expect(reply, '普通回复');
-      final cached = await (await _sharedStore()).cachedMessages(
+      final offlineStore = await _sharedStore();
+      final cached = await offlineStore.cachedMessages(
         'pinned:assistant',
       );
       expect(cached, hasLength(2));
       expect(cached[0]['role'], 'user');
       expect(cached[1]['role'], 'assistant');
+
+      // Exercise equal timestamps deterministically, including a reply that
+      // is restored before the request. IDs and the original turn stay intact.
+      for (final row in cached.reversed) {
+        await offlineStore.appendMessage('pinned:assistant', {
+          ...row,
+          'ts': cached.first['ts'],
+          'time_text': cached.first['time_text'],
+        });
+      }
+      final tied = await offlineStore.cachedMessages('pinned:assistant');
+      expect(tied.map((row) => row['id']), cached.map((row) => row['id']));
+      expect(tied.map((row) => row['role']), ['user', 'assistant']);
+      final previews = await offlineStore.latestMessagePreviews();
+      expect(previews['pinned:assistant']?['body'], '普通回复');
     },
   );
 
@@ -2421,6 +2510,62 @@ class _BlockedRelayReceiptApi extends _FreshPairedRelayApi {
   Future<MobileEnvelope<Map<String, Object?>>> relayTaskStatus(String taskId, {String? baseUrl, String? expectedConnectionBase}) async =>
       MobileEnvelope(success: true, message: '',
           data: {'task': {'task_id': taskId, 'status': 'blocked'}}, raw: {});
+}
+
+class _CanonicalRelayApprovalApi extends _FreshPairedRelayApi {
+  _CanonicalRelayApprovalApi(super.store, {this.lostResponse = false});
+  final bool lostResponse;
+  bool approved = false, wrongRun = false;
+  int workspaceWrites = 0;
+  String originalRequestId = '';
+  final readKeys = <String>[];
+  final polledIds = <String>[];
+
+  Map<String, Object?> _task({bool completed = false}) => {
+    'task_id': approved ? 'relay_original' : 'run_original',
+    'agent_run_id': wrongRun ? 'run_other' : 'run_original',
+    'canonical': true,
+    'client_request_id': originalRequestId,
+    'relay_id': 'fresh-relay',
+    'kind': 'trae.invoke',
+    'status': completed ? 'completed' : approved ? 'queued' : 'waiting_approval',
+    if (!approved) 'approval': {'run_id': 'run_original', 'grant': 'synthetic-snapshot-grant'},
+    'result': completed ? {'reply': '原加密任务完成'} : <String, Object?>{},
+  };
+
+  @override
+  Future<MobileEnvelope<Map<String, Object?>>> relayCreateTask({required String relayId,
+      required String kind, required Map<String, Object?> payload, String clientRequestId = '',
+      String? baseUrl, String? expectedConnectionBase}) async {
+    createdRelayTasks++;
+    originalRequestId = clientRequestId;
+    if (lostResponse) throw const SocketException('accepted canonical run; response lost');
+    return MobileEnvelope(success: true, message: '', raw: {}, data: {'task': _task()});
+  }
+
+  @override
+  Future<MobileEnvelope<Map<String, Object?>>> relayTaskByRequest({required String relayId,
+      required String clientRequestId, required String baseUrl,
+      required String expectedConnectionBase}) async {
+    readKeys.add(clientRequestId);
+    return MobileEnvelope(success: true, message: '', raw: {}, data: {'task': _task()});
+  }
+
+  @override
+  Future<MobileEnvelope<Map<String, Object?>>> relayTaskStatus(String taskId,
+      {String? baseUrl, String? expectedConnectionBase}) async {
+    polledIds.add(taskId);
+    return MobileEnvelope(success: true, message: '', raw: {},
+        data: {'task': _task(completed: taskId == 'relay_original')});
+  }
+
+  @override
+  Future<Map<String, Object?>> workspaceRequest(String path, {
+      String method = 'GET', Map<String, String> query = const {}, Map<String, Object?>? body,
+      required int expectedGeneration, required String expectedBase, String activeModId = ''}) async {
+    if (method != 'GET') workspaceWrites++;
+    return {'success': true};
+  }
 }
 
 class _LostRelayCreationApi extends _FreshPairedRelayApi {

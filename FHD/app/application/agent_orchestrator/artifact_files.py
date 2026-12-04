@@ -26,6 +26,8 @@ from app.utils.path_io.path_utils import get_app_data_dir
 
 RUN_FILE_MIME_TYPES = {
     ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
     ".json": "application/json",
     ".txt": "text/plain",
     ".xls": "application/vnd.ms-excel",
@@ -37,18 +39,18 @@ RUN_FILE_MIME_TYPES = {
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
-_OWNER_BOUND_TYPES = {".pdf", ".docx", ".pptx", ".png", ".json", ".txt"}
+_OWNER_BOUND_TYPES = {".pdf", ".docx", ".pptx", ".png", ".jpg", ".jpeg", ".json", ".txt"}
 
 
 def _verify_bound_content(content: bytes, suffix: str) -> None:
     if suffix in {".pdf", ".docx", ".pptx"}:
         _verify_office_content(content, suffix)
-    elif suffix == ".png":
+    elif suffix in {".png", ".jpg", ".jpeg"}:
         from PIL import Image
 
         with Image.open(io.BytesIO(content)) as image:
-            if image.format != "PNG":
-                raise ValueError("browser screenshot format does not match suffix")
+            if image.format != ("PNG" if suffix == ".png" else "JPEG"):
+                raise ValueError("image artifact format does not match suffix")
             image.verify()
     elif suffix == ".json":
         json.loads(content.decode("utf-8"))
@@ -349,3 +351,87 @@ def compare_run_file_table(rows: Any, content: bytes, suffix: str) -> dict[str, 
         "input_rows_sha256": canonical_hash(rows),
         "row_count": len(rows),
     }
+
+
+def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]:
+    """Resolve recursive manifest references against their original verified run."""
+    from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    def _mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    files = {
+        (item["run_id"], item["artifact_id"]): {
+            "run_id": item["run_id"],
+            "artifact_id": item["artifact_id"],
+            "sha256": item["metadata"]["sha256"],
+            "name": item.get("name", ""),
+            "uri": item.get("uri", ""),
+        }
+        for item in verified_receipt_artifacts(rows)
+    }
+    for row in rows:
+        for source in _mapping(_mapping(row.get("receipt")).get("result_manifest")).get(
+            "sources", []
+        ):
+            original = snapshots.get(source["run_id"])
+            for reference in source.get("artifacts", []):
+                artifact = (
+                    next(
+                        (
+                            item.to_dict()
+                            for item in original.artifacts
+                            if item.artifact_id == reference["artifact_id"]
+                        ),
+                        None,
+                    )
+                    if original is not None
+                    else None
+                )
+                if (
+                    artifact is None
+                    or original is None
+                    or source.get("verification_status") != "verified"
+                    or source.get("version") != original.updated_at
+                    or reference["run_id"] != original.run_id
+                    or reference["uri"] != artifact.get("uri")
+                    or reference["sha256"] != _mapping(artifact.get("metadata")).get("sha256")
+                ):
+                    raise XiaoxBindingError("delivery_changed", "后代交付文件缺少匹配的独立证明")
+                try:
+                    read_verified_run_file(original.run_id, artifact)
+                except (OSError, ValueError) as exc:
+                    raise XiaoxBindingError("delivery_changed", "后代交付文件内容已变化") from exc
+                item = {**reference, "name": artifact["name"]}
+                key = (original.run_id, artifact["artifact_id"])
+                if key in files and files[key] != item:
+                    raise XiaoxBindingError("delivery_changed", "交付文件版本发生冲突")
+                files[key] = item
+    # child_results descendants are walked into snapshots for independent
+    # reread, but they are not themselves parent call receipts. Include their
+    # already-verified file artifacts so deep proven files stay in the manifest.
+    for observed in snapshots.values():
+        for artifact in getattr(observed, "artifacts", None) or []:
+            item = artifact.to_dict() if hasattr(artifact, "to_dict") else artifact
+            if not isinstance(item, dict):
+                continue
+            metadata = _mapping(item.get("metadata"))
+            key = (observed.run_id, item.get("artifact_id"))
+            listed = {
+                "run_id": observed.run_id,
+                "artifact_id": item.get("artifact_id"),
+                "sha256": metadata.get("sha256"),
+                "name": item.get("name", ""),
+                "uri": item.get("uri", ""),
+            }
+            if key in files:
+                continue
+            if item.get("artifact_type") not in {"file", "office_document"}:
+                continue
+            try:
+                read_verified_run_file(observed.run_id, item)
+            except (OSError, ValueError) as exc:
+                raise XiaoxBindingError("delivery_changed", "后代交付文件内容已变化") from exc
+            files[key] = listed
+    return [files[key] for key in sorted(files)]

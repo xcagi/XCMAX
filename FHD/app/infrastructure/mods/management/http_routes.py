@@ -39,6 +39,28 @@ class ModHttpRoutes:
     def __init__(self, ports: HttpPorts) -> None:
         self._ports = ports
 
+    def _employee_pack_roots(self, mod_manager: MountRuntime) -> list[str]:
+        """主 mods 的 ``_employees`` + 管理端专用员工根（仅非企业平面）。"""
+        roots = [os.path.join(mod_manager.mods_root, "_employees")]
+        try:
+            from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+            admin_root = admin_employee_pack_root(mod_manager.mods_root)
+            if admin_root is not None:
+                resolved = str(admin_root)
+                if os.path.abspath(resolved) not in {os.path.abspath(r) for r in roots}:
+                    roots.append(resolved)
+        except RECOVERABLE_ERRORS:
+            self._ports.logger.debug("admin employee root unavailable", exc_info=True)
+        return roots
+
+    def _find_pack_path(self, mod_manager: MountRuntime, pack_id: str) -> str | None:
+        for emp_root in self._employee_pack_roots(mod_manager):
+            candidate = os.path.join(emp_root, pack_id)
+            if os.path.isfile(os.path.join(candidate, "manifest.json")):
+                return candidate
+        return None
+
     def register_employee(
         self, app: FastAPI, mod_manager: MountRuntime | None, pack_id: str, *, force: bool = False
     ) -> bool:
@@ -50,7 +72,9 @@ class ModHttpRoutes:
             mod_manager = self._ports.manager()
         if not force and pid in self._ports.registered_employees:
             return True
-        pack_path = os.path.join(mod_manager.mods_root, "_employees", pid)
+        pack_path = self._find_pack_path(mod_manager, pid)
+        if pack_path is None:
+            return False
         mf = os.path.join(pack_path, "manifest.json")
         if not os.path.isfile(mf):
             return False
@@ -96,33 +120,35 @@ class ModHttpRoutes:
         """为 ``mods/_employees/<pack_id>/`` 中带 ``backend.entry`` 的 employee_pack 挂载 FastAPI 路由。
 
         扫描目录不经过 ``scan_mods``（其忽略 ``_`` 前缀），故在此单独注册。
+        管理端专用员工根仅在非企业平面纳入扫描。
         """
         if mod_manager is None:
             mod_manager = self._ports.manager()
         if self._ports.disabled():
             return
-        root = mod_manager.mods_root
-        emp_root = os.path.join(root, "_employees")
-        if not os.path.isdir(emp_root):
-            return
-        for name in sorted(os.listdir(emp_root)):
-            pack_path = os.path.join(emp_root, name)
-            if not os.path.isdir(pack_path):
+        seen: set[str] = set()
+        for emp_root in self._employee_pack_roots(mod_manager):
+            if not os.path.isdir(emp_root):
                 continue
-            mf = os.path.join(pack_path, "manifest.json")
-            if not os.path.isfile(mf):
-                continue
-            try:
-                with open(mf, encoding="utf-8") as f:
-                    data = json.load(f)
-            except (OSError, json.JSONDecodeError):
-                continue
-            if normalize_artifact(data) != ARTIFACT_EMPLOYEE_PACK:
-                continue
-            pack_id = str(data.get("id") or name).strip()
-            if not pack_id:
-                continue
-            self._ports.register_employee(app, mod_manager, pack_id)
+            for name in sorted(os.listdir(emp_root)):
+                pack_path = os.path.join(emp_root, name)
+                if not os.path.isdir(pack_path):
+                    continue
+                mf = os.path.join(pack_path, "manifest.json")
+                if not os.path.isfile(mf):
+                    continue
+                try:
+                    with open(mf, encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if normalize_artifact(data) != ARTIFACT_EMPLOYEE_PACK:
+                    continue
+                pack_id = str(data.get("id") or name).strip()
+                if not pack_id or pack_id in seen:
+                    continue
+                seen.add(pack_id)
+                self._ports.register_employee(app, mod_manager, pack_id)
 
     def resolve_metadata(self, mod_manager: MountRuntime, mod_id: str) -> ModMetadata | None:
         """为 HTTP 挂载解析 Mod 元数据；Registry 未登记时从磁盘 manifest 补全。"""

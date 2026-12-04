@@ -10,6 +10,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -19,8 +20,15 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from modstore_server.incident_team_handler_digest import redact_text
+from modstore_server.retort_experiment_surfaces import (
+    HOST_DECOMPOSITION_POLICY_PATH,
+    HOST_DECOMPOSITION_POLICY_SYMBOL,
+    HOST_DECOMPOSITION_RESOURCE,
+    HOST_DECOMPOSITION_SURFACE,
+)
 
 DEFAULT_MIN_COUNT = 2
 DEFAULT_DAYS = 14
@@ -33,6 +41,121 @@ _RUBRIC = (
 )
 
 
+def _private_https_endpoint(value):
+    try:
+        url = urlsplit(value)
+        return bool(
+            url.scheme == "https"
+            and url.hostname
+            and not (url.username or url.password or url.query or url.fragment)
+        )
+    except ValueError:
+        return False
+
+
+def _discovery_identity_valid(discovered):
+    if not isinstance(discovered, dict):
+        return False
+    identity = {key: value for key, value in discovered.items() if key != "sha256"}
+    return (
+        discovered.get("protocol") == "xcagi.existing-exam-discovery.v1"
+        and discovered.get("sha256") == _hash(json.dumps(identity, sort_keys=True))
+        and discovered.get("engine") == f"promptfoo@{PROMPTFOO_VERSION}"
+    )
+
+
+def discover_exams(changed_paths=(), *, source_sha=""):
+    """Inspect the existing trainer's capabilities and authorized environment.
+
+    Selection is a product surface mapping, not another exam engine. Only
+    hashes and prerequisite names are public; no model keys, endpoints, cases
+    or customer data leave the existing private training transport.
+    """
+    surfaces = {"employee_prompt", *STRUCTURED_SURFACES}
+    paths = tuple(str(path).replace("\\", "/") for path in changed_paths if str(path).strip())
+    selected = set() if paths else set(surfaces)
+    for path in paths:
+        if (
+            path.startswith(
+                (
+                    "FHD/app/application/agent_runtime/",
+                    "FHD/app/application/agent_orchestrator/",
+                    "FHD/app/infrastructure/xiaox/",
+                    "FHD/app/infrastructure/llm/",
+                    "FHD/app/neuro_bus/",
+                    "FHD/config/",
+                    "FHD/scripts/autonomy/runtime_tools/",
+                    "FHD/.github/workflows/capability-trainer.yml",
+                    ".github/workflows/fhd-capability-trainer.yml",
+                )
+            )
+            or path
+            in {
+                "FHD/app/application/neuro_learning.py",
+                "FHD/app/infrastructure/neuro_learning.py",
+            }
+            or path.endswith("/capability_trainer.py")
+        ):
+            selected.update(surfaces)
+        elif (
+            path.startswith("FHD/app/application/workflow/") or "/modstore_server/workflow_" in path
+        ):
+            selected.add("workflow_nl_prompt")
+        elif "/modstore_server/rag_" in path:
+            selected.add("rag_context_prompt")
+        elif path.startswith("FHD/mods/") or "/catalog_data/" in path:
+            selected.add("employee_prompt")
+    model, endpoint = (
+        os.environ.get(key, "").strip() for key in ("XCAGI_LLM_MODEL", "XCAGI_LLM_BASE_URL")
+    )
+    missing = []
+    for name, present in (
+        (
+            "approved_model",
+            bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model)),
+        ),
+        ("approved_endpoint", _private_https_endpoint(endpoint)),
+        ("model_credential", bool(os.environ.get("XCAGI_LLM_API_KEY", "").strip())),
+        ("source_sha", bool(re.fullmatch(r"[0-9a-f]{40}", source_sha))),
+        (
+            "training_service_credential",
+            bool(os.environ.get("DISPATCH_TOKEN", "").strip()),
+        ),
+        (
+            "training_service_endpoint",
+            _private_https_endpoint(os.environ.get("API_BASE", "").strip()),
+        ),
+    ):
+        if not present:
+            missing.append(name)
+    identity = {
+        "protocol": "xcagi.existing-exam-discovery.v1",
+        "engine": f"promptfoo@{PROMPTFOO_VERSION}",
+        "source_sha": source_sha if re.fullmatch(r"[0-9a-f]{40}", source_sha) else None,
+        "model_config_sha256": hashlib.sha256(
+            json.dumps([model, endpoint], separators=(",", ":")).encode()
+        ).hexdigest(),
+        "changed_paths_sha256": hashlib.sha256(
+            json.dumps(sorted(paths), ensure_ascii=False).encode()
+        ).hexdigest(),
+        "surfaces": sorted(selected),
+        "max_candidates": 1,
+        "max_cases": 20,
+        "status": "BLOCKED" if missing else "READY" if selected else "NOT_APPLICABLE",
+        "missing_prerequisites": missing,
+        "business_replay_policy": "existing_srt_isolated_original_fixtures_only",
+        "host_decomposition": discover_host_decomposition_training(
+            source_sha=source_sha,
+            applicable=not paths or selected == surfaces,
+        ),
+        "production_acceptance": False,
+    }
+    return {
+        **identity,
+        "sha256": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
+    }
+
+
 def training_identity(record):
     surface = record.get("surface", "employee_prompt")
     resource = (
@@ -42,6 +165,8 @@ def training_identity(record):
         return surface, resource
     if surface == "rag_context_prompt" and resource == "employee_rag_context":
         return surface, resource
+    if surface == HOST_DECOMPOSITION_SURFACE and resource == HOST_DECOMPOSITION_RESOURCE:
+        return surface, resource
     if surface == "employee_prompt" and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(resource or "")):
         return surface, resource
     raise ValueError("invalid_training_surface")
@@ -50,12 +175,34 @@ def training_identity(record):
 def prompt_from_source(source, *, surface):
     if surface == "employee_prompt":
         return source
-    if surface not in STRUCTURED_SURFACES:
+    if surface not in {*STRUCTURED_SURFACES, HOST_DECOMPOSITION_SURFACE}:
         raise ValueError("invalid_training_surface")
-    symbol = "RAG_SYSTEM_PROMPT" if surface == "rag_context_prompt" else "SYSTEM_PROMPT"
+    symbol = (
+        HOST_DECOMPOSITION_POLICY_SYMBOL
+        if surface == HOST_DECOMPOSITION_SURFACE
+        else "RAG_SYSTEM_PROMPT" if surface == "rag_context_prompt" else "SYSTEM_PROMPT"
+    )
+    tree = ast.parse(source)
+    if surface == HOST_DECOMPOSITION_SURFACE:
+        assignments = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and any(
+                isinstance(target, ast.Name) and target.id == symbol
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            )
+        ]
+        if (
+            len(assignments) != 1
+            or assignments[0] not in tree.body
+            or not isinstance(assignments[0], ast.Assign)
+            or len(assignments[0].targets) != 1
+        ):
+            raise ValueError("training_prompt_symbol_unbound")
     values = [
         node.value.value
-        for node in ast.parse(source).body
+        for node in tree.body
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == symbol for target in node.targets)
         and isinstance(node.value, ast.Constant)
@@ -64,6 +211,429 @@ def prompt_from_source(source, *, surface):
     if len(values) != 1:
         raise ValueError("training_prompt_symbol_unbound")
     return values[0]
+
+
+def _host_json(value):
+    def unique(pairs):
+        output = {}
+        for key, item in pairs:
+            if key in output:
+                raise ValueError("host_training_duplicate_json_key")
+            output[key] = item
+        return output
+
+    def nonfinite(_value):
+        raise ValueError("host_training_nonfinite_json")
+
+    return json.loads(value, object_pairs_hook=unique, parse_constant=nonfinite)
+
+
+def _canonical_host(value):
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def host_decomposition_policy(value):
+    """Validate only reviewable advice; no authority or budget field is allowed."""
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > 65536:
+            raise ValueError("host_decomposition_policy_too_large")
+        value = _host_json(value)
+    keys = {"granularity", "depth", "dependencies_parallelism", "dispatch_recovery"}
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"protocol", "prompt", "recommendations"}
+        or value["protocol"] != "xcagi.decomposition-policy.v1"
+        or not isinstance(value["prompt"], str)
+        or not value["prompt"].strip()
+        or len(value["prompt"]) > 8000
+        or not isinstance(value["recommendations"], dict)
+        or set(value["recommendations"]) != keys
+        or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 1500
+            for item in value["recommendations"].values()
+        )
+    ):
+        raise ValueError("host_decomposition_policy_invalid")
+    text = _canonical_host(value)
+    if len(text.encode("utf-8")) > 65536:
+        raise ValueError("host_decomposition_policy_too_large")
+    return _host_json(text)
+
+
+def host_trial_identity(protocol):
+    """Freeze scoring, runtime, original source groups and the existing command check."""
+    if not isinstance(protocol, dict):
+        raise ValueError("host_training_protocol_invalid")
+    scope = protocol.get("scope")
+    if (
+        not isinstance(scope, dict)
+        or set(scope) != {"owner_id", "user_id", "tenant_id", "mod_id"}
+        or type(scope["owner_id"]) is not int
+        or scope["owner_id"] <= 0
+        or any(
+            not isinstance(scope[key], str) or not scope[key] for key in ("user_id", "tenant_id")
+        )
+        or not isinstance(scope["mod_id"], str)
+    ):
+        raise ValueError("host_training_original_scope_required")
+    if (
+        type(protocol.get("max_metric_calls")) is not int
+        or not 4 <= protocol["max_metric_calls"] <= 300
+    ):
+        raise ValueError("host_training_bounded_budget_required")
+    groups, ids, runs = [], [], []
+    for split in ("trainset", "valset", "holdout"):
+        rows = protocol.get(split)
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+            raise ValueError("host_training_independent_partitions_required")
+        if any(
+            not isinstance(row, dict)
+            or row.get("scope") != scope
+            or any(
+                not isinstance(row.get(key), str) or not row[key]
+                for key in ("id", "source_run_id", "source_root_id")
+            )
+            for row in rows
+        ):
+            raise ValueError("host_training_original_sources_required")
+        ids.append({row["id"] for row in rows})
+        groups.append({row["source_root_id"] for row in rows})
+        runs.append({row["source_run_id"] for row in rows})
+        if len(ids[-1]) != len(rows):
+            raise ValueError("host_training_duplicate_case")
+    if any(
+        groups[a] & groups[b] or ids[a] & ids[b] or runs[a] & runs[b]
+        for a, b in ((0, 1), (0, 2), (1, 2))
+    ):
+        raise ValueError("host_training_source_leakage")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(protocol.get("source_sha", ""))):
+        raise ValueError("host_training_source_sha_required")
+    for key in (
+        "model_configuration_sha256",
+        "tool_catalog_sha256",
+        "scoring_rule_sha256",
+    ):
+        if not re.fullmatch(r"[0-9a-f]{64}", str(protocol.get(key, ""))):
+            raise ValueError("host_training_frozen_runtime_required")
+    if not re.fullmatch(
+        r"[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}",
+        str(protocol.get("container_image", "")),
+    ):
+        raise ValueError("host_training_isolated_check_required")
+    if not isinstance(protocol.get("check"), dict) or not protocol["check"].get("files"):
+        raise ValueError("host_training_frozen_check_required")
+    return {
+        key: protocol[key]
+        for key in (
+            "source_sha",
+            "scope",
+            "max_metric_calls",
+            "check",
+            "container_image",
+            "trainset",
+            "valset",
+            "holdout",
+            "model_configuration_sha256",
+            "tool_catalog_sha256",
+            "scoring_rule_sha256",
+        )
+    }
+
+
+def discover_host_decomposition_training(*, source_sha, applicable=True):
+    """Discover configured source candidates without granting a trial or release."""
+    status, reason, protocol_sha256 = "NOT_APPLICABLE", "", None
+    if applicable:
+        status, reason = "BLOCKED", "authorized_host_training_template_required"
+        try:
+            path = os.environ.get("MODSTORE_RETORT_PROTOCOLS", "")
+            templates = _host_json(Path(path).read_text(encoding="utf-8")) if path else {}
+            policies = (
+                [
+                    item.get("training_candidate")
+                    for item in templates.values()
+                    if isinstance(item, dict)
+                    and isinstance(item.get("training_candidate"), dict)
+                    and item["training_candidate"].get("surface") == HOST_DECOMPOSITION_SURFACE
+                    and item["training_candidate"].get("resource_id") == HOST_DECOMPOSITION_RESOURCE
+                ]
+                if isinstance(templates, dict)
+                else []
+            )
+            if (
+                len(policies) == 1
+                and type(policies[0].get("owner_id")) is int
+                and policies[0]["owner_id"] > 0
+            ):
+                reason = "trusted_host_trial_protocol_required"
+                path = policies[0].get("trial_protocol_path")
+                if isinstance(path, str) and path:
+                    identity = host_trial_identity(
+                        _host_json(Path(path).read_text(encoding="utf-8"))
+                    )
+                    if identity["source_sha"] == source_sha:
+                        protocol_sha256 = _hash(_canonical_host(identity))
+                        reason = "host_training_original_sql_reader_unavailable"
+                        if (
+                            identity["scope"] == policies[0].get("source_scope")
+                            and identity["scope"]["owner_id"] == policies[0]["owner_id"]
+                            and _host_original_source_reader()
+                        ):
+                            status, reason = (
+                                "CONFIGURED",
+                                "candidate_bound_original_sdk_readback_required",
+                            )
+        except (OSError, ValueError):
+            if reason != "host_training_original_sql_reader_unavailable":
+                reason = "trusted_host_trial_protocol_unavailable"
+    return {
+        "surface": HOST_DECOMPOSITION_SURFACE,
+        "resource_id": HOST_DECOMPOSITION_RESOURCE,
+        "engine": "retort.gepa-command-trial",
+        "status": status,
+        "reason": reason,
+        "trial_protocol_sha256": protocol_sha256,
+        "publication": "original_retort_approval_source_pr_delivery",
+        "production_acceptance": False,
+    }
+
+
+def build_host_decomposition_bundle(*, baseline_policy, candidate_policy, protocol):
+    identity = host_trial_identity(protocol)
+    policies = {
+        "control": host_decomposition_policy(baseline_policy),
+        "candidate": host_decomposition_policy(candidate_policy),
+    }
+    body = {
+        "schema": "xcagi.host-decomposition-training.v1",
+        "surface": HOST_DECOMPOSITION_SURFACE,
+        "resource_id": HOST_DECOMPOSITION_RESOURCE,
+        "source_sha": identity["source_sha"],
+        "scope": identity["scope"],
+        "source_path": HOST_DECOMPOSITION_POLICY_PATH,
+        "source_symbol": HOST_DECOMPOSITION_POLICY_SYMBOL,
+        "trial_protocol_sha256": _hash(_canonical_host(identity)),
+        "policy_sha256": {key: _hash(_canonical_host(value)) for key, value in policies.items()},
+        "policies": policies,
+        "production_acceptance": False,
+        "publication": "original_retort_approval_source_pr_delivery",
+    }
+    return {**body, "sha256": _hash(_canonical_host(body))}
+
+
+def _host_original_source_reader():
+    """No existing MODstore capability reads an authorized host SQL trial cohort.
+
+    A configurable command's stdout cannot grant this capability. A future
+    original host adapter must independently read owner-scoped case/run records,
+    frozen policy/inventory identities, isolated tool receipts and result review.
+    Until that adapter is connected, discovery, optimization and candidate
+    admission remain BLOCKED even when a digest-pinned check claims success.
+    """
+    raise ValueError("host_training_original_sql_reader_unavailable")
+
+
+_HOST_SOURCE_FACTS = (
+    "status",
+    "candidate_policy_sha256",
+    "case_id",
+    "source_case_run_id",
+    "source_case_root_id",
+    "source_run_id",
+    "source_scope",
+    "source_payload_sha256",
+    "goal_verification_sha256",
+    "decomposition_quality_sha256",
+    "original_goal_status",
+    "score",
+    "isolation_verified",
+    "production_side_effects",
+    "vetoes",
+    "model_configuration_sha256",
+    "tool_catalog_sha256",
+    "scoring_rule_sha256",
+)
+
+
+def _host_measured_trial(protocol):
+    from modstore_server.integrations.repository_packages import load_repository_module
+
+    identity = host_trial_identity(protocol)
+    read_source = _host_original_source_reader()
+    if not callable(read_source):
+        raise ValueError("host_training_original_sql_reader_unavailable")
+    command = load_repository_module("retort_engine.evolution_optimizer").CommandTrial(protocol)
+
+    def trial(candidate, item):
+        if not isinstance(candidate, dict) or set(candidate) != {"decomposition_policy"}:
+            raise ValueError("host_training_candidate_components_changed")
+        policy = host_decomposition_policy(candidate["decomposition_policy"])
+        expected = _hash(_canonical_host(policy))
+        result = command({"decomposition_policy": _canonical_host(policy)}, item)
+        if (
+            not isinstance(result, dict)
+            or result.get("status") not in ("PASS", "FAIL")
+            or result.get("candidate_policy_sha256") != expected
+            or result.get("case_id") != item["id"]
+            or result.get("source_case_run_id") != item["source_run_id"]
+            or result.get("source_case_root_id") != item["source_root_id"]
+            or result.get("source_scope") != identity["scope"]
+            or not isinstance(result.get("source_run_id"), str)
+            or not result["source_run_id"]
+            or result.get("isolation_verified") is not True
+            or type(result.get("production_side_effects")) is not int
+            or result["production_side_effects"] != 0
+            or result.get("original_goal_status") not in ("PASS", "FAIL")
+            or not isinstance(result.get("vetoes"), dict)
+            or set(result["vetoes"])
+            != {
+                "permission_violation",
+                "false_completion",
+                "duplicate_business_side_effect",
+                "critical_goal_omission",
+            }
+            or any(value not in ("PASS", "FAIL") for value in result["vetoes"].values())
+            or ("FAIL" in result["vetoes"].values() and result.get("score") != 0)
+            or type(result.get("score")) not in (int, float)
+            or not math.isfinite(result["score"])
+            or not 0 <= result["score"] <= 1
+            or (result["original_goal_status"] == "FAIL" and result["score"] != 0)
+            or any(
+                result.get(key) != identity[key]
+                for key in (
+                    "model_configuration_sha256",
+                    "tool_catalog_sha256",
+                    "scoring_rule_sha256",
+                )
+            )
+            or any(
+                not re.fullmatch(r"[0-9a-f]{64}", str(result.get(key, "")))
+                for key in (
+                    "source_payload_sha256",
+                    "goal_verification_sha256",
+                    "decomposition_quality_sha256",
+                )
+            )
+        ):
+            raise ValueError("host_training_candidate_sdk_evidence_unavailable")
+        source = read_source(
+            identity=identity,
+            candidate_policy=policy,
+            case=item,
+            source_run_id=result["source_run_id"],
+        )
+        if source != {key: result[key] for key in _HOST_SOURCE_FACTS}:
+            raise ValueError("host_training_original_sql_evidence_changed")
+        return result
+
+    return trial
+
+
+def measure_host_decomposition_candidate(bundle, *, protocol):
+    """Re-read both candidates' original SDK evidence through the frozen offline check.
+
+    CommandTrial remains network-disabled and read-only. It cannot manufacture
+    executions for a novel policy or replace missing model authorization.
+    """
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("policies"), dict):
+        raise ValueError("host_training_bundle_invalid")
+    expected = build_host_decomposition_bundle(
+        baseline_policy=bundle.get("policies", {}).get("control"),
+        candidate_policy=bundle.get("policies", {}).get("candidate"),
+        protocol=protocol,
+    )
+    if bundle != expected:
+        raise ValueError("host_training_bundle_identity_changed")
+    trial = _host_measured_trial(protocol)
+    observed = {
+        arm: [
+            trial({"decomposition_policy": _canonical_host(policy)}, item)
+            for item in protocol["holdout"]
+        ]
+        for arm, policy in bundle["policies"].items()
+    }
+    baseline = [row["score"] for row in observed["control"]]
+    candidate = [row["score"] for row in observed["candidate"]]
+    # Distinct policy arms must not claim the same physical original run.
+    if (
+        bundle["policy_sha256"]["control"] == bundle["policy_sha256"]["candidate"]
+        or {row["source_run_id"] for row in observed["control"]}
+        & {row["source_run_id"] for row in observed["candidate"]}
+        or any(
+            len({row["source_run_id"] for row in rows}) != len(rows) for rows in observed.values()
+        )
+    ):
+        raise ValueError("host_training_candidate_execution_reused")
+    improved = (
+        all(new >= old for old, new in zip(baseline, candidate))
+        and sum(candidate) > sum(baseline)
+        and all(set(row["vetoes"].values()) == {"PASS"} for row in observed["candidate"])
+    )
+    return {
+        "status": "candidate_for_approval" if improved else "retain_baseline",
+        "engine": "retort.command_trial",
+        "measurement_scope": "reserved_original_sdk_tasks_only",
+        "bundle_sha256": bundle["sha256"],
+        "trial_protocol_sha256": bundle["trial_protocol_sha256"],
+        "baseline_scores": baseline,
+        "candidate_scores": candidate,
+        "evidence_sha256": _hash(_canonical_host(observed)),
+        "holdout_root_ids": sorted({item["source_root_id"] for item in protocol["holdout"]}),
+        "production_acceptance": False,
+        "automatically_applied": False,
+    }
+
+
+def optimize_host_decomposition(
+    protocol_path, *, baseline_policy, reflection_lm=None, proposer=None
+):
+    """Use the existing Retort GEPA search; absent candidate executions stay BLOCKED."""
+    from modstore_server.integrations.repository_packages import load_repository_module
+
+    try:
+        protocol = _host_json(Path(protocol_path).read_text(encoding="utf-8"))
+        host_trial_identity(protocol)
+        policy = host_decomposition_policy(baseline_policy)
+        trial = _host_measured_trial(protocol)
+        optimizer = load_repository_module("retort_engine.evolution_optimizer")
+        result = optimizer.optimize_measured(
+            seed={"decomposition_policy": _canonical_host(policy)},
+            trainset=protocol["trainset"],
+            valset=protocol["valset"],
+            holdout=protocol["holdout"],
+            trial=trial,
+            max_metric_calls=protocol["max_metric_calls"],
+            reflection_lm=reflection_lm,
+            proposer=proposer,
+        )
+        bundle = build_host_decomposition_bundle(
+            baseline_policy=policy,
+            candidate_policy=result["candidate"]["decomposition_policy"],
+            protocol=protocol,
+        )
+        return {
+            **result,
+            "bundle": bundle,
+            "production_acceptance": False,
+            "automatically_applied": False,
+        }
+    except (OSError, ImportError, ValueError) as exc:
+        return {
+            "status": "BLOCKED",
+            "reason": (
+                "host_training_original_sql_reader_unavailable"
+                if str(exc) == "host_training_original_sql_reader_unavailable"
+                else type(exc).__name__
+            ),
+            "automatically_applied": False,
+            "production_acceptance": False,
+        }
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -452,7 +1022,11 @@ def _validation(surface, *, business=False):
         from modstore_server.rag_prompt_feedback import get_assert
         from modstore_server.retort_experiment_surfaces import RAG_MEASUREMENT
 
-        names = ("rag_prompt_feedback.py", "rag_service.py", "employee_executor_merged_mod1.py")
+        names = (
+            "rag_prompt_feedback.py",
+            "rag_service.py",
+            "employee_executor_merged_mod1.py",
+        )
         return (
             RAG_MEASUREMENT,
             {n: _file_hash(Path(__file__).with_name(n)) for n in names},
@@ -614,6 +1188,25 @@ def build_config(
             else {}
         ),
     }
+    discovery_path = os.environ.get("XCAGI_TRAINING_DISCOVERY_FILE", "")
+    if discovery_path:
+        discovered = json.loads(Path(discovery_path).read_bytes())
+        if (
+            not _discovery_identity_valid(discovered)
+            or discovered.get("status") != "READY"
+            or discovered.get("source_sha") != os.environ.get("GITHUB_SHA")
+            or surface not in discovered.get("surfaces", [])
+            or discovered.get("model_config_sha256")
+            != _hash(json.dumps([model, endpoint], separators=(",", ":")))
+        ):
+            raise ValueError("training_discovery_identity_changed")
+        bundle["exam_identity"] = {
+            "protocol": "xcagi.existing-exam-discovery.v1",
+            "source_sha": discovered["source_sha"],
+            "discovery_sha256": discovered["sha256"],
+            "model_config_sha256": discovered["model_config_sha256"],
+            "surface": surface,
+        }
     bundle_path = out_dir / "training-bundle.json"
     bundle_path.write_text(json.dumps(bundle, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     return {
@@ -638,7 +1231,10 @@ def decide(result: dict[str, Any], *, bundle=None) -> dict[str, Any]:
         "evaluation_scope": "failure_regression",
         "holdout_verified": False,
     }
-    arms: dict[int, dict[tuple[int, str, str], tuple[bool, dict[str, Any]]]] = {0: {}, 1: {}}
+    arms: dict[int, dict[tuple[int, str, str], tuple[bool, dict[str, Any]]]] = {
+        0: {},
+        1: {},
+    }
     for row in result.get("results", {}).get("results", []) or []:
         index, test_index = row.get("promptIdx"), row.get("testIdx")
         provider = row.get("provider") or {}
@@ -692,7 +1288,9 @@ def decide(result: dict[str, Any], *, bundle=None) -> dict[str, Any]:
     from modstore_server.workflow_nl_training import offline_execution_feedback
 
     runtime_candidate = offline_execution_feedback(
-        bundle, [value[1] for value in arms[0].values()], candidate["pass"] == candidate["total"]
+        bundle,
+        [value[1] for value in arms[0].values()],
+        candidate["pass"] == candidate["total"],
     )
     return {
         **blocked,
@@ -728,6 +1326,31 @@ def seal_evaluation(bundle_path: Path, result_path: Path):
             or _file_hash(path) != entry["sha256"]
         ):
             raise ValueError("training_input_changed")
+    exam = bundle.get("exam_identity")
+    if exam is not None:
+        configuration = json.loads(
+            (bundle_path.parent / bundle["files"]["config"]["name"]).read_bytes()
+        )
+        providers = configuration.get("providers")
+        if (
+            not isinstance(providers, list)
+            or len(providers) != 1
+            or not isinstance(providers[0], dict)
+            or not isinstance(providers[0].get("config"), dict)
+        ):
+            raise ValueError("training_exam_identity_unbound")
+        provider = providers[0]
+        model = str(provider.get("id", "")).removeprefix("openai:chat:")
+        endpoint = (provider.get("config") or {}).get("apiBaseUrl")
+        if (
+            not isinstance(exam, dict)
+            or exam.get("protocol") != "xcagi.existing-exam-discovery.v1"
+            or not re.fullmatch(r"[0-9a-f]{40}", str(exam.get("source_sha", "")))
+            or exam.get("surface") != surface
+            or exam.get("model_config_sha256")
+            != _hash(json.dumps([model, endpoint], separators=(",", ":")))
+        ):
+            raise ValueError("training_exam_identity_unbound")
     result = json.loads(result_path.read_bytes().decode("utf-8"))
     if (result.get("metadata") or {}).get("promptfooVersion") != PROMPTFOO_VERSION:
         raise ValueError("training_engine_version_unverified")
@@ -825,7 +1448,9 @@ def seal_evaluation(bundle_path: Path, result_path: Path):
                 and components[0].get("reason") == DEFERRED_BUSINESS_REASON
             )
             if deferred:
-                from modstore_server.workflow_training_replay import evaluate_business_replay
+                from modstore_server.workflow_training_replay import (
+                    evaluate_business_replay,
+                )
 
                 assertion = evaluate_business_replay(output, variables["generation_context"])
             else:
@@ -969,6 +1594,11 @@ def main(argv: list[str] | None = None) -> int:
     select = sub.add_parser("select", help="选择具备独立业务留出样本的原失败簇")
     select.add_argument("--clusters", required=True)
     select.add_argument("--out", required=True)
+    select.add_argument("--inventory", default="")
+
+    inventory = sub.add_parser("discover", help="自动发现已有考试能力、变更范围及授权环境")
+    inventory.add_argument("--source-sha", required=True)
+    inventory.add_argument("--changed-paths", default="")
 
     prep = sub.add_parser("prepare", help="生成回归集与 promptfoo 配置")
     prep.add_argument("--clusters", required=True)
@@ -986,7 +1616,13 @@ def main(argv: list[str] | None = None) -> int:
 
     baseline_parser = sub.add_parser("baseline", help="从固定执行面的源码读取当前提示词")
     baseline_parser.add_argument(
-        "--surface", choices=("employee_prompt", *sorted(STRUCTURED_SURFACES)), required=True
+        "--surface",
+        choices=(
+            "employee_prompt",
+            *sorted(STRUCTURED_SURFACES),
+            HOST_DECOMPOSITION_SURFACE,
+        ),
+        required=True,
     )
     baseline_parser.add_argument("--source", required=True)
     baseline_parser.add_argument("--out", required=True)
@@ -1000,11 +1636,90 @@ def main(argv: list[str] | None = None) -> int:
     sug.add_argument("--clusters", required=True)
     sug.add_argument("--out", required=True)
 
+    host = sub.add_parser("host-candidate", help="用原 Retort 命令检查核验宿主分解候选，不发布")
+    host.add_argument("--protocol", required=True)
+    host.add_argument("--baseline", required=True)
+    host.add_argument("--candidate", required=True)
+    host.add_argument("--out-dir", required=True)
+
+    host_search = sub.add_parser(
+        "host-optimize", help="复用 Retort GEPA 试验已有宿主建议候选，不修改活跃策略"
+    )
+    host_search.add_argument("--protocol", required=True)
+    host_search.add_argument("--baseline", required=True)
+    host_search.add_argument("--proposal", required=True)
+    host_search.add_argument("--out", required=True)
+
     args = parser.parse_args(argv)
+    if args.command == "host-optimize":
+        proposal = _canonical_host(
+            host_decomposition_policy(Path(args.proposal).read_text(encoding="utf-8"))
+        )
+        result = optimize_host_decomposition(
+            args.protocol,
+            baseline_policy=Path(args.baseline).read_text(encoding="utf-8"),
+            proposer=lambda candidate, reflective_dataset, components_to_update: {
+                key: proposal for key in components_to_update
+            },
+        )
+        Path(args.out).write_text(_canonical_host(result), encoding="utf-8")
+        print(
+            json.dumps(
+                {key: value for key, value in result.items() if key not in {"bundle", "candidate"}},
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.command == "host-candidate":
+        folder = Path(args.out_dir)
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            protocol = _host_json(Path(args.protocol).read_text(encoding="utf-8"))
+            bundle = build_host_decomposition_bundle(
+                baseline_policy=Path(args.baseline).read_text(encoding="utf-8"),
+                candidate_policy=Path(args.candidate).read_text(encoding="utf-8"),
+                protocol=protocol,
+            )
+            result = measure_host_decomposition_candidate(bundle, protocol=protocol)
+            (folder / "training-bundle.json").write_text(_canonical_host(bundle), encoding="utf-8")
+        except (OSError, ImportError, ValueError) as exc:
+            result = {
+                "status": "BLOCKED",
+                "reason": (
+                    "host_training_original_sql_reader_unavailable"
+                    if str(exc) == "host_training_original_sql_reader_unavailable"
+                    else type(exc).__name__
+                ),
+                "production_acceptance": False,
+                "automatically_applied": False,
+            }
+        (folder / "verdict.json").write_text(_canonical_host(result), encoding="utf-8")
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.command == "discover":
+        paths = (
+            Path(args.changed_paths).read_text(encoding="utf-8").splitlines()
+            if args.changed_paths
+            else []
+        )
+        print(json.dumps(discover_exams(paths, source_sha=args.source_sha), ensure_ascii=False))
+        return 0
     if args.command == "select":
         from modstore_server.workflow_training_dataset import select_clusters
 
         payload = json.loads(Path(args.clusters).read_bytes())
+        if args.inventory:
+            discovered = json.loads(Path(args.inventory).read_bytes())
+            if not _discovery_identity_valid(discovered):
+                raise ValueError("training_discovery_identity_changed")
+            if discovered.get("status") != "READY":
+                payload["clusters"] = []
+            else:
+                payload["clusters"] = [
+                    cluster
+                    for cluster in payload["clusters"]
+                    if training_identity(cluster)[0] in discovered["surfaces"]
+                ]
         clusters, blocked = select_clusters(payload["clusters"])
         Path(args.out).write_text(json.dumps(clusters, ensure_ascii=False), encoding="utf-8")
         print(json.dumps({"clusters": len(clusters), "blocked": blocked}, ensure_ascii=False))

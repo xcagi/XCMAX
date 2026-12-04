@@ -95,7 +95,9 @@ def unchanged_receipt_observation(previous, current) -> dict | None:
     return copy.deepcopy(report) if valid else None
 
 
-def preserve_verification_receipts(run: AgentRun, previous: AgentRun) -> None:
+def preserve_verification_receipts(
+    run: AgentRun, previous: AgentRun, *, submitted_approval: object
+) -> None:
     from app.application.agent_orchestrator.result_verification import (
         PROTOCOL,
         _scope,
@@ -167,8 +169,7 @@ def preserve_verification_receipts(run: AgentRun, previous: AgentRun) -> None:
                             != "manual_reconciliation_required"
                             for snapshot in (previous, run)
                         )
-                        and run.metadata.get("approval_receipt")
-                        == previous.metadata.get("approval_receipt")
+                        and submitted_approval == previous.metadata.get("approval_receipt")
                         and approval_scope_matches(previous, prior_step)
                         and current_step.params == proposed
                         and canonical_hash(successor.params) == canonical_hash(proposed)
@@ -263,6 +264,48 @@ def preserve_verification_receipts(run: AgentRun, previous: AgentRun) -> None:
     run.tool_calls = missing + run.tool_calls
 
 
+def verified_execution_frontier(run: AgentRun) -> bool:
+    """Only bound completed effects and genuinely unstarted graph nodes may continue."""
+    from app.application.agent_orchestrator.clarification import control_verification_report
+    from app.application.agent_orchestrator.result_verification import (
+        _accepted_report_valid,
+        pending_execution_receipt,
+    )
+
+    latest = {call.step_id: call for call in run.tool_calls}
+    step_ids = {step.step_id for step in run.steps}
+    if not run.steps or len(step_ids) != len(run.steps) or set(latest) - step_ids:
+        return False
+    completed = False
+    for step in run.steps:
+        call = latest.get(step.step_id)
+        if step.status == "completed":
+            completed = True
+            if call is None:
+                if control_verification_report(run, step) is None:
+                    return False
+            elif not (
+                call.status == "completed"
+                and step.output == call.output
+                and (call.output.get("success") is True or pending_execution_receipt(call.output))
+                and _accepted_report_valid(run, step, call)
+            ):
+                return False
+        elif step.status not in {"pending", "skipped"} or (
+            call is not None
+            or step.attempt_count
+            or step.started_at
+            or step.finished_at
+            or step.duration_ms
+            or step.output
+            or step.error
+            or step.observations
+            or step.repair_history
+        ):
+            return False
+    return completed
+
+
 def verified_pending_settlement(run: AgentRun, previous: AgentRun) -> bool:
     """A frozen accepted effect can settle only through bound independent evidence."""
     from app.application.agent_orchestrator.result_verification import (
@@ -276,8 +319,10 @@ def verified_pending_settlement(run: AgentRun, previous: AgentRun) -> bool:
         and not run.metadata.get("recovery")
         and {call.call_id for call in run.tool_calls}
         == {call.call_id for call in previous.tool_calls}
-        and {step.step_id for step in run.steps} == {step.step_id for step in previous.steps}
-        and all(step.status in {"completed", "skipped"} for step in run.steps)
+        and run.steps == previous.steps
+        and run.plan_id == previous.plan_id
+        and run.metadata.get("plan") == previous.metadata.get("plan")
+        and verified_execution_frontier(run)
         and any(pending_execution_receipt(call.output) for call in run.tool_calls)
         and summarize_verification(run).get("accepted") is True
         and all(

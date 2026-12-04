@@ -14,7 +14,7 @@
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -46,6 +46,7 @@ class RoutingDecision:
     processor_type: ProcessorType
     confidence: float
     reason: str
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

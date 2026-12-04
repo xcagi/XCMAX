@@ -52,10 +52,16 @@ streams:
         - { type: "task.worker_recovered", const: TASK_WORKER_RECOVERED }
         - { type: "task.recovery_blocked", const: TASK_RECOVERY_BLOCKED }
       runtime:
+        - { type: "runtime.replanning.local_observed", const: RUNTIME_REPLANNING_LOCAL_OBSERVED, payload_fields: [decision_id, observation_sha256] }
+        - { type: "runtime.goal.inventory.started", const: RUNTIME_GOAL_INVENTORY_STARTED, payload_fields: [job_id, goal_digest, input_digest] }
+        - { type: "runtime.goal.inventory.frozen", const: RUNTIME_GOAL_INVENTORY_FROZEN, payload_fields: [job_id, original_goal_digest, goal_digest, inventory_digest] }
+        - { type: "runtime.goal.inventory.recovered", const: RUNTIME_GOAL_INVENTORY_RECOVERED, payload_fields: [job_id, generation] }
         - { type: "runtime.input_answered", const: RUNTIME_INPUT_ANSWERED, payload_fields: [question, answer] }
         - { type: "runtime.codex.started", const: RUNTIME_CODEX_STARTED, payload_fields: [thread_id] }
         - { type: "runtime.codex.finished", const: RUNTIME_CODEX_FINISHED, payload_fields: [runtime_status, business_completed, receipt_count] }
       orchestration:
+        - { type: "decomposition.quality.recorded", const: DECOMPOSITION_QUALITY_RECORDED, payload_fields: [assessment_sha256, plan_sha256, plan_revision, preflight_status] }
+        - { type: "decomposition.experience.recalled", const: DECOMPOSITION_EXPERIENCE_RECALLED, payload_fields: [status, reason, count, view_truncated] }
         - { type: "approval.resume_plan_rejected", const: APPROVAL_RESUME_PLAN_REJECTED }
         - { type: "approval.resume_proof_missing", const: APPROVAL_RESUME_PROOF_MISSING }
         - { type: "approval.scope_changed", const: APPROVAL_SCOPE_CHANGED, payload_fields: [step_id] }
@@ -127,7 +133,8 @@ streams:
       budget:
         - { type: "budget.exceeded",       const: BUDGET_EXCEEDED,     terminal: true }
       observation:
-        - { type: "observation.recorded",  const: OBSERVATION_RECORDED }
+        - { type: "observation.recorded",  const: OBSERVATION_RECORDED, payload_fields: [protocol, observation_id, run_id, task_id, owner_id, tenant_id, mod_id, turn_id, source, source_id, knowledge_kind, trust, confidence_level, evidence_refs, observed_at, recorded_at, expires_at, payload] }
+        - { type: "observation.deferred", const: OBSERVATION_DEFERRED, payload_fields: [step_id, call_id, error_type] }
       artifact:
         - { type: "artifact.attached",     const: ARTIFACT_ATTACHED }
       rag:
@@ -260,6 +267,9 @@ streams:
       passes through arbitrary event_type from MOD authors — also NOT enumerated.
     events:
       - { type: "enterprise.entity_changed", const: ENTERPRISE_ENTITY_CHANGED, payload_fields: [tenant_id, mod_id, entity_type, entity_id, source_table] }
+      - { type: "observation.file_changed", const: OBSERVATION_FILE_CHANGED, payload_fields: [observation, owner_user_id, tenant_id, mod_id, grant_id, document_id, sha256, status, changes, event_log_id] }
+      - { type: "observation.source_authorized", const: OBSERVATION_SOURCE_AUTHORIZED, payload_fields: [store_sha256, dataset_id, tenant_id, source_sha256, actor_id] }
+      - { type: "learning.routing_feedback.v1", const: LEARNING_ROUTING_FEEDBACK_V1, payload_fields: [event_id, trace_id, scope, eligible, features, action, outcome, reward, success, extra] }
       - { type: "http.request.started",    const: HTTP_REQUEST_STARTED }
       - { type: "http.request.completed",  const: HTTP_REQUEST_COMPLETED }
       - { type: "http.request.failed",     const: HTTP_REQUEST_FAILED }

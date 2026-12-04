@@ -255,6 +255,208 @@
     }
   },
   "tools": {
+    "super_employee": {
+      "description": "管理端外部 CLI/Para 单次工具调用；保留工厂能力、工作区隔离及原回执，接单不代表业务完成。",
+      "actions": {
+        "execute": {
+          "risk": "high",
+          "idempotent": false,
+          "read_only": false,
+          "permission": "tool.super_employee.execute",
+          "retry": {
+            "max_attempts": 1
+          },
+          "timeout_seconds": 1800,
+          "contract_samples": [
+            {
+              "name": "super_employee.execute.dispatch",
+              "input": {
+                "tool": "codex",
+                "message": "Inspect the current workspace",
+                "request_id": "contract-super-employee-dispatch",
+                "scope": "product",
+                "transport": "dispatch",
+                "options": {}
+              },
+              "output": {"success": true, "execution_state": "queued"}
+            }
+          ],
+          "required_params": [
+            "tool",
+            "message",
+            "request_id",
+            "scope",
+            "transport",
+            "options"
+          ],
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tool",
+              "message",
+              "request_id",
+              "scope",
+              "transport",
+              "options"
+            ],
+            "properties": {
+              "tool": {
+                "type": "string",
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "cursor_agent",
+                  "trae"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              },
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "product",
+                  "factory"
+                ]
+              },
+              "workspace_id": {
+                "type": "string"
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "dispatch",
+                  "cli_stream",
+                  "encrypted_relay"
+                ]
+              },
+              "relay": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["relay_id", "client_request_id", "payload"],
+                "properties": {
+                  "relay_id": {"type": "string", "minLength": 8, "maxLength": 80},
+                  "client_request_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                  "payload": {
+                    "type": "object",
+                    "required": ["v", "epk", "nonce", "ct"],
+                    "properties": {
+                      "v": {"const": 1},
+                      "epk": {"type": "string", "minLength": 1},
+                      "nonce": {"type": "string", "minLength": 1},
+                      "ct": {"type": "string", "minLength": 1}
+                    }
+                  }
+                }
+              },
+              "capability_fingerprint": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "options": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "client_surface": {
+                    "type": "string"
+                  },
+                  "device_scope": {
+                    "type": "string"
+                  },
+                  "branch": {
+                    "type": "string"
+                  },
+                  "branch_context": {
+                    "type": "string"
+                  },
+                  "repo_url": {
+                    "type": "string"
+                  },
+                  "workspace_root": {
+                    "type": "string"
+                  },
+                  "group_id": {
+                    "type": "string"
+                  },
+                  "group_name": {
+                    "type": "string"
+                  },
+                  "work_order_id": {
+                    "type": "string"
+                  },
+                  "original_task": {
+                    "type": "string"
+                  },
+                  "assigned_task": {
+                    "type": "string"
+                  },
+                  "assignment_focus": {
+                    "type": "string"
+                  },
+                  "para_tier": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  },
+                  "tier": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  },
+                  "target_devices": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "max_devices": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "escalate": {
+                    "type": "boolean"
+                  },
+                  "force_cli_direct": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "required": [
+              "success"
+            ],
+            "properties": {
+              "success": {
+                "type": "boolean"
+              },
+              "execution_state": {
+                "type": "string"
+              },
+              "external_receipt": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "enterprise_cognition": {
       "description": "企业认知：query只读查询当前账号可见的订单/客户/员工/任务/资金流水，带权威来源、版本和时间；未给entity_id只取最近有限条，has_more不代表企业全量。bind_goal绑定经营目标和可比指标，不改业务事实。plan使用goal_id、稳定request_id、原始message调用现有workflow planner，创建原统一任务等待审批；不得把待审批当完成。evaluate按run_id回查同一实体前后指标，追加有证据的记忆候选；观察变化不证明因果。资金流水不是可用余额，无承诺交期不能声称延期天数。",
       "availability": "shared",
@@ -262,6 +464,7 @@
         "catalog": {
           "risk": "low",
           "read_only": true,
+          "result_semantics": "control",
           "idempotent": true,
           "required_params": []
         },
@@ -2700,6 +2903,7 @@
           "risk": "low",
           "idempotent": true,
           "read_only": true,
+          "result_semantics": "control",
           "required_params": [],
           "availability": "shared"
         },
@@ -2920,8 +3124,12 @@
           "risk": "low",
           "idempotent": true,
           "read_only": true,
-          "required_params": [
-            "file_path"
+          "required_params": [],
+          "required_any": [
+            [
+              "file_path",
+              "file_paths"
+            ]
           ],
           "availability": "shared"
         },

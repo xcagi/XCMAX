@@ -54,6 +54,8 @@ class CircuitBreaker:
         self._failure_count = 0
         self._last_failure_time: float | None = None
         self._half_open_calls = 0
+        self._half_open_in_flight = 0
+        self._generation = 0
         self._lock = threading.RLock()
         self._call_count = 0
         self._success_count = 0
@@ -66,6 +68,8 @@ class CircuitBreaker:
                 if self._should_attempt_reset():
                     self._state = CircuitState.HALF_OPEN
                     self._half_open_calls = 0
+                    self._half_open_in_flight = 0
+                    self._generation += 1
             return self._state
 
     @property
@@ -76,65 +80,91 @@ class CircuitBreaker:
     def _should_attempt_reset(self) -> bool:
         if self._last_failure_time is None:
             return True
-        return (time.time() - self._last_failure_time) >= self.recovery_timeout
+        return (time.monotonic() - self._last_failure_time) >= self.recovery_timeout
 
-    def _update_metrics(self):
+    def _update_metrics(self, *, failure_delta: int = 0):
         try:
             from app.utils.metrics import circuit_breaker_failures_total, circuit_breaker_state
 
-            circuit_breaker_state.labels(name=self.name).set(self.state_value)
-            if self._failure_count_total > 0:
+            state_value = {CircuitState.CLOSED: 0, CircuitState.HALF_OPEN: 1, CircuitState.OPEN: 2}[
+                self._state
+            ]
+            circuit_breaker_state.labels(name=self.name).set(state_value)
+            if failure_delta:
                 circuit_breaker_failures_total.labels(
                     name=self.name, circuit_state=self._state.value
-                ).inc(self._failure_count_total)
+                ).inc(failure_delta)
         except RECOVERABLE_ERRORS:
             pass
 
-    def _record_success(self):
+    def _record_success(self, generation: int):
         with self._lock:
+            self._success_count += 1
+            if generation != self._generation:
+                return
             if self._state == CircuitState.HALF_OPEN:
                 self._half_open_calls += 1
                 if self._half_open_calls >= self.half_open_max_calls:
                     logger.info("Circuit %s: Resetting to CLOSED", self.name)
                     self._state = CircuitState.CLOSED
+                    self._generation += 1
+                    self._half_open_in_flight = 0
                     self._failure_count = 0
                     self._update_metrics()
             elif self._state == CircuitState.CLOSED:
                 self._failure_count = 0
-            self._success_count += 1
 
-    def _record_failure(self):
+    def _record_failure(self, generation: int):
         with self._lock:
-            self._failure_count += 1
             self._failure_count_total += 1
-            self._last_failure_time = time.time()
+            if generation != self._generation:
+                self._update_metrics(failure_delta=1)
+                return
+            self._failure_count += 1
+            self._last_failure_time = time.monotonic()
 
             if self._state == CircuitState.HALF_OPEN:
                 logger.warning("Circuit %s: Failure in HALF_OPEN, opening", self.name)
                 self._state = CircuitState.OPEN
-                self._update_metrics()
+                self._generation += 1
+                self._half_open_in_flight = 0
 
             elif self._state == CircuitState.CLOSED:
                 if self._failure_count >= self.failure_threshold:
                     logger.warning("Circuit %s: Failure threshold reached, opening", self.name)
                     self._state = CircuitState.OPEN
-                    self._update_metrics()
+                    self._generation += 1
+            self._update_metrics(failure_delta=1)
 
     def call(self, func: Callable, *args, **kwargs) -> Any:
         """
         通过熔断器调用函数
         """
-        self._call_count += 1
-        if self.state == CircuitState.OPEN:
-            raise CircuitBreakerOpen(f"Circuit {self.name} is OPEN")
-
+        with self._lock:
+            self._call_count += 1
+            state = self.state
+            if state == CircuitState.OPEN or (
+                state == CircuitState.HALF_OPEN
+                and self._half_open_calls + self._half_open_in_flight >= self.half_open_max_calls
+            ):
+                raise CircuitBreakerOpen(f"Circuit {self.name} is {state.value}")
+            generation = self._generation
+            probe = state == CircuitState.HALF_OPEN
+            if probe:
+                self._half_open_in_flight += 1
         try:
             result = func(*args, **kwargs)
-            self._record_success()
+            self._record_success(generation)
             return result
         except self.expected_exceptions:
-            self._record_failure()
+            self._record_failure(generation)
             raise
+        finally:
+            # Non-operational exceptions and cancellation release admission too,
+            # but a late call cannot release or settle a newer generation's probe.
+            with self._lock:
+                if probe and generation == self._generation:
+                    self._half_open_in_flight -= 1
 
     def __call__(self, func: Callable) -> Callable:
         @wraps(func)

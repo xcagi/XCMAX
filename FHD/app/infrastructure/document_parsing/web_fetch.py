@@ -16,6 +16,7 @@ from urllib.parse import urljoin, urlsplit
 import urllib3
 
 from app.infrastructure.document_parsing.errors import DocumentSourceError
+from app.infrastructure.document_parsing.request_budget import request_timeout
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 MAX_BYTES = 5 * 1024 * 1024
@@ -72,6 +73,7 @@ def _read_limited(response) -> bytes:
     chunks: list[bytes] = []
     total = 0
     for chunk in response.stream(64 * 1024, decode_content=True):
+        request_timeout(TIMEOUT_S)
         total += len(chunk)
         if total > MAX_BYTES:
             raise DocumentSourceError(f"网页体积超过限制（>{MAX_BYTES // 1024 // 1024}MB）")
@@ -104,6 +106,7 @@ def fetch_url_text(url: str) -> FetchedPage:
     """抓取网页并提取正文；失败抛 ValueError（调用方转 400）。"""
     current = url.strip()
     for _ in range(MAX_REDIRECTS + 1):
+        request_timeout(TIMEOUT_S)
         address = assert_public_http_url(current)
         parsed = urlsplit(current)
         hostname = (parsed.hostname or "").encode("idna").decode("ascii")
@@ -135,7 +138,7 @@ def fetch_url_text(url: str) -> FetchedPage:
                 response = pool.request(
                     "GET",
                     target,
-                    timeout=TIMEOUT_S,
+                    timeout=request_timeout(TIMEOUT_S),
                     redirect=False,
                     retries=False,
                     preload_content=False,

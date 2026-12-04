@@ -28,7 +28,7 @@ def renewal_engine(tmp_path):
     from app.application.agent_orchestrator import task_execution_repository as task_queues
 
     with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
-        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet(), raising=False)
         registry.setattr(task_queues, "_task_execution_repository", None)
         postgres_url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
         if postgres_url:
@@ -265,6 +265,7 @@ def test_http_resume_renews_session_without_bypassing_approval(waiting_task, mon
     runs.save(run)
     monkeypatch.setattr(routes, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(route_support, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(route_support, "get_task_execution_repository", lambda: queue)
     monkeypatch.setattr(
         routes,
@@ -475,6 +476,7 @@ def _real_session_client(task, monkeypatch, *, durable=True):
     runs.save(task.run)
     monkeypatch.setattr(routes, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(route_support, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(route_support, "get_task_execution_repository", lambda: queue)
     monkeypatch.setattr(routes, "AgentOrchestrator", lambda: AgentOrchestrator(repository=runs))
     monkeypatch.setattr(routes, "notify_agent_task_dispatcher", lambda: None)

@@ -62,6 +62,28 @@ def ledger(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def _insert_raw_child(factory, child):
+    """Persist a child row directly: the diagnostics scanner must tolerate legacy rows."""
+    from app.db.models.agent import AgentRunRecord
+
+    child.touch()
+    payload = json.dumps(child.to_dict(), ensure_ascii=False, default=str)
+    with factory.begin() as db:
+        db.add(
+            AgentRunRecord(
+                run_id=child.run_id,
+                user_id=child.user_id,
+                status=child.status,
+                intent=child.intent or None,
+                plan_id=child.plan_id or None,
+                message=child.message,
+                payload_json=payload,
+                created_at=child.created_at,
+                updated_at=child.updated_at,
+            )
+        )
+
+
 def _persist(
     repository,
     factory,
@@ -110,6 +132,47 @@ def test_legitimate_waits_and_terminal_states_are_not_stalled(state):
     before = run.to_dict()
     assert diagnose_run(run, now=now) is None
     assert run.to_dict() == before
+
+
+@pytest.mark.parametrize(
+    "run_state,queue_state",
+    [("completed", "failed"), ("failed", "succeeded"), ("cancelled", "succeeded")],
+)
+def test_stable_terminal_contradiction_is_observed_without_changing_either_receipt(
+    run_state, queue_state
+):
+    from app.application.agent_orchestrator.run_diagnostic_evidence import (
+        build_reproduction,
+        replay_reproduction,
+    )
+
+    now = time.time()
+    run = AgentRun("u", "private", status=run_state, updated_at=_at(now - 1000))
+    queue = AgentTaskExecution(
+        run.run_id, run.run_id, "u", state=queue_state, updated_at=_at(now - 900)
+    )
+    original = run.to_dict()
+    finding = diagnose_run(run, queue, now=now)
+    assert finding == {
+        "layer": "runtime",
+        "kind": "state_conflict",
+        "code": "run_queue_state_conflict",
+    }
+    assert replay_reproduction(build_reproduction(run, queue, now=now)) == finding
+    assert run.to_dict() == original and queue.state == queue_state
+    queue.updated_at = _at(now)
+    assert (diagnose_run(run, queue, now=now) or {}).get("kind") != "state_conflict"
+    queue.updated_at, queue.lease_expires_at = _at(now - 900), _at(now + 15)
+    assert (diagnose_run(run, queue, now=now) or {}).get("kind") != "state_conflict"
+
+
+def test_completed_and_succeeded_remain_equivalent_observations():
+    now = time.time()
+    run = AgentRun("u", "done", status="completed", updated_at=_at(now - 1000))
+    queue = AgentTaskExecution(
+        run.run_id, run.run_id, "u", state="succeeded", updated_at=_at(now - 900)
+    )
+    assert diagnose_run(run, queue, now=now) is None
 
 
 def test_child_and_quality_control_waits_are_not_dead_workers():
@@ -210,6 +273,53 @@ def test_unknown_effect_is_diagnosed_without_replaying(model_unknown, layer, kin
     assert run.to_dict() == before
 
 
+@pytest.mark.parametrize(
+    "code,stage",
+    [
+        ("model_call_budget_exhausted", "model"),
+        ("tool_call_budget_exhausted", "planning"),
+        ("tool_loop_detected", "planning"),
+    ],
+)
+def test_runtime_terminal_and_background_observer_share_budget_failure_stage(code, stage):
+    from app.application.agent_orchestrator.run_diagnostic_evidence import (
+        build_reproduction,
+        replay_reproduction,
+    )
+    from app.application.agent_runtime.xiaox_runtime import _failure_diagnostics
+    from app.domain.task_lifecycle.agent_runtime_results import runtime_failure_diagnostics
+
+    run = AgentRun("u", "budget", status="failed")
+    result = {"ok": False, "execution_state": "failed", "error_code": code}
+    run.final_output = {"xiaox_result": result}
+    assert _failure_diagnostics is runtime_failure_diagnostics
+    assert _failure_diagnostics(run, result)["failure_stage"] == stage
+    assert diagnose_run(run, now=time.time())["layer"] == stage
+    snapshot = build_reproduction(run, now=time.time())
+    assert replay_reproduction(snapshot)["layer"] == stage
+
+
+def test_historical_codex_unsettled_request_has_same_diagnosis_at_terminal_and_observer():
+    from app.application.agent_runtime.xiaox_runtime import _failure_diagnostics
+
+    run = AgentRun("u", "original request", status="blocked")
+    run.metadata.update(
+        codex_runtime={"model_requests": {"request-one": {"state": "unknown"}}},
+        runtime_failure_stage="tool",
+        runtime_failure_kind="tool_call_budget_exhausted",
+    )
+    result = {"ok": False, "execution_state": "unknown"}
+    run.final_output = {"xiaox_result": result}
+    before = run.to_dict()
+    assert _failure_diagnostics(run, result)["failure_kind"] == "model_usage_unknown"
+    assert diagnose_run(run, now=time.time()) == {
+        "layer": "model",
+        "kind": "model_usage_unknown",
+        "code": "model_usage_unknown",
+    }
+    assert run.to_dict() == before
+
+
 def test_sql_scan_keeps_snapshots_and_receipts_and_persists_redacted_evidence(ledger):
     repository, queue, factory, observed, ssot = ledger
     run = _persist(repository, factory)
@@ -307,7 +417,7 @@ def test_sql_wait_protection_requires_original_child_binding_after_grace(ledger,
             child.metadata["runtime_context"]["parent_run_id"] = "another-parent"
         elif child_case == "wrong_task":
             child.metadata["task_context"]["task_id"] = "another-task"
-        repository.save(child)
+        _insert_raw_child(factory, child)
     parent = _persist(
         repository,
         factory,
@@ -512,7 +622,7 @@ def test_slow_candidate_does_not_block_worker_heartbeat_or_original_recovery(led
         dispatcher.stop(timeout=2)
 
 
-@pytest.mark.parametrize("failure", ["thread", "import", "thread_and_metric"])
+@pytest.mark.parametrize("failure", ["thread", "import", "thread_and_metric", "import_and_metric"])
 def test_observer_start_failure_cannot_stop_business_claims_and_heartbeats(
     ledger, monkeypatch, failure
 ):
@@ -528,7 +638,7 @@ def test_observer_start_failure_cannot_stop_business_claims_and_heartbeats(
     dispatcher = AgentTaskDispatcher(
         execution_repository=queue, run_repository=repository, max_workers=1
     )
-    recoveries = []
+    recoveries, import_failed_at = [], []
     monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: recoveries.append(True))
     monkeypatch.setattr(dispatcher, "_execute_claim", lambda *args: release.wait(5))
     start, import_module = threading.Thread.start, builtins.__import__
@@ -540,14 +650,15 @@ def test_observer_start_failure_cannot_stop_business_claims_and_heartbeats(
 
     def failing_import(name, *args, **kwargs):
         if name == "app.application.agent_orchestrator.run_diagnostics":
+            import_failed_at.append(time.monotonic())
             raise ImportError("optional observer unavailable")
         return import_module(name, *args, **kwargs)
 
-    if failure == "import":
+    if failure.startswith("import"):
         monkeypatch.setattr(builtins, "__import__", failing_import)
     else:
         monkeypatch.setattr(threading.Thread, "start", failing_start)
-    if failure == "thread_and_metric":
+    if failure.endswith("and_metric"):
 
         def broken_metric(**kwargs):
             raise RuntimeError("metrics unavailable")
@@ -557,13 +668,20 @@ def test_observer_start_failure_cannot_stop_business_claims_and_heartbeats(
         dispatcher._dispatch_available()
         execution = queue.get(run.run_id)
         assert execution.state in {"claimed", "running"}
-        assert dispatcher._diagnostic_worker is None
+        if failure.startswith("import"):
+            worker = dispatcher._diagnostic_worker
+            assert worker is not None
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+            assert dispatcher._last_diagnostic_scan >= import_failed_at[0]
+        else:
+            assert dispatcher._diagnostic_worker is None
         assert dispatcher._diagnostic_continue is False
         dispatcher._active[run.run_id].last_heartbeat -= 10
         dispatcher._dispatch_available()
         assert queue.get(run.run_id).heartbeat_at != execution.heartbeat_at
         assert len(recoveries) == 2
-        if failure != "thread_and_metric":
+        if not failure.endswith("and_metric"):
             assert observed["scans"] == [{"outcome": "error"}]
     finally:
         release.set()

@@ -9,11 +9,6 @@ from typing import Any, cast
 from uuid import UUID
 
 from app.application.agent_orchestrator.artifact_ingestion import ingest_artifact_to_dataset
-from app.application.agent_orchestrator.budget import (
-    apply_ai_budget_metadata,
-    budget_exceeded_payload,
-    refresh_ai_budget_metadata,
-)
 from app.application.agent_orchestrator.clarification import (
     apply_clarification_answer,
     apply_plan_confirmation,
@@ -46,6 +41,7 @@ from app.application.agent_orchestrator.task_background import AgentOrchestrator
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
+from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.application.workflow.workflow_types import (
     PlanGraph,
     WorkflowNode,
@@ -54,6 +50,11 @@ from app.application.workflow.workflow_types import (
 )
 from app.di.registry import get_service_registry
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+from app.domain.task_lifecycle.budget import (
+    apply_ai_budget_metadata,
+    budget_exceeded_payload,
+    refresh_ai_budget_metadata,
+)
 from app.domain.task_lifecycle.results import execution_result_outcome_unknown
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -324,9 +325,25 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any] | None = None,
         auto_execute: bool = True,
         persist: bool = True,
+        execution_queue: Any = None,
     ) -> AgentRun:
         if auto_execute and not persist:
             raise ValueError("未持久化的任务不能执行")
+        if execution_queue is not None:
+            from app.application.agent_orchestrator.run_sql_repository import (
+                SQLAlchemyAgentRunRepository,
+            )
+            from app.application.agent_orchestrator.worker_repository import (
+                assert_shared_task_storage,
+            )
+
+            if (
+                auto_execute
+                or not persist
+                or not isinstance(self._repo, SQLAlchemyAgentRunRepository)
+            ):
+                raise ValueError("后台计划必须通过原 SQL 任务和执行队列准入")
+            assert_shared_task_storage(self._repo, execution_queue)
 
         def checkpoint(value: AgentRun) -> AgentRun:
             return cast("AgentRun", self._repo.save(value)) if persist else value
@@ -416,16 +433,39 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         try:
             self._apply_plan(run, plan, stable_step_ids=True)
             apply_ai_budget_metadata(run, dict(plan.metadata or {}), dict(runtime_context or {}))
+            from app.application.agent_orchestrator.subtask_contracts import (
+                prepare_subtask_contract,
+            )
+
+            prepare_subtask_contract(run, self._repo.get)
             if persist:
-                published, admitted = self._repo.create_task_run(run, initial_only=False)
+                if execution_queue is not None:
+                    run.metadata["dispatch"] = {
+                        "state": "queued",
+                        "approved_step_id": "",
+                        "requested_by": run.user_id,
+                        "queued_at": utc_now_iso(),
+                    }
+                    run.add_event("task.queued", "原计划与执行队列已原子登记")
+                    published, admitted = self._repo.create_task_run(
+                        run, initial_only=False, queue=execution_queue
+                    )
+                else:
+                    published, admitted = self._repo.create_task_run(run, initial_only=False)
                 if not admitted:
                     return replay(published)
                 run = published
             if auto_execute:
-                self._execute_with_durable_lease(run, runtime_context=dict(runtime_context or {}))
+                self._execute_with_durable_lease(
+                    run, runtime_context=dict(run.metadata.get("runtime_context") or {})
+                )
             return checkpoint(run)
         except BOUNDARY_ERRORS:
             logger.exception("agent run from plan failed")
+            if execution_queue is not None:
+                # Task, Run, parent link and queue share one admission commit.
+                # A failed enqueue must not leave an independently runnable row.
+                raise
             run.status = "failed"
             run.error = _INTERNAL_RUN_ERROR
             run.add_event("run.failed", "Agent run 失败", {"error_code": _INTERNAL_RUN_ERROR})
@@ -443,7 +483,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         approval_request_id: str = "",
         runtime_context: dict[str, Any] | None = None,
     ) -> AgentRun | None:
-        run: AgentRun | None = self._repo.get(run_id)
+        run: AgentRun | None = getattr(self._repo, "get_for_execution", self._repo.get)(run_id)
         if run is None or run.status in AGENT_TERMINAL_STATES | {"unknown", "paused"}:
             return run
         waiting_step = self._find_waiting_step(run, approved_step_id=approved_step_id)
@@ -695,7 +735,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any] | None = None,
     ) -> AgentRun | None:
         """Apply a validated answer to the durable graph, then resume LangGraph once."""
-        run = self._repo.get(run_id)
+        run = getattr(self._repo, "get_for_execution", self._repo.get)(run_id)
         if run is None or run.status != "waiting_user":
             return cast("AgentRun | None", run)
         if str(answered_by or "") != run.user_id:
@@ -917,8 +957,12 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         run.intent = plan.intent
         plan_metadata = dict(plan.metadata or {})
         run.metadata["plan"] = plan_to_dict(plan)
+        from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
+        from app.application.agent_orchestrator.trace_observation import freeze_trace_rules
         from app.application.workflow.workflow_types import step_plan_nodes
 
+        freeze_trace_rules(run)
+        record_plan_quality(run, plan)
         nodes, graph_error = step_plan_nodes(plan)
         required_approvals = plan_metadata.get("approval_required_node_ids")
         required_ids = (
@@ -961,15 +1005,23 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
     @staticmethod
     def _apply_approval_risk_policy(plan: PlanGraph) -> None:
-        """Persist approval elevations in the graph itself before hashing or execution."""
+        """Freeze host approval and scoped-reader policy before hashing the graph."""
+        from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
+
         metadata = plan.metadata if isinstance(plan.metadata, dict) else {}
         required = metadata.get("approval_required_node_ids")
-        if not isinstance(required, list):
-            return
-        required_ids = {str(value) for value in required if str(value)}
+        required_ids = (
+            {str(value) for value in required if str(value)}
+            if isinstance(required, list)
+            else set()
+        )
         for node in plan.nodes:
             if node.node_id in required_ids:
                 node.risk = "high"
+            elif (node.tool_id, node.action) == ("employee", "execute") and trusted_workbook_reader(
+                node.params
+            ):
+                node.risk, node.idempotent = "low", True
 
     @staticmethod
     def _step_from_node(node: WorkflowNode, *, approval_required: bool = False) -> AgentStep:
@@ -1150,6 +1202,11 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 self._repo.save(run)
                 return
         registry = _execution_registry(runtime_context, plan)
+        from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
+
+        # This observation does not grant authority. The original live preflight,
+        # approval and side-effect ledger remain the only execution gates.
+        record_plan_quality(run, plan, tool_registry=registry)
         plan_error = validate_plan_graph(plan) or validate_required_params(plan, registry)
         if plan_error:
             run.status, run.error = "blocked", f"执行前计划审核未通过：{plan_error}"
@@ -1501,6 +1558,11 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     self._mark_budget_exceeded(run, step, budget, node_outputs=outputs)
                     return {"success": False, "error_code": "budget_exceeded", "message": run.error}
                 self._execute_step(run, step, runtime_context=runtime_context, node_outputs=outputs)
+                if run.status == "blocked":
+                    # A frozen-contract denial is a host fence. Preserve the
+                    # original task instead of offering it to business repair.
+                    stopped_for_interaction = True
+                    return {**dict(step.output), "success": False, "retryable": False}
                 from app.application.agent_orchestrator.result_verification import (
                     step_verification_blocked,
                 )
@@ -1573,6 +1635,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 if run.metadata.get("non_retryable"):
                     terminal = _verified_catalog_terminal(run, step)
                     if terminal is None:
+                        from app.domain.task_lifecycle.failure_protocol import recovery_decision
                         from app.domain.task_lifecycle.results import execution_result_pending_state
 
                         run.status, run.error = "blocked", step.error
@@ -1580,8 +1643,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         if pending and pending != "unknown":
                             return {**step.output, "success": False, "execution_state": pending}
                         return {
+                            **step.output,
+                            **recovery_decision(step.output),
                             "success": False,
-                            "outcome": "unknown",
                             "message": step.error or "结果需要人工核对",
                         }
                     # Readback is a current projection, not a rewrite of the
@@ -1593,7 +1657,13 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 if step.status == "completed":
                     node_outputs[step.node_id] = verified_step_output(run, step)
                     return verified_step_output(run, step)
-                if self._prepare_repair_or_retry(run, step, runtime_context=runtime_context):
+                retry_prepared = self._prepare_repair_or_retry(
+                    run, step, runtime_context=runtime_context
+                )
+                if self._apply_requested_control(run):
+                    stopped_for_interaction = True
+                    return {"success": True, "requires_confirmation": True}
+                if retry_prepared:
                     if not sync_step_plan(step, "受控修复后的参数已写回完整计划"):
                         return {
                             "success": False,
@@ -1637,6 +1707,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     max_retries=0,
                     parallel=parallel,
                 )
+        except WorkerLeaseLost:
+            raise
         except (ValueError, RuntimeError):
             logger.exception("agent workflow graph rejected run_id=%s", run.run_id)
             run.status, run.error = "blocked", "计划图校验或执行失败"
@@ -1799,30 +1871,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         tool_call: ToolCall,
         success: bool,
     ) -> dict[str, Any]:
-        output_message = str(step.output.get("message") or "")
-        output_error = str(
-            step.output.get("message")
-            or step.output.get("error")
-            or step.output.get("error_code")
-            or ""
-        )
-        observation = {
-            "observation_id": f"obs_{tool_call.call_id}",
-            "step_id": step.step_id,
-            "node_id": step.node_id,
-            "tool_id": step.tool_id,
-            "action": step.action,
-            "call_id": tool_call.call_id,
-            "attempt_count": step.attempt_count,
-            "success": success,
-            "message": output_message,
-            "error": "" if success else output_error,
-            "status": "completed" if success else "failed",
-        }
-        step.observations.append(observation)
-        run.metadata["observation_count"] = sum(len(item.observations) for item in run.steps)
-        run.add_event("observation.recorded", f"记录 {step.node_id} 执行观察", observation)
-        return observation
+        from app.application.agent_orchestrator.observation_contract import record_tool_observation
+
+        return record_tool_observation(run, step, tool_call=tool_call, success=success)
 
     def _remember_run_outcome_for(self, run: AgentRun) -> None:
         return self._knowledge.remember_run_outcome_for(run)

@@ -300,6 +300,43 @@ def test_control_after_claim_does_not_let_generation_zero_start(runtime_entry, a
     assert state.calls == state.servers == []
 
 
+@pytest.mark.parametrize("status", ["succeeded", "failed", "timed_out"])
+def test_late_queue_failure_preserves_original_terminal_receipt(runtime_entry, monkeypatch, status):
+    from app.infrastructure.xiaox import queued_runtime
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    state = runtime_entry
+    run_id = create(state)
+    execution = state.queue.claim("late-worker", lease_seconds=120)
+    original = state.repository.get(run_id)
+    original.status = "running"
+    state.repository.save(original)
+    original.status = status
+    original.error = "original terminal evidence"
+    original.final_output["xiaox_result"] = {
+        "run_id": run_id,
+        "execution_state": status,
+        "output": "original verified receipt",
+    }
+    key = original.metadata["_xiaox_queued_request"]["request_key"]
+    queued_runtime._return_queue_result(original, key, original.final_output["xiaox_result"])
+    state.repository.save(original)
+    original = state.repository.get(run_id)
+
+    def late_failure(*_args):
+        raise XiaoxBindingError("owner_changed", "late worker failure")
+
+    monkeypatch.setattr(queued_runtime, "_execute_queued_runtime", late_failure)
+    execute_queued_runtime(state.repository, execution, "late-worker")
+    saved = state.repository.get(run_id)
+    assert saved.status == original.status
+    assert saved.error == original.error
+    assert saved.final_output["xiaox_result"] == original.final_output["xiaox_result"]
+    assert saved.metadata["runtime_requests"] == original.metadata["runtime_requests"]
+    assert saved.metadata["_xiaox_queued_request"] == original.metadata["_xiaox_queued_request"]
+    assert state.calls == state.servers == []
+
+
 def test_revoked_actor_is_rechecked_before_starting_a_queued_runtime(runtime_entry):
     from app.db.models.user import Session as UserSession
 
@@ -385,6 +422,7 @@ def test_lost_worker_with_unconfirmed_receipt_never_replays(runtime_entry, unset
     run_id = create(state)
     original = state.queue.claim("lost-worker", lease_seconds=120)
     saved = state.repository.get(run_id)
+    before_crash = copy.deepcopy(saved)
     pending = saved.metadata["_xiaox_queued_request"]
     worker_key = canonical_digest({"turn_id": pending["worker_turn_id"], "owner": saved.user_id})
     saved.metadata["runtime_requests"][worker_key] = {"state": "admitted", "digest": "test-only"}
@@ -392,7 +430,12 @@ def test_lost_worker_with_unconfirmed_receipt_never_replays(runtime_entry, unset
         saved.metadata["xiaox_runtime"]["model_requests"] = {"unfinished": {"state": "reserved"}}
     elif unsettled == "business":
         saved.metadata["xiaox_runtime"]["calls"] = {"unfinished": {"state": "claimed"}}
-    state.repository.save(saved)
+    # Persist the original worker's pre-crash checkpoint through its snapshot
+    # CAS; an ordinary late save cannot replace committed runtime evidence.
+    assert state.repository.save_if_unchanged(saved, before_crash)
+    assert (
+        state.repository.get(run_id).metadata["runtime_requests"][worker_key]["state"] == "admitted"
+    )
     expire(state, run_id)
     recovered = state.queue.claim("recovery-worker", lease_seconds=120)
     assert recovered.execution_count == original.execution_count + 1
@@ -526,11 +569,17 @@ def test_active_parent_requeue_requires_its_original_yielded_queue(
     run_id = _parked_runtime(state, monkeypatch)
     if invalid in {"model", "coordinator"}:
         run = state.repository.get(run_id)
+        previous = copy.deepcopy(run)
         if invalid == "model":
             run.metadata["xiaox_runtime"]["model_requests"] = {"original": {"state": "unknown"}}
         else:
             run.metadata["xiaox_runtime"]["coordinator_active"] = True
-        state.repository.save(run)
+        assert state.repository.save_if_unchanged(run, previous)
+        persisted = state.repository.get(run_id).metadata["xiaox_runtime"]
+        if invalid == "model":
+            assert persisted["model_requests"] == {"original": {"state": "unknown"}}
+        else:
+            assert persisted["coordinator_active"] is True
     else:
         with state.actor.factory.begin() as db:
             row = db.get(AgentTaskExecutionRecord, run_id)
@@ -641,29 +690,83 @@ def test_answer_queued_for_same_parent_preserves_new_input_and_original_scope(
 
 @pytest.mark.parametrize("tamper", ["unbound", "tenant", "owner", "parent", "mod"])
 def test_parent_queue_claim_does_not_authorize_forged_or_foreign_children(runtime_entry, tamper):
-    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    import json
+
+    from app.application.agent_orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.business_write_guard import (
+        worker_claim_owns_run,
+        worker_claim_scope,
+    )
     from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.agent_orchestrator.tool_permission import begin_idempotent_replay
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+    from app.db.models.agent import AgentRunRecord
 
     state = runtime_entry
     run_id = create(state)
     execution = state.queue.claim("parent-worker", lease_seconds=120)
-    child = AgentRun(user_id=str(state.actor.user_id), message="test child", run_id="bound-child")
-    child.metadata["runtime_context"] = {**state.actor.context, "parent_run_id": run_id}
-    if tamper == "tenant":
-        child.metadata["runtime_context"]["tenant_id"] = "999"
-    elif tamper == "owner":
-        child.user_id = "999"
-    elif tamper == "parent":
-        child.metadata["runtime_context"]["parent_run_id"] = "forged-parent"
-    elif tamper == "mod":
-        child.metadata["runtime_context"]["_mod_authorization"] = {"mod_id": "foreign-mod"}
+    plan = PlanGraph(
+        plan_id="queue-child-read",
+        intent="query",
+        nodes=[
+            WorkflowNode(
+                node_id="query-products",
+                tool_id="products",
+                action="query",
+                params={"keyword": "test"},
+                risk="low",
+                idempotent=True,
+            )
+        ],
+    )
+    child = AgentRun(
+        user_id=str(state.actor.user_id),
+        message="test child",
+        run_id="bound-child",
+        plan_id=plan.plan_id,
+    )
+    child.metadata["runtime_context"] = {
+        **state.repository.get(run_id).metadata["runtime_context"],
+        "parent_run_id": run_id,
+    }
+    child.metadata["plan"] = plan_to_dict(plan)
+    child.steps = [AgentOrchestrator._step_from_node(node) for node in plan.nodes]
+    apply_task_context(child, child.metadata["runtime_context"])
+    # Publish a valid child through the original atomic contract gate first.
     state.repository.save(child)
-    parent = state.repository.get(run_id)
+    contract = state.repository.get(child.run_id).metadata["subtask_contract"]
+    assert contract["parent_run_id"] == run_id
+    assert contract["allowed_actions"] == ["products.query"]
+    previous = state.repository.get(run_id)
+    parent = copy.deepcopy(previous)
     if tamper != "unbound":
         parent.metadata["xiaox_runtime"]["calls"] = {"bound": {"child_run_id": child.run_id}}
-    state.repository.save(parent)
+    assert state.repository.save_if_unchanged(parent, previous)
+    persisted_calls = state.repository.get(run_id).metadata["xiaox_runtime"]["calls"]
+    assert persisted_calls == (
+        {} if tamper == "unbound" else {"bound": {"child_run_id": child.run_id}}
+    )
+    with worker_claim_scope(state.repository, execution, "parent-worker"):
+        assert worker_claim_owns_run(child.run_id) is (tamper != "unbound")
+    if tamper != "unbound":
+        # Fault injection belongs after admission: model old/corrupt SQL evidence,
+        # without asking the normal publisher to accept an unauthorized contract.
+        with state.actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, child.run_id)
+            payload = json.loads(record.payload_json)
+            context = payload["metadata"]["runtime_context"]
+            if tamper == "tenant":
+                context["tenant_id"] = "999"
+            elif tamper == "owner":
+                payload["user_id"] = record.user_id = "999"
+            elif tamper == "parent":
+                context["parent_run_id"] = "forged-parent"
+            elif tamper == "mod":
+                context["_mod_authorization"] = {"mod_id": "foreign-mod"}
+            record.payload_json = json.dumps(payload)
+        assert state.repository.get(child.run_id).metadata["subtask_contract"] == contract
     with (
         worker_claim_scope(state.repository, execution, "parent-worker"),
         pytest.raises(WorkerLeaseLost),

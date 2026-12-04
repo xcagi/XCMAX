@@ -85,9 +85,7 @@ templates = list_templates_by_type("出货记录", active_only=True)
 from app.services.skills.template_manager import decompose_template_file
 
 result = decompose_template_file(
-    file_path="E:/FHD/XCAGI/templates/发货单.xlsx",
-    sheet_name="出货",
-    sample_rows=5
+    file_path="E:/FHD/XCAGI/templates/发货单.xlsx", sheet_name="出货", sample_rows=5
 )
 ```
 
@@ -96,11 +94,8 @@ result = decompose_template_file(
 ```python
 import requests
 
-with open('template.xlsx', 'rb') as f:
-    response = requests.post(
-        'http://localhost:5000/api/excel/upload',
-        files={'excel_file': f}
-    )
+with open("template.xlsx", "rb") as f:
+    response = requests.post("http://localhost:5000/api/excel/upload", files={"excel_file": f})
 ```
 
 ### 7. 导出产品数据（使用产品列表模板）

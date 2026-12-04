@@ -8,6 +8,7 @@ from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,14 @@ class RunKnowledge:
 
     def remember_run_outcome_for(self, run: AgentRun) -> None:
         """Write accepted results back through the existing memory namespace."""
+        # Learning has its own durable acknowledgement. It remains active when
+        # the optional memory/RAG projection is disabled or unavailable.
+        try:
+            from app.application.neuro_learning import record_verified_run_feedback
+
+            record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+        except RECOVERABLE_ERRORS as exc:
+            logger.warning("verified learning feedback deferred: %s", type(exc).__name__)
         self.observe_complexity_outcome_for(run)
         try:
             # Uncertain adopted effects must withdraw advice even when they are
@@ -142,21 +151,29 @@ class RunKnowledge:
             from app.application.agent_orchestrator.result_verification import (
                 summarize_verification,
             )
-            from app.application.agent_orchestrator.task_context import task_context_of
             from app.application.agent_runtime.pipeline import (
                 agent_runtime_hooks_enabled,
                 remember_run_outcome,
             )
-            from app.domain.task_lifecycle.results import execution_result_error
+            from app.domain.task_lifecycle.results import (
+                execution_result_error,
+                verification_supports_business_completion,
+            )
 
             report = summarize_verification(run)
-            completed = run.status == "completed"
+            completed = run.status in SUCCEEDED_STATES
             reason = (
                 "execution_not_terminal"
-                if run.status not in {"completed", "failed", "cancelled", "rejected"}
+                if run.status not in AGENT_TERMINAL_STATES
                 else "result_not_verified"
-                if completed
-                and (report.get("accepted") is not True or execution_result_error(run.final_output))
+                if run.status == "timed_out"
+                or (
+                    completed
+                    and (
+                        not verification_supports_business_completion(report)
+                        or execution_result_error(run.final_output)
+                    )
+                )
                 else ""
             )
             if reason:
@@ -169,6 +186,7 @@ class RunKnowledge:
             committed = self.repository.get(run.run_id)
             if (
                 committed is None
+                or committed.user_id != run.user_id
                 or committed.status != run.status
                 or canonical_hash(committed.final_output) != canonical_hash(run.final_output)
                 or canonical_hash(committed.metadata.get("plan_revision"))
@@ -195,8 +213,31 @@ class RunKnowledge:
             propose_selection_learning(self.repository, run)
             if not agent_runtime_hooks_enabled():
                 return
-            ctx = dict(run.metadata.get("runtime_context") or {})
-            task = task_context_of(run)
+            task = committed.metadata.get("task_context")
+            identity_fields = ("task_id", "root_run_id")
+            task_valid = isinstance(task, dict) and all(
+                isinstance(task.get(key), str) and task[key].strip() for key in identity_fields
+            )
+            current_task = run.metadata.get("task_context")
+            if (
+                not isinstance(task, dict)
+                or not task_valid
+                or not isinstance(current_task, dict)
+                or any(current_task.get(key) != task[key] for key in identity_fields)
+            ):
+                run.add_event(
+                    "runtime.memory_writeback",
+                    "原任务身份未核对通过，未写入结果记忆",
+                    {
+                        "remembered": False,
+                        "status": str(run.status),
+                        "reason": "source_task_identity_unavailable"
+                        if not task_valid
+                        else "source_task_identity_changed",
+                    },
+                )
+                return
+            ctx = dict(committed.metadata.get("runtime_context") or {})
             summary = (
                 self.run_outcome_summary(run) if completed else str(run.error or run.status)[:600]
             )

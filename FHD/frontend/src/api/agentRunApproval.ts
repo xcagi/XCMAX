@@ -8,6 +8,7 @@ export const APPROVAL_GRANT_MISSING_MESSAGE = '任务当前没有可用的审批
 
 interface ApproveOptions {
   runtimeContext?: Record<string, unknown>
+  expectedStepId?: string
   /** 取到凭证后、真正继续前再确认调用方仍然有效（如工作区已切换则放弃）。 */
   isCurrent?: () => boolean
 }
@@ -24,6 +25,7 @@ export async function approveRunWithFreshGrant(runId: string, options: ApproveOp
   const attempt = async (): Promise<AgentRunResponse | null> => {
     const snapshot = await agentRunsApi.getRun(runId)
     if (options.isCurrent && !options.isCurrent()) return null
+    if (options.expectedStepId && snapshot.approval?.step_id !== options.expectedStepId) return null
     const grant = String(snapshot.approval?.grant || '').trim()
     if (!grant) throw new Error(APPROVAL_GRANT_MISSING_MESSAGE)
     return agentRunsApi.continueRun(runId, {

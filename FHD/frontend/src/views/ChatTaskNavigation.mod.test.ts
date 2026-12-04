@@ -64,15 +64,20 @@ const toggleExpanded = vi.fn((id: string) => {
 let chatApi: Record<string, unknown>
 let wrapper: VueWrapper | undefined
 
-function summary(status = 'waiting_user'): AgentTaskSummary {
+function summary(status = 'waiting_user', approvalStatus = 'unknown'): AgentTaskSummary {
   const run: AgentRun = {
     run_id: 'run-current-attempt', user_id: 'test-user', message: '创建首单', status,
+    approval_status: approvalStatus,
     created_at: '2026-09-05T08:00:00Z', updated_at: '2026-09-05T08:01:00Z',
     metadata: { task_context: { task_id: 'task-durable-order', conversation_id: 'conversation-order' } },
     steps: [], events: [],
   }
   return {
     task_id: 'task-durable-order', user_id: 'test-user', title: '首单出货', source: 'agent', task_type: 'agent', status,
+    approval_status: approvalStatus, approval_required: approvalStatus === 'pending',
+    capabilities: status === 'waiting_user'
+      ? { approve: approvalStatus === 'pending', pause: true, cancel: true, resume: false, retry: false, evidence: true }
+      : undefined,
     conversation_id: 'conversation-order', active_run_id: run.run_id, active_run: run, runs: [run], attempt: 1, run_count: 2,
   }
 }
@@ -97,7 +102,7 @@ function inertApi(): Record<string, unknown> {
       'addAndSaveMessage', 'stageExcelAnalysisContext'].map(name => [name, vi.fn()])),
   }
 }
-async function mountView(task = summary(), feedback = false, component: Component = ModChatView, renderSuggestions = false) {
+async function mountView(task = summary('waiting_user', 'pending'), feedback = false, component: Component = ModChatView, renderSuggestions = false) {
   taskList.value = taskSummariesToTaskItems([task])
   api.listTasks.mockResolvedValue({ success: true, data: [task] })
   api.getRun.mockResolvedValue({ success: true, data: task.active_run, approval: { grant: 'fresh-action-bound-grant' } })
@@ -283,12 +288,23 @@ describe('shipped chat Mod task navigation', () => {
   })
 
   it('preserves denied approval capabilities while keeping workspace access available', async () => {
-    const task = summary()
-    task.capabilities = { approve: false, pause: false, resume: false, retry: false, cancel: false }
+    const task = summary('waiting_user', 'pending')
+    task.capabilities = { approve: false, pause: false, resume: false, retry: false, cancel: false, evidence: true }
     await mountView(task)
     await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
     expect(button('审批并执行')).toBeUndefined()
     expect(wrapper!.get('.task-workspace-action a').text()).toBe('前往确认')
+    controls().forEach(control => expect(control).not.toHaveBeenCalled())
+  })
+
+  it('keeps an ordinary waiting task without an approval action', async () => {
+    await mountView(summary('waiting_user'))
+    await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
+    expect(taskList.value[0].payload).toMatchObject({
+      stateDimensions: { approval_status: 'unknown' }, capabilities: { approve: false },
+    })
+    expect(button('审批并执行')).toBeUndefined()
+    expect(api.getRun).not.toHaveBeenCalled()
     controls().forEach(control => expect(control).not.toHaveBeenCalled())
   })
 
@@ -312,7 +328,7 @@ describe('shipped chat Mod task navigation', () => {
 
   it('retains the fresh-grant refusal at the real task bridge', async () => {
     const { bridge } = await mountView()
-    api.getRun.mockResolvedValue({ success: true, data: summary().active_run, approval: {} })
+    api.getRun.mockResolvedValue({ success: true, data: summary('waiting_user', 'pending').active_run, approval: {} })
     await bridge.approveTask(taskList.value[0].id)
     expect(bridge.taskControlStates.value[taskList.value[0].id]).toMatchObject({ needsVerification: true, error: expect.stringContaining('审批未确认成功') })
     expect(api.continueRun).not.toHaveBeenCalled()

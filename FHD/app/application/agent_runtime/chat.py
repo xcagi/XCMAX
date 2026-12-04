@@ -101,6 +101,15 @@ def runtime_chat_files(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -> dict[str, Any]:
+    from app.application.agent_orchestrator.run_state_dimensions import STATE_DIMENSION_FIELDS
+    from app.domain.task_lifecycle.results import STATE_DIMENSION_PROTOCOL
+
+    saved_dimensions = result.get("state_dimensions")
+    saved_dimensions = saved_dimensions if isinstance(saved_dimensions, dict) else {}
+    dimensions = {
+        key: str(saved_dimensions.get(key) or "unknown") for key in STATE_DIMENSION_FIELDS
+    }
+    dimensions["state_protocol"] = STATE_DIMENSION_PROTOCOL
     state = str(result.get("execution_state") or result.get("exit_status") or "failed")
     reconciling = (
         "reconciliation_required" in execution_result_states(result)
@@ -174,6 +183,7 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
         "run_id": result.get("run_id"),
         "agent_run_id": result.get("run_id"),
         "execution_state": state,
+        "state_dimensions": dimensions,
         **({"execution_started": False} if qualification_blocked else {}),
         "business_completed": result.get("business_completed") is True,
         "verified_operations": result.get("verified_operations") is True,
@@ -198,6 +208,7 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
             "runtime": _RUNTIME_KIND,
             "run_id": result.get("run_id"),
             "execution_state": state,
+            "state_dimensions": dimensions,
             "business_completed": result.get("business_completed") is True,
             "business_receipts": result.get("business_receipts", []),
             "tool_calls": result.get("tool_calls", []),
@@ -214,6 +225,10 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
             "failure_stage": result.get("failure_stage", ""),
             "failure_kind": result.get("failure_kind", ""),
             "model_request_attempts": result.get("model_request_attempts", 0),
+            "provider": result.get("provider", ""),
+            "model": result.get("model", ""),
+            "llm_trace": result.get("llm_trace", {}),
+            "context_compression": result.get("context_compression", {}),
             "active_seconds": result.get("active_seconds"),
             **({"data": {"approval_card": card}} if card else {}),
         },

@@ -71,6 +71,8 @@ COPY --chown=appuser:appuser alembic /app/alembic
 COPY --chown=appuser:appuser alembic.ini /app/alembic.ini
 COPY --chown=appuser:appuser resources /app/resources
 COPY --from=builder --chown=appuser:appuser /build/memory-model /app/resources/models/fastembed
+COPY --chown=appuser:appuser mods_admin /app/mods_admin
+ENV XCAGI_ADMIN_MODS_ROOT=/app/mods_admin
 COPY --chown=appuser:appuser templates/admin-vue-dist /app/templates/admin-vue-dist
 
 COPY --chown=appuser:appuser gunicorn_config.py /app/gunicorn_config.py

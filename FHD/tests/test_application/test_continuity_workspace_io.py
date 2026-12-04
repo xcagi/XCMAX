@@ -29,27 +29,34 @@ def test_tool_claim_rejects_unavailable_platform_lock_before_touching_state(monk
     assert error.value.errno == errno.ENOTSUP
 
 
-def test_atomic_ledger_roundtrip_preserves_business_state(tmp_path):
+def test_legacy_ledger_read_preserves_business_state(tmp_path):
+    path = ledger_path(tmp_path)
+    path.parent.mkdir()
+    path.write_text(
+        json.dumps({"tasks": {"t": {"business_data": {"amount": 31, "customer": "hello"}}}})
+    )
+    original = path.read_bytes()
     r = runtime(tmp_path)
-    r.state["tasks"]["t"] = {"business_data": {"amount": 31, "customer": "hello"}}
-    with r._exclusive():
-        r._write()
-        r._read()
+    r._read()
     assert load_employee_task_ledger(tmp_path) == r.state
-    assert ledger_path(tmp_path).stat().st_mode & 0o777 == 0o600
-    assert not list((tmp_path / ".xcmax").glob(".ledger-*.tmp"))
+    assert r.state["tasks"]["t"]["business_data"]["amount"] == 31
+    assert path.read_bytes() == original
+    assert not hasattr(r, "_write")
+    assert not list(path.parent.glob("*.lock"))
 
 
 @pytest.mark.parametrize("leaf", ["employee_task_ledger.json", "employee_task_ledger.lock"])
-def test_reject_leaf_symlink(tmp_path, leaf):
-    d = tmp_path / ".xcmax"
-    d.mkdir()
+def test_legacy_reader_rejects_ledger_links_and_never_opens_lock(tmp_path, leaf):
+    directory = tmp_path / ".xcmax"
+    directory.mkdir()
     outside = tmp_path / "outside"
     outside.write_text("{}")
-    (d / leaf).symlink_to(outside)
-    with pytest.raises(OSError):
-        with runtime(tmp_path)._exclusive():
+    (directory / leaf).symlink_to(outside)
+    if leaf.endswith(".json"):
+        with pytest.raises(OSError):
             runtime(tmp_path)._read()
+    else:
+        assert load_employee_task_ledger(tmp_path)["tasks"] == {}
     assert outside.read_text() == "{}"
 
 
@@ -58,8 +65,7 @@ def test_reject_parent_symlink(tmp_path):
     outside.mkdir()
     (tmp_path / ".xcmax").symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        with runtime(tmp_path)._exclusive():
-            pass
+        runtime(tmp_path)._read()
     assert not list(outside.iterdir())
 
 
@@ -69,20 +75,31 @@ def test_reject_workspace_ancestor_symlink(tmp_path):
     alias = tmp_path / "alias"
     alias.symlink_to(real, target_is_directory=True)
     with pytest.raises(OSError):
-        with runtime(alias)._exclusive():
-            pass
+        runtime(alias)._read()
 
 
-def test_ledger_stays_on_locked_directory_after_rename(tmp_path):
-    r = runtime(tmp_path)
-    with r._exclusive():
-        (tmp_path / ".xcmax").rename(tmp_path / "old")
-        (tmp_path / ".xcmax").mkdir()
-        r.state["tasks"]["t"] = {"result": "ok"}
-        r._write()
-        r._read()
-    assert not ledger_path(tmp_path).exists()
-    assert json.loads((tmp_path / "old/employee_task_ledger.json").read_text())["tasks"]["t"]
+def test_ledger_read_stays_on_pinned_directory_after_rename(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from app.application.employee_runtime import task_continuity
+
+    path = ledger_path(tmp_path)
+    path.parent.mkdir()
+    path.write_text(json.dumps({"tasks": {"original": {"result": "original-receipt"}}}))
+    original_open = task_continuity.workspace_file
+
+    @contextmanager
+    def replace_after_directory_open(fd, name, flags, mode):
+        path.parent.rename(tmp_path / "old")
+        path.parent.mkdir()
+        path.write_text(json.dumps({"tasks": {"replacement": {"result": "foreign"}}}))
+        with original_open(fd, name, flags, mode) as handle:
+            yield handle
+
+    monkeypatch.setattr(task_continuity, "workspace_file", replace_after_directory_open)
+    state = load_employee_task_ledger(tmp_path)
+    assert state["tasks"] == {"original": {"result": "original-receipt"}}
+    assert json.loads(path.read_text())["tasks"] == {"replacement": {"result": "foreign"}}
 
 
 def test_reject_hardlinked_ledger(tmp_path):
@@ -109,8 +126,13 @@ def test_body_cannot_supply_authority(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["../outside", "/absolute", r"a\b", "a:b", ".."])
-def test_tool_name_not_a_path(tmp_path, name):
-    assert runtime(tmp_path)._execute_named_tool(name, {}, "t")["error_code"] == "tool_invalid"
+def test_retired_tools_cannot_execute_a_path(tmp_path, name):
+    result = runtime(tmp_path).dispatch(
+        "clerk", "", {"op": "run_tools", "task_id": "task_original", "tool": name}
+    )
+    assert result["error_code"] == "legacy_continuity_reconciliation_required"
+    assert not hasattr(runtime(tmp_path), "_execute_named_tool")
+    assert not ledger_path(tmp_path).exists()
 
 
 def test_identity_roundtrip_and_link_rejection(tmp_path):
@@ -133,49 +155,21 @@ def test_identity_parent_link_rejected(tmp_path):
     assert load_identity_card(tmp_path, "clerk") == (None, "handoff_identity_unverified")
 
 
-def test_shared_runtime_dispatch_serializes_ledger_descriptor(tmp_path):
+def test_shared_runtime_retirement_never_creates_mutable_ledger(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
 
     r = runtime(tmp_path)
-    entered, release, second_started = Event(), Event(), Event()
-    seen = []
-
-    def metrics(actor, text, payload, **kwargs):
-        fd = r._ledger_fd
-        assert fd is not None
-        os.fstat(fd)
-        seen.append(text)
-        if text == "first":
-            entered.set()
-            assert release.wait(3)
-            assert r._ledger_fd == fd
-            os.fstat(fd)
-        r.state["side_effects"][text] = {"invocations": 1}
-        r._write()
-        return {"ok": True}
-
-    r._metrics_op = metrics
-
-    def second():
-        second_started.set()
-        return r.dispatch("clerk", "second", {"op": "metrics"})
-
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(r.dispatch, "clerk", "first", {"op": "metrics"})
-        assert entered.wait(3)
-        other = pool.submit(second)
-        assert second_started.wait(3)
-        try:
-            assert not other.done()
-            assert seen == ["first"]
-        finally:
-            release.set()
-        assert first.result(timeout=3)["ok"]
-        assert other.result(timeout=3)["ok"]
-    assert seen == ["first", "second"]
-    assert r._ledger_fd is None
-    assert set(load_employee_task_ledger(tmp_path)["side_effects"]) == {"first", "second"}
+        requests = [
+            pool.submit(r.dispatch, "clerk", "", {"op": op, "task_id": "task_original"})
+            for op in ("run_tools", "restart")
+        ]
+        assert all(
+            request.result(timeout=3)["error_code"] == "legacy_continuity_reconciliation_required"
+            for request in requests
+        )
+    assert not (tmp_path / ".xcmax").exists()
+    assert not hasattr(r, "_ledger_fd")
 
 
 @pytest.mark.parametrize("capability", ["O_DIRECTORY", "supports_dir_fd", "supports_fd"])
@@ -186,39 +180,40 @@ def test_identity_fails_closed_when_secure_handles_unavailable(tmp_path, monkeyp
     monkeypatch.delattr(os, capability)
     assert load_identity_card(tmp_path, "clerk") == (None, "handoff_identity_unverified")
     with pytest.raises(OSError, match="secure workspace handles are unavailable"):
-        with runtime(tmp_path)._exclusive():
-            pass
+        runtime(tmp_path)._read()
 
 
 def test_restart_and_metrics_do_not_expose_or_mutate_other_tenants(tmp_path):
+    path = ledger_path(tmp_path)
+    path.parent.mkdir()
+    path.write_text(
+        json.dumps(
+            {
+                "tasks": {"private-task": {"goal": "private-owner-data", "tenant_id": "foreign"}},
+                "side_effects": {"foreign-private-key": {"invocations": 2}},
+            }
+        )
+    )
+    original = path.read_bytes()
     r = runtime(tmp_path)
-    first = r.dispatch("clerk", "owner one", {"op": "start", "tenant_id": "t1", "user_id": "u1"})
-    second = r.dispatch("clerk", "owner two", {"op": "start", "tenant_id": "t2", "user_id": "u2"})
-    own, foreign = first["task_id"], second["task_id"]
-    r.state["side_effects"]["foreign-private-key"] = {"task_id": foreign, "invocations": 2}
-    r.state["tool_calls"]["foreign-call"] = {
-        "task_id": foreign,
-        "step_id": "s",
-        "status": "running",
-        "submit_pid": 0,
-        "tool_call_id": "foreign-call",
-    }
-    r._write()
-    denied = r.dispatch(
-        "clerk", "", {"op": "restart", "task_id": foreign, "tenant_id": "t1", "user_id": "u1"}
-    )
-    assert not denied["success"] and denied["error_code"] == "unauthorized"
-    assert "owner two" not in json.dumps(denied)
-    result = r.dispatch(
-        "clerk", "", {"op": "restart", "task_id": own, "tenant_id": "t1", "user_id": "u1"}
-    )
-    assert result["success"]
-    assert result["restart"]["inflight_recovered"] == []
-    assert r.state["tool_calls"]["foreign-call"]["status"] == "running"
-    metrics = r.dispatch("clerk", "", {"op": "metrics", "tenant_id": "t1", "user_id": "u1"})
-    assert metrics["duplicate_side_effects"] == 0
-    assert "foreign-private-key" not in json.dumps(metrics)
-    assert r.duplicate_side_effects() == ["foreign-private-key"]  # Internal audit stays global.
+    for operation in ("restart", "metrics"):
+        result = r.dispatch(
+            "clerk",
+            "",
+            {
+                "op": operation,
+                "task_id": "private-task",
+                "tenant_id": "claimed",
+                "user_id": "claimed",
+            },
+        )
+        assert result["success"] is False
+        assert result["error_code"] == "legacy_continuity_reconciliation_required"
+        assert "private-owner-data" not in json.dumps(result)
+        assert "foreign-private-key" not in json.dumps(result)
+    r._read()
+    assert r.duplicate_side_effects() == ["foreign-private-key"]
+    assert path.read_bytes() == original
 
 
 def test_windows_identity_adapter_uses_pinned_native_read_contract(tmp_path, monkeypatch):
@@ -302,11 +297,10 @@ def test_windows_claim_rejects_before_ledger_or_lock_access(windows_continuity_w
     assert rejected.value.errno == errno.ENOTSUP
 
 
-def test_employee_entry_explicit_workspace_wins_over_nested_body(tmp_path):
-    from app.application.employee_runtime.agent import EmployeeAgent
-
+def test_untrusted_body_cannot_create_continuity_ledger(tmp_path):
     foreign = tmp_path / "foreign"
-    result = EmployeeAgent("clerk").run(
+    result = maybe_continue_employee_task(
+        "clerk",
         "start",
         {
             "continuity_action": "start",
@@ -314,8 +308,8 @@ def test_employee_entry_explicit_workspace_wins_over_nested_body(tmp_path):
             "tenant_id": "t1",
             "user_id": "u1",
         },
-        workspace_root=str(tmp_path),
+        workspace_root=tmp_path,
     )
-    assert result["success"]
-    assert ledger_path(tmp_path).is_file()
+    assert result["success"] is False and result["error_code"] == "tool_identity_required"
+    assert not ledger_path(tmp_path).exists()
     assert not foreign.exists()

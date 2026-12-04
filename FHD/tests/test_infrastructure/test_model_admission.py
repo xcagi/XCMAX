@@ -1,6 +1,7 @@
 """Model isolation and concurrent breaker recovery at the existing admission boundary."""
 
 import asyncio
+import itertools
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Barrier, Event, Lock
@@ -15,8 +16,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.infrastructure.llm import model_admission as admission
 
 
-@pytest.fixture(autouse=True)
-def gates(monkeypatch):
+@pytest.fixture(autouse=True, params=["memory", "redis"])
+def gates(monkeypatch, request):
     monkeypatch.setattr(admission, "_MODEL_BREAKERS", {})
     monkeypatch.setattr(admission, "_MODEL_INFLIGHT", 0)
     monkeypatch.setattr(admission, "_MODEL_ROUTE_INFLIGHT", {})
@@ -28,7 +29,23 @@ def gates(monkeypatch):
     monkeypatch.setenv("XCAGI_MODEL_MAX_INFLIGHT_PER_ACTOR", "4")
     clock = [100.0]
     monkeypatch.setattr(admission.time, "monotonic", lambda: clock[0])
+    from app.utils.resilience import rate_limiter
+
+    if request.param == "redis":
+        import fakeredis
+        from redis.client import Pipeline
+
+        server = fakeredis.FakeServer()
+        clients = [fakeredis.FakeRedis(server=server, decode_responses=True) for _ in range(2)]
+        connections = itertools.cycle(clients)
+        monkeypatch.setattr(rate_limiter, "_get_redis_client", lambda: next(connections))
+        monkeypatch.setattr(Pipeline, "time", lambda self: (int(clock[0]), 0))
+    else:
+        clients = []
+        monkeypatch.setattr(rate_limiter, "_get_redis_client", lambda: None)
     yield clock
+    for client in clients:
+        client.close()
     assert admission._MODEL_INFLIGHT == 0
     assert admission._MODEL_ROUTE_INFLIGHT == {}
     assert admission._MODEL_ACTOR_INFLIGHT == {}

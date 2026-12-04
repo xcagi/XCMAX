@@ -18,6 +18,7 @@ class DatasetAccessContext:
     permissions: frozenset[str] = field(default_factory=frozenset)
     is_admin: bool = False
     mod_id: str = ""
+    source_authorization: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {

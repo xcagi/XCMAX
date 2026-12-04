@@ -64,7 +64,12 @@ def test_writer_receipt_waits_for_independent_qc_without_latching_unknown(
 def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     workbook_runtime, replaced_attempt, interrupted_parent
 ):
+    from app.application.agent_orchestrator.trace_observation import ENVELOPE_KEY
     from app.db.models.agent import AgentTaskRecord
+    from app.infrastructure.xiaox.receipt_projection import (
+        project_receipt_state,
+        valid_receipt_projection_update,
+    )
 
     state = workbook_runtime
     child = state.approve(state.invoke("qc-recovery", state.params))
@@ -76,6 +81,7 @@ def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     prior.update(state="running")
     prior["receipt"].update(status="running", success=False, verified=False)
     parent = state.repository.get(state.parent.run_id)
+    original_parent = copy.deepcopy(parent)
     parent.metadata["xiaox_runtime"]["runtime_status"] = "completed"
     parent.metadata.update(
         runtime_completion_mode="auto",
@@ -89,13 +95,26 @@ def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     if interrupted_parent:
         parent.status = "unknown"
         parent.error = "启动清扫误判等待中的父任务"
-    state.repository.save(parent)
+    # Model the host writer's snapshot CAS; ordinary saves cannot replace
+    # another phase's already committed runtime evidence.
+    assert state.repository.save_if_unchanged(parent, original_parent)
     if replaced_attempt:
         with state.actor.factory.begin() as db:
             task = db.query(AgentTaskRecord).filter_by(task_id=rows[0]["child_task_id"]).one()
             task.run_count = 2
 
     current = state.repository.get(parent.run_id)
+    if not replaced_attempt:
+        projected = project_receipt_state(current, rows, verified_child_recovery=True)
+        assert projected is not None
+        original_projection = copy.deepcopy(projected.to_dict())
+        assert valid_receipt_projection_update(projected, current, verified_child_recovery=True)
+        assert projected.to_dict() == original_projection
+        forged = copy.deepcopy(projected)
+        # Skipping the first new event must not become valid when its ID is
+        # normalized; the second event must reference its immediate predecessor.
+        forged.events[-1].data[ENVELOPE_KEY]["previous_event_id"] = current.events[-1].event_id
+        assert not valid_receipt_projection_update(forged, current, verified_child_recovery=True)
     reconciled = state.queue.reconcile_xiaox_receipts(state.repository, current)
     if replaced_attempt:
         assert reconciled is None
@@ -212,6 +231,7 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     request_key = canonical_digest({"turn_id": turn, "owner": parent.user_id})
     worker_turn = "queue_" + canonical_digest([parent.run_id, request_key])
     parent = state.repository.get(parent.run_id)
+    before_queue_commit = copy.deepcopy(parent)
     parent.metadata["runtime_requests"] = {
         request_key: {"turn_id": turn, "state": "admitted"},
         canonical_digest({"turn_id": worker_turn, "owner": parent.user_id}): {
@@ -225,7 +245,7 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     ledger.update(coordinator_active=False, revoked=True)
     parent.status = "failed"
     parent.metadata.update(non_retryable=True, recovery={"state": "manual_reconciliation_required"})
-    state.repository.save(parent)
+    assert state.repository.save_if_unchanged(parent, before_queue_commit)
     state.queue.enqueue(parent, requested_by=parent.user_id)
     assert (claim := state.queue.claim("stopped-worker", lease_seconds=60)).run_id == parent.run_id
     conversations = TaskConversationStore()
@@ -298,19 +318,17 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     call = next(iter(forged.metadata["xiaox_runtime"]["calls"].values()))
     call["child_task_id"] += "-forged"
     with pytest.raises(ValueError, match="original time budget child binding"):
-        state.repository.save(forged)
-    assert state.repository.get(parent.run_id).to_dict() == parent_before.to_dict()
-    # The normal write gate rejects rebinding. Inject storage corruption to
-    # retain the separate history-reader check against a damaged SQL snapshot.
+        state.repository.save(copy.deepcopy(forged))
+    assert assistant() == restored
+    # The stale save is rejected by evidence preservation. Exercise the reader
+    # against actual storage corruption without weakening that write guard.
     with state.actor.factory.begin() as db:
-        record = db.get(AgentRunRecord, parent.run_id)
-        original_payload = record.payload_json
-        record.payload_json = json.dumps(forged.to_dict(), ensure_ascii=False)
-    try:
-        assert assistant() == stale
-    finally:
-        with state.actor.factory.begin() as db:
-            db.get(AgentRunRecord, parent.run_id).payload_json = original_payload
+        db.get(AgentRunRecord, forged.run_id).payload_json = json.dumps(forged.to_dict())
+    assert assistant() == stale
+    with state.actor.factory.begin() as db:
+        db.get(AgentRunRecord, parent_before.run_id).payload_json = json.dumps(
+            parent_before.to_dict()
+        )
     assert assistant() == restored
 
     app = FastAPI()

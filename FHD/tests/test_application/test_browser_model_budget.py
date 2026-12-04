@@ -26,6 +26,7 @@ from app.infrastructure.xiaox.model_gateway import MODEL_PATH, router
 from app.infrastructure.xiaox.policy import ModelRoute
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 
 @pytest.fixture
@@ -98,6 +99,10 @@ def browser_model(trusted_actor, monkeypatch, tmp_path, request):
     )
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id, runtime_config=route.runtime_identity())
+    admitted = store.update(
+        parent.run_id,
+        lambda run, _metadata: freeze_inventory(run, [{"source": "读取页面结果", "kind": "read"}]),
+    )
     store.update(
         parent.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60)
     )
@@ -110,6 +115,9 @@ def browser_model(trusted_actor, monkeypatch, tmp_path, request):
         grant=grant,
         route=route,
         credential=credential,
+        inventory_calls=admitted.run.llm_calls,
+        inventory_requests=admitted.metadata["model_requests"],
+        inventory_cost_units=admitted.run.metadata["ai_cost_units_total"],
         model_requests=[],
         browser_requests=[],
         on_model=None,
@@ -195,8 +203,9 @@ def test_browser_model_uses_qualified_output_capacity_and_actual_usage(browser_m
     body = json.loads(state.model_requests[0].content)
     assert body["max_output_tokens"] == (2048 if maximum is None else maximum)
     saved = state.repository.get(state.parent.run_id)
-    assert saved.llm_calls[0].total_tokens == 2000
-    assert saved.metadata["ai_cost_units_total"] == 2
+    assert saved.llm_calls[:-1] == state.inventory_calls
+    assert saved.llm_calls[-1].total_tokens == 2000
+    assert saved.metadata["ai_cost_units_total"] == state.inventory_cost_units + 2
     assert saved.metadata["reserved_cost_units"] == 0
     assert ledger.get_model_wallet(saved.user_id)["balance_units"] == 98
 
@@ -206,7 +215,10 @@ def test_browser_rejects_output_above_qualified_capacity_before_reserving(browse
     assert state.post(max_output_tokens=4096).status_code == 400
     assert state.model_requests == state.browser_requests == []
     assert ledger.get_model_wallet(state.parent.user_id)["balance_units"] == 100
-    assert state.store.get(state.parent.run_id).metadata.get("model_requests", {}) == {}
+    assert (
+        state.store.get(state.parent.run_id).metadata.get("model_requests", {})
+        == state.inventory_requests
+    )
 
 
 @pytest.mark.parametrize("insufficient", ["task", "wallet"])
@@ -234,9 +246,9 @@ def test_browser_single_action_receives_budget_after_actual_model_settlement(bro
     assert len(state.browser_requests) == 1, receipt
     assert receipt["verified"] is True, receipt
     call = state.store.get(state.parent.run_id).metadata["calls"]["read-original-browser-page"]
-    assert call["budget_units"] == 98
+    assert call["budget_units"] == 98 - state.inventory_cost_units
     child = state.repository.get(call["child_run_id"])
-    assert child.metadata["ai_cost_budget_units"] == 98
+    assert child.metadata["ai_cost_budget_units"] == 98 - state.inventory_cost_units
     assert len(child.steps) == 1 and child.steps[0].tool_id == "browser"
     assert child.steps[0].action == "observe"
 
@@ -247,8 +259,13 @@ def test_unknown_model_usage_keeps_reservation_and_blocks_browser_continuation(b
     assert state.post().status_code == 502
     saved = state.store.get(state.parent.run_id)
     assert saved.metadata["model_reconciliation_required"] is True
-    assert {row["state"] for row in saved.metadata["model_requests"].values()} == {"unknown"}
-    assert saved.run.metadata["reserved_cost_units"] == 32 and saved.run.llm_calls == []
+    calls = saved.metadata["model_requests"]
+    assert {key: calls[key] for key in state.inventory_requests} == state.inventory_requests
+    assert {row["state"] for key, row in calls.items() if key not in state.inventory_requests} == {
+        "unknown"
+    }
+    assert saved.run.metadata["reserved_cost_units"] == 32
+    assert saved.run.llm_calls == state.inventory_calls
     assert ledger.get_model_wallet(saved.run.user_id)["balance_units"] == 68
     assert state.post().status_code == 409
     assert len(state.model_requests) == 1
@@ -375,6 +392,6 @@ def test_model_callback_rechecks_original_api_key_before_reservation(browser_mod
         assert state.model_requests == state.browser_requests == []
         assert ledger.get_model_wallet(state.parent.user_id)["balance_units"] == 100
         saved = state.store.get(state.parent.run_id)
-        assert saved.metadata.get("model_requests", {}) == {}
+        assert saved.metadata.get("model_requests", {}) == state.inventory_requests
         assert saved.run.metadata.get("reserved_cost_units", 0) == 0
-        assert saved.run.llm_calls == []
+        assert saved.run.llm_calls == state.inventory_calls

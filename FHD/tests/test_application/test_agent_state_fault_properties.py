@@ -211,12 +211,18 @@ def test_fault_machine_teardown_retires_reconnected_queues():
     machine = DurableLifecycleFaultMachine()
     directory = Path(machine.directory.name)
     # Hypothesis and traceback frames may retain both sides of a reconnect.
-    _original_queue = machine.queue
+    original_queue = machine.queue
     try:
+        set_task_execution_repository_for_tests(original_queue)
+        assert locate_task_execution(machine.run.run_id)[0] is original_queue
         machine.restart()
-        assert locate_task_execution(machine.run.run_id)[0] in (_original_queue, machine.queue)
+        # Reconnects must explicitly bind the authoritative queue; retained
+        # repository objects are never scanned to discover another task owner.
+        set_task_execution_repository_for_tests(machine.queue)
+        assert locate_task_execution(machine.run.run_id)[0] is machine.queue
         machine.teardown()
         assert not directory.exists()
+        assert locate_task_execution(machine.run.run_id) == (None, None)
         assert locate_task_execution("next-test-task") == (None, None)
     finally:
         set_task_execution_repository_for_tests(None)

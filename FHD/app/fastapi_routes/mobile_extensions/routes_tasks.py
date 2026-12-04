@@ -50,6 +50,8 @@ def task_summary(task: Any) -> dict[str, Any]:
     metadata = payload.get("metadata")
     if not isinstance(metadata, dict):
         metadata = {}
+    dimensions = metadata.get("state_dimensions")
+    dimensions = dimensions if isinstance(dimensions, dict) else {}
     progress = payload.get("progress")
     if not isinstance(progress, dict):
         progress = {}
@@ -87,6 +89,15 @@ def task_summary(task: Any) -> dict[str, Any]:
         "attempt": payload.get("attempt"),
         "title": str(payload.get("title") or ""),
         "status": str(payload.get("status") or ""),
+        **{
+            key: str(payload.get(key) or dimensions.get(key) or "unknown")
+            for key in (
+                "execution_status",
+                "approval_status",
+                "verification_status",
+                "delivery_status",
+            )
+        },
         "attention_state": str(payload.get("attention_state") or ""),
         "approval_required": bool(payload.get("approval_required")),
         "workspace_id": str(payload.get("workspace_id") or ""),

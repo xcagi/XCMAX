@@ -260,6 +260,7 @@ export function useAgentRunEventSync(options: UseAgentRunEventSyncOptions) {
       && observations.get(normalizedRunId) === observation
     const afterEventId = lastEventByRunId.get(normalizedRunId)
     let run: AgentRun | undefined
+    let snapshotRevision = 0
     const publish = () => {
       if (!isCurrent()) return
       const events = eventsByRunId.get(normalizedRunId) || []
@@ -275,14 +276,33 @@ export function useAgentRunEventSync(options: UseAgentRunEventSyncOptions) {
     // it arrives, and retain the last known task when diagnostics are unavailable.
     await Promise.all([
       (async () => {
+        const revision = snapshotRevision
         const response = await agentRunsApi.getRun(normalizedRunId).catch(() => undefined)
-        if (!isCurrent() || response?.data?.run_id !== normalizedRunId) return
+        if (!isCurrent() || revision !== snapshotRevision || response?.data?.run_id !== normalizedRunId) return
         run = response.data
         completeFirstAiTaskFromRun(run)
         publish()
       })(),
       (async () => {
-        const response = await agentRunsApi.listEvents(normalizedRunId, afterEventId ? { after_event_id: afterEventId } : {}).catch(() => undefined)
+        const response = await agentRunsApi.listEvents(normalizedRunId, afterEventId ? { after_event_id: afterEventId } : {}).catch(async (error: unknown) => {
+          const failure = asRecord(error)
+          if (!isCurrent() || failure.status !== 409 || asRecord(failure.data).error_code !== 'observation_cursor_expired') return
+          const revision = ++snapshotRevision
+          const snapshot = (await agentRunsApi.getRun(normalizedRunId).catch(() => undefined))?.data
+          if (!isCurrent() || revision !== snapshotRevision || snapshot?.run_id !== normalizedRunId || !Array.isArray(snapshot.events)) return
+          if (snapshot.events.some(event => event.run_id !== normalizedRunId || !event.event_id)) return
+          run = snapshot
+          // Rebuild the view from the original ledger. Historical events are a
+          // baseline, not fresh tool notifications or permission to resubmit.
+          const baseline = asArray<AgentRunEvent>(snapshot.events).filter(event => event.run_id === normalizedRunId && event.event_id)
+          eventsByRunId.set(normalizedRunId, baseline)
+          for (const event of baseline) notifiedTemplateEvents.add(event.event_id)
+          const cursor = baseline.at(-1)?.event_id
+          if (cursor) lastEventByRunId.set(normalizedRunId, cursor)
+          else lastEventByRunId.delete(normalizedRunId)
+          publish()
+          return agentRunsApi.listEvents(normalizedRunId, cursor ? { after_event_id: cursor } : {}).catch(() => undefined)
+        })
         if (!isCurrent()) return
         const incoming = Array.isArray(response?.data) ? response.data : []
         if (!incoming.length) return

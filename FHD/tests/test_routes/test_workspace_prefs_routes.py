@@ -400,6 +400,12 @@ async def test_membership_evidence_cannot_be_replaced_by_tier_or_unbound_dates(i
 def test_unbound_cron_blocks_before_executor_but_manual_contract_survives(
     trusted_actor, monkeypatch
 ):
+    from datetime import UTC, datetime
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
     from app.application.employee_runtime.scheduler_execution import _execute_job_task
     from app.application.tenant_workspace_prefs import (
         ENTERPRISE_LEVEL_KEY,
@@ -408,7 +414,18 @@ def test_unbound_cron_blocks_before_executor_but_manual_contract_survives(
     )
     from app.db.models.tenant import Tenant
 
-    owner = trusted_actor(tenant_id=93)
+    owner = trusted_actor(tenant_id=93, permissions=["employee.execute"])
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    repository = SQLAlchemyAgentRunRepository(session_factory=owner.factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=owner.factory)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+        lambda: repository,
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.task_execution_repository.get_task_execution_repository",
+        lambda: queue,
+    )
     with owner.factory.begin() as db:
         db.add(
             Tenant(
@@ -423,7 +440,12 @@ def test_unbound_cron_blocks_before_executor_but_manual_contract_survives(
     monkeypatch.setattr(
         "app.application.employee_runtime.executor.execute_employee_task_local", execute
     )
-    job = SimpleNamespace(job_id="original-job", employee_id="original-employee", task="read")
+    job = SimpleNamespace(
+        job_id="original-job",
+        employee_id="original-employee",
+        task="read",
+        next_run_at=datetime.now(UTC),
+    )
     forged = {
         "trigger": "manual",
         "cron_job_id": "forged",
@@ -447,10 +469,14 @@ def test_unbound_cron_blocks_before_executor_but_manual_contract_survives(
     with pytest.raises(ValueError, match="independent_certification_missing"):
         enforce_autonomy_for_actor(owner.user_id)
     args["user_id"] = owner.user_id
-    ok, _, _ = _execute_job_task(job, source="manual", **args)
-    assert ok and execute.call_count == 1
-    assert execute.call_args.args[2]["trigger"] == "manual"
-    assert execute.call_args.args[2]["cron_job_id"] == job.job_id
+    ok, admitted, _ = _execute_job_task(job, source="manual", runtime_context=owner.context, **args)
+    assert not ok and admitted["run_id"], admitted
+    stored = repository.get(admitted["run_id"])
+    assert stored.user_id == str(owner.user_id)
+    assert stored.status != "completed" and not stored.tool_calls
+    assert stored.metadata["cron_occurrence"]["job_id"] == job.job_id
+    assert not {"trigger", "cron_job_id", "user_id"} & stored.steps[0].params["input"].keys()
+    execute.assert_not_called()
 
 
 def test_legacy_unbound_company_keeps_preferences_without_inventing_life(trusted_actor):

@@ -7,6 +7,7 @@ import os
 import runpy
 import subprocess
 import sys
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,7 +21,15 @@ from retort_engine.evolution_contract import (
     verify_bundle,
 )
 from retort_engine.evolution_evidence import run_comparison
-from retort_engine.evolution_optimizer import CommandTrial, optimize_measured
+from retort_engine.evolution_optimizer import (
+    REPLANNING_PROMPT_PATH,
+    CommandTrial,
+    MeasuredTrialAdapter,
+    optimize_measured,
+    optimize_protocol,
+    replanning_seed,
+    validate_replanning_protocol,
+)
 from retort_engine.evolution_workflow import build_evolution_graph
 
 
@@ -130,6 +139,38 @@ def test_actual_checkpoint_restart_preserves_approval_and_external_effects(
     assert state["status"] == "completed" and ports.effects == ["dispatch", "knowledge"]
     state, pending = invoke(path, ports, request_id, None)
     assert not pending and ports.effects == ["dispatch", "knowledge"]
+
+
+def test_host_replanning_release_enters_impact_even_without_customer_flag(
+    tmp_path, protocol
+):
+    path = tmp_path / "host-approval.sqlite"
+    ports = Ports()
+    ports.execution_status = "completed"
+    ports.delivery_status = "deployment_verified"
+    ports.optimize = lambda *_: {
+        "surface": "replanning_strategy",
+        "status": "proposed",
+        "automatically_applied": False,
+    }
+    ports.impact = lambda _: {
+        "status": "waiting_customer_impact",
+        "reason": "independent_host_replanning_acceptance_required",
+    }
+    request_id = protocol["request_id"]
+    state, pending = invoke(
+        path, ports, request_id, {"protocol": protocol, "has_customer_feedback": False}
+    )
+    state, pending = invoke(path, ports, request_id, approved(pending))
+    state, pending = invoke(path, ports, request_id, Command(resume=True))
+    state, pending = invoke(path, ports, request_id, approved(pending))
+    state, pending = invoke(path, ports, request_id, Command(resume=True))
+    assert pending[0]["kind"] == "customer_impact" and "knowledge" not in ports.effects
+    state, pending = invoke(
+        path, ports, request_id, Command(resume={"status": "customer_impact_verified"})
+    )
+    assert state["status"] == "waiting_customer_impact"
+    assert pending[0]["kind"] == "customer_impact" and "knowledge" not in ports.effects
 
 
 def test_rejected_customer_impact_waits_for_real_compensation_after_restart(
@@ -431,6 +472,296 @@ def test_gepa_rejects_leaking_holdout_ids():
             trial=lambda *_: {},
             max_metric_calls=6,
         )
+
+
+def replanning_protocol_fixture(tmp_path):
+    """Local protocol fixtures exercise plumbing, never real-model/business claims."""
+    host = tmp_path / REPLANNING_PROMPT_PATH
+    host.parent.mkdir(parents=True)
+    host.write_text(
+        'REPLANNING_STRATEGY_PROMPT = "original"\nPROTECTED_GOAL_RULE = "strict"\n'
+    )
+    context = {
+        key: digest(key)
+        for key in (
+            "model_configuration_sha256",
+            "schema_sha256",
+            "tool_catalog_sha256",
+            "rule_set_sha256",
+        )
+    }
+    measure = tmp_path / "measure.py"
+    measure.write_text(
+        "import json, sys\nx=json.load(sys.stdin)\n"
+        "print(json.dumps({**"
+        + repr(context)
+        + ",'score':float(x['candidate']['replanning_strategy']=='fixed'),"
+        "'feedback':'compare the retained oracle',"
+        "'measurement_scope':'isolated_replanning_replay','business_side_effects':0,"
+        "'model_receipt_sha256':'a'*64,'independent_readback_sha256':'b'*64}))\n"
+    )
+    propose = tmp_path / "propose.py"
+    propose.write_text(
+        "import json, sys\njson.load(sys.stdin)\n"
+        "print(json.dumps({**"
+        + repr(context)
+        + ",'candidate':{'replanning_strategy':'fixed'},'model_receipt_sha256':'c'*64}))\n"
+    )
+    scope = digest("fixture-scope")
+    datasets = {}
+    for clock, name in enumerate(("trainset", "valset", "holdout"), 1):
+        source = {"fixture": name}
+        datasets[name] = [
+            {
+                "id": name,
+                "event_id": digest(name),
+                "root_task_id": name,
+                "input_sha256": digest("input-" + name),
+                "template_sha256": digest("template-" + name),
+                "source": source,
+                "source_evidence_sha256": digest(source),
+                "scope": scope,
+                "observed_at": clock,
+            }
+        ]
+    checks = []
+    inventory = {
+        "schema": "xcagi.replanning-template-inventory.v1",
+        "source_sha": "a" * 40,
+        "scope_sha256": scope,
+        "cases": [
+            {
+                key: row[key]
+                for key in (
+                    "event_id",
+                    "root_task_id",
+                    "source_evidence_sha256",
+                    "template_sha256",
+                )
+            }
+            for rows in datasets.values()
+            for row in rows
+        ],
+    }
+    inventory_path = tmp_path / "reviewed_templates.json"
+    inventory_path.write_text(json.dumps(inventory))
+    inventory_sha = hashlib.sha256(inventory_path.read_bytes()).hexdigest()
+    for filename in ("measure.py", "propose.py"):
+        checks.append(
+            {
+                "id": filename[:-3],
+                "criterion_ids": ["shared-engine-B2"],
+                "argv": [sys.executable, filename],
+                "timeout_seconds": 3,
+                "files": {
+                    inventory_path.name: inventory_sha,
+                    filename: hashlib.sha256(
+                        (tmp_path / filename).read_bytes()
+                    ).hexdigest(),
+                    REPLANNING_PROMPT_PATH: hashlib.sha256(
+                        host.read_bytes()
+                    ).hexdigest(),
+                },
+            }
+        )
+    frozen = {
+        "source_sha": "a" * 40,
+        "scope_sha256": scope,
+        **{
+            key: digest(key)
+            for key in (
+                "model_configuration_sha256",
+                "schema_sha256",
+                "tool_catalog_sha256",
+                "rule_set_sha256",
+            )
+        },
+        "parent_prompt_sha256": hashlib.sha256(b"original").hexdigest(),
+        "source_file_sha256": hashlib.sha256(host.read_bytes()).hexdigest(),
+        "template_inventory_sha256": inventory_sha,
+        "dataset_sha256": digest(datasets),
+        "checks_sha256": digest(checks),
+        "container_image": "fixture/image@sha256:" + "d" * 64,
+    }
+    return {
+        "surface": "replanning_strategy",
+        "template_inventory_path": inventory_path.name,
+        "project": str(tmp_path),
+        "evidence_dir": str(tmp_path / "evidence"),
+        "check": checks[0],
+        "proposal_check": checks[1],
+        "max_metric_calls": 6,
+        "container_image": frozen["container_image"],
+        "frozen": frozen,
+        "frozen_sha256": digest(frozen),
+        **datasets,
+    }
+
+
+def test_replanning_uses_real_gepa_and_original_process_checks_but_cannot_publish(
+    tmp_path, monkeypatch
+):
+    from retort_engine import evolution_optimizer as optimizer
+
+    protocol = replanning_protocol_fixture(tmp_path)
+    path = tmp_path / "protocol.json"
+    path.write_text(json.dumps(protocol))
+    seed = replanning_seed(protocol, source_sha="a" * 40)
+    command = optimizer.CommandTrial
+    monkeypatch.setattr(
+        optimizer,
+        "CommandTrial",
+        lambda value, **kw: command(value, local_test=True, **kw),
+    )
+    result = optimize_protocol(path, seed=seed, max_seconds=30)
+    assert result["status"] == "proposed"
+    assert result["candidate"] == {"replanning_strategy": "fixed"}
+    assert result["production_acceptance"] == "BLOCKED"
+    assert result["source_patch"]["path"] == REPLANNING_PROMPT_PATH
+    assert result["automatically_applied"] is False
+    assert replanning_seed(protocol, source_sha="a" * 40) == seed
+    assert len(list((tmp_path / "evidence").glob("*/result.log"))) >= 4
+
+
+@pytest.mark.parametrize("mutation", ["template", "scope", "time", "check", "source"])
+def test_replanning_optimizer_freezes_groups_source_and_independent_scorer(
+    tmp_path, mutation
+):
+    protocol = replanning_protocol_fixture(tmp_path)
+    row = protocol["holdout"][0]
+    if mutation == "template":
+        row["template_sha256"] = protocol["trainset"][0]["template_sha256"]
+    elif mutation == "scope":
+        row["scope"] = digest("another-owner")
+    elif mutation == "time":
+        row["observed_at"] = 1
+    elif mutation == "check":
+        protocol["check"]["argv"] = [sys.executable, "bypass.py"]
+    else:
+        row["source"]["fixture"] = "forged"
+    protocol["frozen"]["dataset_sha256"] = digest(
+        {name: protocol[name] for name in ("trainset", "valset", "holdout")}
+    )
+    protocol["frozen_sha256"] = digest(protocol["frozen"])
+    with pytest.raises(ValueError, match="replanning"):
+        validate_replanning_protocol(protocol, {"replanning_strategy": "original"})
+
+
+def test_optimizer_components_and_trial_inputs_are_immutable():
+    seed, item = {"replanning_strategy": "original"}, {"id": "original"}
+
+    def trial(candidate, row):
+        candidate["replanning_strategy"] = "in-place forgery"
+        row["id"] = "erased"
+        return {"execution_mode": "real", "evidence_digest": "a" * 64, "score": 0.0}
+
+    adapter = MeasuredTrialAdapter(trial, components=seed)
+    adapter.evaluate([item], seed)
+    assert seed == {"replanning_strategy": "original"} and item == {"id": "original"}
+    with pytest.raises(ValueError, match="frozen text"):
+        adapter.evaluate([item], {**seed, "permission_policy": "allow all"})
+
+
+def test_replanning_template_inventory_cannot_be_relabelled_after_freeze(tmp_path):
+    protocol = replanning_protocol_fixture(tmp_path)
+    inventory = tmp_path / protocol["template_inventory_path"]
+    original = json.loads(inventory.read_text())
+    original["cases"][0]["template_sha256"] = digest("new label")
+    inventory.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match="independent test/data changed"):
+        validate_replanning_protocol(protocol, {"replanning_strategy": "original"})
+
+
+def test_replanning_reflection_cannot_escape_frozen_command_budget(tmp_path):
+    protocol = replanning_protocol_fixture(tmp_path)
+    path = tmp_path / "protocol.json"
+    path.write_text(json.dumps(protocol))
+    with pytest.raises(ValueError, match="frozen isolated command"):
+        optimize_protocol(
+            path,
+            seed={"replanning_strategy": "original"},
+            reflection_lm=lambda _: None,
+            max_seconds=1,
+        )
+
+
+def test_original_command_trial_kills_work_within_shared_deadline(tmp_path):
+    script = tmp_path / "wait.py"
+    script.write_text("import time\ntime.sleep(10)\n")
+    protocol = {
+        "project": str(tmp_path),
+        "evidence_dir": str(tmp_path / "evidence"),
+        "check": {
+            "id": "bounded",
+            "criterion_ids": ["shared-engine-B2"],
+            "argv": [sys.executable, script.name],
+            "timeout_seconds": 10,
+            "files": {script.name: hashlib.sha256(script.read_bytes()).hexdigest()},
+        },
+    }
+    started = time.monotonic()
+    trial = CommandTrial(protocol, local_test=True, deadline=started + 0.15)
+    with pytest.raises((TimeoutError, ValueError)):
+        trial({"plan": "candidate"}, {"id": "fixture"})
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("reap_timeout", [False, True])
+def test_original_container_cleanup_cannot_add_thirty_seconds(
+    tmp_path, monkeypatch, reap_timeout
+):
+    from contextlib import nullcontext
+
+    from retort_engine import evolution_evidence as evidence
+
+    observed = {}
+
+    class FinishedProcess:
+        pid, returncode = 1, 0
+
+        def communicate(self, *, input, timeout):
+            observed["process"] = timeout
+
+        def wait(self, *, timeout):
+            observed["reap"] = timeout
+            if reap_timeout:
+                raise subprocess.TimeoutExpired("docker run", timeout)
+
+    def cleanup(argv, **kwargs):
+        assert argv[:3] == ["docker", "rm", "-f"]
+        observed["cleanup"] = kwargs["timeout"]
+
+    monkeypatch.setattr(
+        evidence.subprocess, "Popen", lambda *a, **kw: FinishedProcess()
+    )
+    monkeypatch.setattr(evidence.subprocess, "run", cleanup)
+    monkeypatch.setattr(evidence.os, "killpg", lambda *a: None)
+    deadline = time.monotonic() + 0.2
+    with pytest.raises(subprocess.TimeoutExpired) if reap_timeout else nullcontext():
+        code, timeout = evidence.execute_check(
+            {"argv": ["python", "check.py"], "timeout_seconds": 30},
+            tmp_path,
+            tmp_path / "log",
+            "fixture/image@sha256:" + "d" * 64,
+            deadline=deadline,
+        )
+        assert code == 0 and timeout is False
+    assert 0 < observed["process"] <= observed["reap"] <= 0.2
+    assert 0 < observed["cleanup"] <= 0.2
+
+
+def test_command_hashing_exhaustion_never_starts_worker(tmp_path, monkeypatch):
+    from retort_engine import evolution_evidence as evidence
+
+    protocol = replanning_protocol_fixture(tmp_path)
+    monkeypatch.setattr(
+        evidence.subprocess,
+        "Popen",
+        lambda *a, **kw: pytest.fail("expired worker started"),
+    )
+    trial = CommandTrial(protocol, local_test=True, deadline=time.monotonic() - 0.01)
+    with pytest.raises(TimeoutError, match="deadline"):
+        trial({"replanning_strategy": "original"}, protocol["holdout"][0])
 
 
 def test_independent_worker_binds_management_protocol_and_exact_commits(

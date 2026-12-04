@@ -141,11 +141,17 @@ class XcagiMobileEndpoints {
   static const employeeChatStreamTemplate =
       '$base/employees/{employeeId}/chat/stream';
 
+  static String superEmployeeToolId(String tool) {
+    final value = tool.trim().toLowerCase();
+    const aliases = {'claude': 'claude_code', 'cursor': 'cursor_agent'};
+    return aliases[value] ?? value;
+  }
+
   static String superEmployeeMessages(String tool) {
-    switch (tool.trim().toLowerCase()) {
-      case 'claude':
+    switch (superEmployeeToolId(tool)) {
+      case 'claude_code':
         return claudeSuperEmployeeMessages;
-      case 'cursor':
+      case 'cursor_agent':
         return cursorSuperEmployeeMessages;
       case 'trae':
         return traeSuperEmployeeMessages;
@@ -156,10 +162,10 @@ class XcagiMobileEndpoints {
   }
 
   static String superEmployeeStream(String tool) {
-    switch (tool.trim().toLowerCase()) {
-      case 'claude':
+    switch (superEmployeeToolId(tool)) {
+      case 'claude_code':
         return claudeSuperEmployeeStream;
-      case 'cursor':
+      case 'cursor_agent':
         return cursorSuperEmployeeStream;
       case 'trae':
         return traeSuperEmployeeStream;

@@ -24,11 +24,11 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.db.db_base import Base
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
-from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 reconciler = importlib.import_module("app.application.agent_orchestrator.stale_run_reconciler")
 task_dispatcher = importlib.import_module("app.application.agent_orchestrator.task_dispatcher")
@@ -515,11 +515,15 @@ def test_restart_event_and_task_commit_atomically_and_survive_reopen(tmp_path, m
 
 
 def test_long_xiaox_child_wait_is_not_an_expired_human_approval(tmp_path):
+    from app.application.agent_orchestrator.task_context import apply_task_context, task_context_of
+
     engine, factory, repo = _make_repo(tmp_path, "waiting-dependency.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory, approval_timeout_seconds=1)
     try:
         parent = AgentRun(user_id="owner", message="original delegated task", status="running")
         parent.metadata["runtime_type"] = "xiaox"
+        parent.metadata["runtime_context"] = {"tenant_id": "7", "user_id": "owner"}
+        apply_task_context(parent, parent.metadata["runtime_context"])
         repo.save(parent)
         queue.enqueue(parent)
         claim = queue.claim("parent-worker", lease_seconds=60)
@@ -530,8 +534,15 @@ def test_long_xiaox_child_wait_is_not_an_expired_human_approval(tmp_path):
             execution_count=claim.execution_count,
         )
         child = AgentRun(user_id="owner", message="human approval", status="waiting_user")
-        child.metadata["runtime_context"] = {"parent_run_id": parent.run_id}
+        child.metadata["runtime_context"] = {
+            **parent.metadata["runtime_context"],
+            "parent_run_id": parent.run_id,
+            "parent_task_id": task_context_of(parent)["task_id"],
+        }
+        apply_task_context(child, child.metadata["runtime_context"])
         repo.save(child)
+        assert repo.get(child.run_id).metadata["subtask_contract"]["parent_run_id"] == parent.run_id
+        assert child.run_id in repo.get(parent.run_id).metadata["child_results"]
         queue.enqueue_waiting_approval(child, approver="owner")
         future = (datetime.fromisoformat(parked.updated_at) + timedelta(days=2)).isoformat()
 

@@ -12,11 +12,17 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 class ChatReplies:
     def __init__(
-        self, *, complete: CompletionFn, providers: EmployeeProviders, super_reply: AiReply
+        self,
+        *,
+        complete: CompletionFn,
+        providers: EmployeeProviders,
+        super_reply: AiReply,
+        runtime_context: dict[str, Any] | None = None,
     ) -> None:
         self.complete = complete
         self.providers = providers
         self.super_reply = super_reply
+        self.runtime_context = dict(runtime_context or {})
 
     async def ai_reply(
         self,
@@ -76,10 +82,18 @@ class ChatReplies:
         )
         prompt = f"你是群聊「{group_name}」里的成员「{me}」。\n群成员有：{roster}。\n【群最近对话】\n{transcript}\n\n请以「{me}」身份回应最新这条消息，用一两句话简洁回应。"
         try:
+            from app.application.group_chat.employee_registry import _group_runtime_context
+
+            runtime = _group_runtime_context(
+                self.runtime_context, {"employee_id": employee_id, "message": prompt}
+            )
             service = self.providers.super_employee(employee_id)
             # Chat replies use the direct channel; invoke runs off the event loop.
             result = await asyncio.to_thread(
-                service.invoke, user_id=int(user_id), message=prompt, context={"mode": "chat"}
+                service.invoke,
+                user_id=int(user_id),
+                message=prompt,
+                context={**runtime, "mode": "chat"},
             )
             assistant = result.get("assistant_message") or {}
             body = str(assistant.get("body") or "").strip()

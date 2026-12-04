@@ -14,21 +14,29 @@ from app.application.agent_orchestrator.task_progress import (
     task_progress_snapshot,
 )
 from app.domain.task_lifecycle.results import (
+    STATE_DIMENSION_PROTOCOL,
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_requires_reconciliation,
 )
 
-TaskAttention = Literal["", "approval_required", "blocked", "failed", "result_unread"]
+TaskAttention = Literal[
+    "", "approval_required", "input_required", "blocked", "failed", "result_unread"
+]
 TaskControlAction = Literal["pause", "cancel", "resume"]
 TaskControlStatus = Literal["requested", "applied", "superseded", "rejected"]
 
 
-def attention_for_status(status: str) -> TaskAttention:
+def attention_for_status(
+    status: str, *, approval_status: str = "", input_required: bool = False
+) -> TaskAttention:
+    if approval_status == "pending":
+        return "approval_required"
+    if status == "waiting_input" or status == "waiting_user" and input_required:
+        return "input_required"
     return cast(
         TaskAttention,
         {
-            "waiting_user": "approval_required",
             "unknown": "blocked",
             "blocked": "blocked",
             "failed": "failed",
@@ -76,6 +84,21 @@ class AgentTask:
         self.updated_at = utc_now_iso()
 
     def to_dict(self) -> dict[str, Any]:
+        from app.application.agent_orchestrator.run_state_dimensions import STATE_DIMENSION_FIELDS
+
+        snapshot = self.metadata.get("state_dimensions")
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        dimensions = {key: str(snapshot.get(key) or "unknown") for key in STATE_DIMENSION_FIELDS}
+        attention = self.attention_state
+        if self.status in {"waiting_user", "waiting_input"} or attention in {
+            "approval_required",
+            "input_required",
+        }:
+            attention = attention_for_status(
+                self.status,
+                approval_status=dimensions["approval_status"],
+                input_required=self.metadata.get("input_required") is True,
+            )
         progress = progress_snapshot_of_task_metadata(self.metadata)
         if not progress:
             progress = fallback_task_progress_snapshot(
@@ -91,9 +114,11 @@ class AgentTask:
             "source": self.source,
             "task_type": self.task_type,
             "status": self.status,
-            "attention_state": self.attention_state,
-            "unread_count": int(self.attention_state == "result_unread"),
-            "approval_required": self.attention_state == "approval_required",
+            "state_protocol": STATE_DIMENSION_PROTOCOL,
+            **dimensions,
+            "attention_state": attention,
+            "unread_count": int(attention == "result_unread"),
+            "approval_required": dimensions["approval_status"] == "pending",
             "active_run_id": self.active_run_id,
             "root_run_id": self.root_run_id,
             "conversation_id": self.conversation_id,
@@ -137,6 +162,11 @@ class TaskControlCommand:
 
 
 def task_from_run(run: AgentRun, *, existing: AgentTask | None = None) -> AgentTask:
+    from app.application.agent_orchestrator.run_state_dimensions import (
+        run_requires_input,
+        run_state_dimensions,
+    )
+
     context = task_context_of(run)
     runtime = run.metadata.get("runtime_context")
     runtime = runtime if isinstance(runtime, dict) else {}
@@ -163,7 +193,13 @@ def task_from_run(run: AgentRun, *, existing: AgentTask | None = None) -> AgentT
     current.source = str(runtime.get("source") or current.source or "agent")[:48]
     current.task_type = str(runtime.get("task_type") or current.task_type or "agent")[:48]
     current.status = str(run.status or "queued")
-    current.attention_state = attention_for_status(current.status)
+    dimensions = run_state_dimensions(run)
+    input_required = run_requires_input(run)
+    current.attention_state = attention_for_status(
+        current.status,
+        approval_status=dimensions["approval_status"],
+        input_required=input_required,
+    )
     is_new_run = existing is not None and existing.active_run_id != run.run_id
     current.active_run_id = run.run_id
     current.root_run_id = str(current.root_run_id or context.get("root_run_id") or run.run_id)
@@ -210,6 +246,8 @@ def task_from_run(run: AgentRun, *, existing: AgentTask | None = None) -> AgentT
     outcome = reply_result if verified_reply else run.final_output
     current.metadata = {
         **dict(current.metadata or {}),
+        "state_dimensions": dimensions,
+        "input_required": input_required,
         "task_model_version": int(runtime.get("task_model_version") or 1),
         "task_request": dict(run.metadata.get("task_request") or {}),
         "task_request_fingerprint": str(run.metadata.get("task_request_fingerprint") or ""),
@@ -236,6 +274,9 @@ def task_from_run(run: AgentRun, *, existing: AgentTask | None = None) -> AgentT
         "business_result": dict(run.final_output.get("business_result") or {})
         if isinstance(run.final_output.get("business_result"), dict)
         else {},
+        # Files must stay reachable from the lightweight task snapshot; the SSE
+        # payload deliberately omits full run evidence.
+        "artifacts": [artifact.to_dict() for artifact in run.artifacts[:20]],
     }
     current.updated_at = run.updated_at
     return current

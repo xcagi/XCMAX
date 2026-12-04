@@ -150,6 +150,12 @@ L6 可用 `policy.retort_template_id` 选择 `MODSTORE_RETORT_PROTOCOLS` 中已�
 
 统一 LiteLLM 网关默认模型沿用聊天的实际平台目录，保留显式 runtime/bench 配置。精确预算读取复用固定 [LiteLLM 1.109.3](https://github.com/BerriAI/litellm/tree/v1.109.3)（MIT）的 `GET /user/info?user_id=litellm-proxy-budget` 同周期聚合；`GET /global/spend` 仅交叉核对生效的 `max_budget`，不拿滚动 30 天消费计算当前余额。按[官方预算协议](https://docs.litellm.ai/docs/proxy/users)，网关须连接数据库、启用消费记账、配置正有限 USD `max_budget` 和 `budget_duration`，且管理凭证可读完整且未到期的预算记录；任一条件缺失保持阻塞。该预算与上游订阅 token/预付余额分别标识。健康探测只检验指定路由，回退或未知回退收据不能当作原路由成功或零额外消费。
 
+`MODSTORE_LLM_AUTOPILOT_ENABLED` 默认开启，显式 `0` 保留停用；现有 APScheduler 同一开关驱动实际任务和必需任务检查。未配置可用凭据时状态为 blocked，不自动发起付费生成。状态同时读开关、任务注册及实际运行快照，陈旧/缺失/失败不能显示健康。可靠性和闲置观察只统计原 SQL 调用日志的完整观测窗口，按账号与原 hold 去重；矛盾终态、BYOK 和截断目录不制造成功或闲置结论。该可靠性读数不等于模型内容质量。LiteLLM 原生 Redis 冷却的 deployment id 绑定实际供应商、模型、端点及凭据的稳定 HMAC，防止不同部署误共用主备序号；沿原 SDK 和账本工作，不新增调度引擎。
+
+显式 `response_format` 沿原聊天 DTO、幂等摘要、计费和现役供应商请求完整传递；同一幂等键换 Schema 拒绝，无格式请求保留历史摘要。JSON Schema 在出站前校验，不支持格式的协议和当前不支持的格式流式组合在计费前明确拒绝。格式调用只允许一次上游尝试，不隐式换模、重试或降成普通文本；仍需供应商真实兼容性验收。
+
+此处复用 [jsonschema 4.26.0](https://github.com/python-jsonschema/jsonschema/tree/v4.26.0)（MIT），并在 `web` 依赖中显式固定；开发类型检查使用 [typeshed](https://github.com/python/typeshed) 的 `types-jsonschema 4.26.0.20261006`（Apache-2.0）。没有实现自有 Schema 引擎，也不依赖开发依赖偶然安装后才能运行生产校验。
+
 新增自有代码只承接企业唯一身份、全局模式、两类预算、原账本关联和管理界面合同。没有引入第二套代理平台或任务队列；纯认领后中断可安全释放，已出站但结果不明只核对原请求，不重放。持久本地队列携带原租约恢复，暂停、降级、授权撤回或超时在下一动作边界生效。同步 handler 已经开始的操作不能强制撤销。全部缺口映射及上线前提见 [自治手册](../../docs/autonomy.md#管理端小-c双重自主闭环)。
 
 已用仓库 CSV 员工贯通管理端配置、提案、精确摘要审批、调度、实际文件生成、原任务验收及后续反馈。感知富化不再修改批准的输入；标准文件参数在冻结和执行前检查目录与批准范围，旧文件输出复用原路径检查、SHA-256 和验证器形成真实产物回执。该适配只证明已覆盖的参数和文件回执，不提供新的操作系统沙箱。

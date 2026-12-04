@@ -5,7 +5,7 @@ Mod 员工脚本用的窄 LLM 入口（经 ``app.mod_sdk`` 暴露）。
 避免 Mod 代码直接依赖 ``app.services.*`` 或 ``modstore_server``。
 
 支持 OpenAI 兼容 Chat Completions：
-- 默认委托 ``AIConversationService.call_deepseek_api`` 兼容别名（实际走宿主统一 LLM Provider）。
+- 宿主通道通过 ``chat_completion_openai_format`` 调用统一 LLM Provider。
 - 可选：设置 ``XCAGI_LLM_PROVIDER`` + ``{PROVIDER}_API_KEY`` + ``{PROVIDER}_BASE_URL``（或内置默认 URL）
   时，对该 URL 直接发起 ``httpx`` 请求（真正切换供应商，而非仅改文案）。
 """
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, cast
+from typing import Any
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -101,7 +101,7 @@ def _resolve_provider_override() -> dict[str, Any]:
     }
 
 
-# 自动故障转移候选 provider（按优先级）。主出口不可用时，自动改用其他已配置且可用的 provider。
+# 仅在原请求被确认尚未发出时，才按优先级尝试其他已配置 provider。
 _FALLBACK_PROVIDERS: tuple[str, ...] = (
     "mimo",
     "openai",
@@ -114,7 +114,7 @@ _FALLBACK_PROVIDERS: tuple[str, ...] = (
 
 
 def _resolve_fallback_overrides(exclude_provider: str = "") -> list[dict[str, Any]]:
-    """收集其它已配置的 OpenAI 兼容 provider，作为主出口失败时的自动切换候选。"""
+    """收集已配置的候选；只有未派发的请求才允许使用下一项。"""
     exclude = (exclude_provider or "").strip().lower()
     out: list[dict[str, Any]] = []
     for prov in _FALLBACK_PROVIDERS:
@@ -146,14 +146,12 @@ def _meter_direct_completion(raw: dict[str, Any], *, cand: dict[str, Any]) -> No
     """统一 Agent Runtime 计量接缝：mod 直连通道 LLM 用量入账（best-effort）。
 
     直连 httpx 请求绕过宿主 ``chat_completion``，必须在此显式计量；
-    宿主通道（``call_llm_api`` 别名）内部已计量，无需重复。
+    宿主通道 ``chat_completion_openai_format`` 内部已计量，无需重复。
     """
     try:
         from app.application.agent_runtime.pipeline import completion_usage, meter_llm_call
 
         usage = completion_usage(raw)
-        if not usage.get("total_tokens"):
-            return
         meter_llm_call(
             source="employee_mod_llm",
             model=str(cand.get("model") or ""),
@@ -180,6 +178,8 @@ async def _call_openai_compatible_chat(
 ) -> dict[str, Any] | None:
     import httpx
 
+    from app.infrastructure.llm.response_completion import strict_json_loads
+
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload: dict[str, Any] = {
         "model": model,
@@ -190,14 +190,37 @@ async def _call_openai_compatible_chat(
     if response_format is not None:
         payload["response_format"] = response_format
 
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-            r = await client.post(chat_url, headers=headers, json=payload)
-            r.raise_for_status()
-            return cast("dict[str, Any] | None", r.json())
-    except RECOVERABLE_ERRORS as e:
-        logger.error("mod_employee_complete: OpenAI-compatible chat 请求失败: %s", type(e).__name__)
-        return None
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+        r = await client.post(chat_url, headers=headers, json=payload)
+        r.raise_for_status()
+        result = strict_json_loads(r.content)
+        if not isinstance(result, dict):
+            raise ValueError("Model response must be a JSON object")
+        return result
+
+
+def _unconfirmed_completion(error: str) -> dict[str, Any]:
+    """Do not invent a settled original request or permission to issue another."""
+    return {
+        "success": False,
+        "content": "",
+        "error": error,
+        "error_code": "employee_model_request_unconfirmed",
+        "outcome": "unknown",
+        "retryable": False,
+        "reconciliation_required": True,
+    }
+
+
+def _has_known_usage(raw: Any) -> bool:
+    usage = raw.get("usage") if isinstance(raw, dict) else None
+    if not isinstance(usage, dict):
+        return False
+    prompt, output = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if type(prompt) is not int or type(output) is not int or prompt < 0 or output < 0:
+        return False
+    total = usage.get("total_tokens", prompt + output)
+    return type(total) is int and total >= prompt + output
 
 
 def _prefer_vlm_candidates(
@@ -292,54 +315,74 @@ async def mod_employee_complete(
     if not isinstance(messages, list) or not messages:
         return {"success": False, "content": "", "error": "messages 必须为非空列表"}
 
-    override = _resolve_provider_override()
+    from app.infrastructure.llm.client import has_request_llm_client
+    from app.infrastructure.llm.retry_policy import is_safe_transport_retry
+
+    owner_bound = has_request_llm_client()
+    override = {"use_direct": False} if owner_bound else _resolve_provider_override()
     if override.get("error"):
         return {"success": False, "content": "", "error": str(override["error"])[:500]}
 
-    # 直连候选：主 provider + 其他已配置 provider 作为自动故障转移。
-    # 主出口（如 api.b.ai）连不上/失败时，自动切换到下一个可用的（如 MIMO），不再直接报错。
+    # Only an unscoped single cognition may select environment routes. A proven
+    # pre-dispatch failure can move to the next route; unknown results cannot.
     direct_candidates: list[dict[str, Any]] = []
     primary_provider = str(override.get("provider") or "")
     if override.get("use_direct"):
         direct_candidates.append(override)
-    direct_candidates.extend(_resolve_fallback_overrides(exclude_provider=primary_provider))
-    direct_candidates = _prefer_vlm_candidates(direct_candidates, messages=messages)
+    if not owner_bound:
+        direct_candidates.extend(_resolve_fallback_overrides(exclude_provider=primary_provider))
+        direct_candidates = _prefer_vlm_candidates(direct_candidates, messages=messages)
 
     for cand in direct_candidates:
-        raw = await _call_openai_compatible_chat(
-            messages,
-            api_key=str(cand["api_key"]),
-            chat_url=str(cand["chat_url"]),
-            model=str(cand["model"]),
-            max_tokens=max_tokens,
-            temperature=temperature,
-            response_format=response_format,
-        )
-        if raw:
-            parsed = _parse_chat_completions_response(raw)
-            if parsed.get("success"):
-                _meter_direct_completion(raw, cand=cand)
-                if str(cand.get("provider") or "") != primary_provider or cand.get("vlm_preferred"):
-                    # 不从含 api_key 的 dict 取值写日志，避免 clear-text-logging
-                    logger.warning(
-                        "mod_employee_complete: 主 LLM 不可用或需视觉能力，已切换备用通道"
-                    )
-                return parsed
+        try:
+            raw = await _call_openai_compatible_chat(
+                messages,
+                api_key=str(cand["api_key"]),
+                chat_url=str(cand["chat_url"]),
+                model=str(cand["model"]),
+                max_tokens=max_tokens,
+                temperature=temperature,
+                response_format=response_format,
+            )
+        except RECOVERABLE_ERRORS as exc:
+            if is_safe_transport_retry(exc):
+                continue
+            logger.warning(
+                "mod employee model request remains unconfirmed (%s)", type(exc).__name__
+            )
+            return _unconfirmed_completion("原模型请求结果尚未确认，请核对原请求")
+        if not _has_known_usage(raw):
+            return _unconfirmed_completion("LLM 返回空或用量尚未确认，请核对原请求")
+        # A malformed or empty answer can still be billable. Record the original
+        # received usage once before parsing content, never only on success.
+        assert isinstance(raw, dict)
+        _meter_direct_completion(raw, cand=cand)
+        parsed = _parse_chat_completions_response(raw)
+        if not parsed.get("success"):
+            return _unconfirmed_completion(parsed["error"])
+        if str(cand.get("provider") or "") != primary_provider or cand.get("vlm_preferred"):
+            logger.warning("mod_employee_complete: 使用已选定的备用或视觉通道")
+        return parsed
     if direct_candidates:
-        logger.warning("mod_employee_complete: 所有直连 LLM 候选均失败，回退宿主通道")
-    # 全部直连候选失败 → 落到下方宿主 AIConversationService 通道。
+        logger.warning("mod_employee_complete: 直连请求均未发出，尝试宿主通道")
 
-    try:
-        from app.domain.shared_services.ai_conversation_service import get_ai_conversation_service
-    except ImportError:
-        logger.warning("mod_employee_complete: get_ai_conversation_service 不可用", exc_info=True)
-        return {
-            "success": False,
-            "content": "",
-            "error": "get_ai_conversation_service not available",
-        }
+    svc = None
+    if not owner_bound:
+        try:
+            from app.domain.shared_services.ai_conversation_service import (
+                get_ai_conversation_service,
+            )
+        except ImportError:
+            logger.warning(
+                "mod_employee_complete: get_ai_conversation_service 不可用", exc_info=True
+            )
+            return {
+                "success": False,
+                "content": "",
+                "error": "get_ai_conversation_service not available",
+            }
 
-    svc = get_ai_conversation_service()
+        svc = get_ai_conversation_service()
     try:
         from app.infrastructure.llm.providers.registry import get_active_provider
 
@@ -389,24 +432,28 @@ async def mod_employee_complete(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("mod_employee_complete: host provider call failed")
-        return {"success": False, "content": "", "error": "LLM service unavailable"}
+        return _unconfirmed_completion("LLM service unavailable")
 
-    if not deepseek_raw:
-        return {"success": False, "content": "", "error": "LLM 返回空（请检查密钥与网络）"}
+    if not _has_known_usage(deepseek_raw):
+        return _unconfirmed_completion("LLM 返回空或用量尚未确认，请核对原请求")
 
-    return _parse_chat_completions_response(deepseek_raw)
+    assert isinstance(deepseek_raw, dict)
+    parsed = _parse_chat_completions_response(deepseek_raw)
+    return parsed if parsed.get("success") else _unconfirmed_completion(parsed["error"])
 
 
 def _parse_chat_completions_response(raw: dict[str, Any]) -> dict[str, Any]:
     try:
         choices = raw.get("choices")
-        if not choices:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             return {"success": False, "content": "", "error": "LLM 响应缺少 choices"}
-        msg = choices[0].get("message") or {}
-        content = msg.get("content")
-        if content is None:
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict):
             return {"success": False, "content": "", "error": "LLM 响应缺少 message.content"}
-        return {"success": True, "content": str(content), "error": ""}
+        content = msg.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return {"success": False, "content": "", "error": "LLM 响应缺少 message.content"}
+        return {"success": True, "content": content, "error": ""}
     except (KeyError, IndexError, TypeError):
         logger.exception("mod_employee_complete: 无法解析 LLM 响应")
         return {"success": False, "content": "", "error": "无法解析 LLM 响应"}

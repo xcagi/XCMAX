@@ -2125,8 +2125,8 @@ class TestEmployeeRouter:
     def test_list_action(self):
         employees = [{"pack_id": f"employee-{index}"} for index in range(3)]
         with patch(
-            "app.mod_sdk.employee_directory.build_employee_directory", return_value=employees
-        ) as mock_build:
+            "app.application.capability_catalog.available_employees", return_value=employees
+        ) as mock_avail:
             result = _registered_router_employee("list", {}, {}, "admin", "")
         assert result["success"] is True
         assert result["status"]["registered_tool_count"] == 3
@@ -2135,11 +2135,10 @@ class TestEmployeeRouter:
             "employee-1",
             "employee-2",
         ]
-        mock_build.assert_called_once_with(include_prompt_only=True)
+        mock_avail.assert_called_once_with({})
 
     def test_query_alias(self):
-        with patch("app.mod_sdk.employee_tool_registry.build_employee_tools_status") as mock_build:
-            mock_build.return_value = {"registered_tool_count": 1}
+        with patch("app.application.capability_catalog.available_employees", return_value=[]):
             result = _registered_router_employee("query", {}, {}, "admin", "")
         assert result["success"] is True
 

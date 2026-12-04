@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -18,6 +19,86 @@ from app.application.group_chat.protocols import (
     Rows,
 )
 from app.application.group_chat.work_dispatch import WorkDispatch
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+
+
+def install_presentation_dispatch(service):
+    """Display-only port; real work-order execution is covered by the SQL tests."""
+    reports = {}
+
+    async def submit(order, *, sender_name):
+        payload = order["payload"]
+        projected = []
+        for assignment in payload["assignments"]:
+            projected.append(
+                await service._execute_employee_work(
+                    group={"id": order["group_id"]},
+                    member={
+                        "employee_id": assignment["employee_id"],
+                        "name": assignment["employee_name"],
+                    },
+                    task=payload["task"],
+                    assigned_task=assignment["task"],
+                    assignment_focus=assignment["focus"],
+                    work_order_id=order["work_order_id"],
+                    user_id=order["user_id"],
+                    sender_name=sender_name,
+                    branch_context=payload["branch_context"],
+                )
+            )
+        reports[order["work_order_id"]] = deepcopy(projected)
+        return projected
+
+    service._work_dispatch._submit_contract_plan = submit
+    service._work_dispatch._read_contract_reports = lambda order: deepcopy(
+        reports.get(order["work_order_id"], [])
+    )
+    return service
+
+
+async def test_group_replies_share_the_runtime_and_persisted_message_identity(
+    tmp_path, monkeypatch, trusted_actor
+):
+    from app.application.agent_runtime import gateway
+    from app.mod_sdk import mod_employee_llm
+
+    owner = trusted_actor()
+    captured = []
+
+    async def core(**kwargs):
+        captured.append(kwargs)
+        return {
+            "ok": True,
+            "output": "core reply",
+            "run_id": "group-runtime-run",
+            "reply_completed": True,
+        }
+
+    native = AsyncMock(side_effect=AssertionError("Group agents must use the execution core"))
+    monkeypatch.setattr(mod_employee_llm, "mod_employee_complete", native)
+    monkeypatch.setattr(gateway, "run_runtime_task_async", core)
+    service = AiGroupChatService(
+        storage_root=tmp_path,
+        department_loader=lambda: {},
+        employee_loader=lambda: [],
+        runtime_context=owner.context,
+    )
+    group = service.create_group(user_id=owner.user_id, name="core group")
+    first = await service.post_message(user_id=owner.user_id, group_id=group["id"], text="hello")
+    second = await service.post_message(user_id=owner.user_id, group_id=group["id"], text="hello")
+    assert len(captured) == 2
+    assert captured[0]["runtime_context"]["turn_id"] != captured[1]["runtime_context"]["turn_id"]
+    for submitted, response in zip(captured, [first, second], strict=True):
+        assert submitted["completion_mode"] == "reply"
+        assert submitted["allowed_actions"] == []
+        assert (
+            submitted["runtime_context"]["_actor_authorization"]
+            == owner.context["_actor_authorization"]
+        )
+        assert submitted["input_data"]["group_id"] == group["id"]
+        assert submitted["input_data"]["group_message_id"] == response["messages"][0]["id"]
+        assert response["messages"][-1]["body"] == "core reply"
+    native.assert_not_called()
 
 
 @pytest.fixture
@@ -187,17 +268,20 @@ async def test_dispatch_component_persists_order_before_executing() -> None:
     persisted: Rows = []
     execution_inputs: Rows = []
 
-    async def execute(**kwargs) -> Row:
+    async def execute(order, *, sender_name) -> Rows:
         assert [row["kind"] for row in persisted] == ["work_order"]
-        execution_inputs.append(kwargs)
-        return {
-            "status": "queued",
-            "success": True,
-            "summary": "执行端已接单",
-            "raw": {"task_id": "relay-task"},
-        }
+        execution_inputs.append(order)
+        return [
+            {
+                "status": "queued",
+                "success": False,
+                "summary": "执行端已接单",
+                "raw": {"task_id": "relay-task"},
+            }
+        ]
 
-    component = WorkDispatch(_memory_messages(persisted), execute, ChatProjection.message_row)
+    component = WorkDispatch(_memory_messages(persisted), ChatProjection.message_row)
+    component._submit_contract_plan = execute
     messages, reports = await component.dispatch_work(
         group={"id": "g1"},
         members=[{"employee_id": "worker", "name": "负责人"}],
@@ -208,10 +292,10 @@ async def test_dispatch_component_persists_order_before_executing() -> None:
         persist=True,
     )
 
-    assert [row["kind"] for row in persisted] == ["work_order", "work_report", "work_progress"]
+    assert [row["kind"] for row in persisted] == ["work_order", "work_report"]
     assert persisted == messages
     assert len(reports) == 1
-    assert execution_inputs[0]["branch_context"] == "feature/task"
+    assert execution_inputs[0]["payload"]["branch_context"] == "feature/task"
     assert execution_inputs[0]["work_order_id"] == persisted[0]["work_order_id"]
     assert persisted[0]["payload"]["assignments"][0]["task"] == "处理任务"
     assert all(row["user_id"] == 7 and row["group_id"] == "g1" for row in persisted)
@@ -303,8 +387,15 @@ async def test_completion_and_persistence_ports_resolve_patches_after_constructi
 
 @pytest.mark.asyncio
 async def test_super_chat_uses_late_bound_provider_in_chat_mode(
-    service: AiGroupChatService, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_actor
 ) -> None:
+    owner = trusted_actor(user_id=8, role="admin", tier="admin")
+    service = AiGroupChatService(
+        storage_root=tmp_path,
+        department_loader=lambda: {},
+        employee_loader=lambda: [],
+        runtime_context=owner.context,
+    )
     invocations: Rows = []
 
     class Source:
@@ -328,5 +419,6 @@ async def test_super_chat_uses_late_bound_provider_in_chat_mode(
 
     assert reply == "专用通道回复"
     assert selected == ["trae-super-employee"]
-    assert invocations[0]["context"] == {"mode": "chat"}
+    assert len(invocations) == 1
+    assert invocations[0]["context"] == {**owner.context, "mode": "chat"}
     assert invocations[0]["user_id"] == 8

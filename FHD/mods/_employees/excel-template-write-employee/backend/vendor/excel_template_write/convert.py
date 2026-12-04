@@ -1,17 +1,9 @@
-"""按 WORKBOOK_WRITE_INPUT 声明的顺序写入既有 Excel 模板。
-
-上游负责选定写入目标和值。写入员保护未指定的内容，只保存公式文本，
-并把 expected 原样带给独立质检。员工包 README 记载直接调用方式。
-"""
-
 from __future__ import annotations
-
 import json
 import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
 from app.mod_sdk.errors import RECOVERABLE_ERRORS
 from app.mod_sdk.workbook_chart_references import ChartReferenceError, validate_chart_insert
 from app.mod_sdk.workbook_conditional_formats import (
@@ -23,30 +15,14 @@ from app.mod_sdk.workbook_controls import (
     WORKBOOK_STRUCTURAL_PHASES,
     write_control,
 )
-from app.mod_sdk.workbook_native_objects import (
-    XLSX_MAX_COL as XLSX_MAX_COL,
-)
-from app.mod_sdk.workbook_native_objects import (
-    XLSX_MAX_ROW as XLSX_MAX_ROW,
-)
-from app.mod_sdk.workbook_native_objects import (
-    PlanError as PlanError,
-)
-from app.mod_sdk.workbook_native_objects import (
-    _bounded_range as _bounded_range,
-)
-from app.mod_sdk.workbook_native_objects import (
-    _native_sheet as _native_sheet,
-)
-from app.mod_sdk.workbook_native_objects import (
-    _overlaps as _overlaps,
-)
-from app.mod_sdk.workbook_native_objects import (
-    _run_create_combo_chart as _run_create_combo_chart,
-)
-from app.mod_sdk.workbook_native_objects import (
-    _run_create_table as _run_create_table,
-)
+from app.mod_sdk.workbook_native_objects import XLSX_MAX_COL as XLSX_MAX_COL
+from app.mod_sdk.workbook_native_objects import XLSX_MAX_ROW as XLSX_MAX_ROW
+from app.mod_sdk.workbook_native_objects import PlanError as PlanError
+from app.mod_sdk.workbook_native_objects import _bounded_range as _bounded_range
+from app.mod_sdk.workbook_native_objects import _native_sheet as _native_sheet
+from app.mod_sdk.workbook_native_objects import _overlaps as _overlaps
+from app.mod_sdk.workbook_native_objects import _run_create_combo_chart as _run_create_combo_chart
+from app.mod_sdk.workbook_native_objects import _run_create_table as _run_create_table
 from app.mod_sdk.workbook_reference_relocation import (
     DefinedNameError,
     ReferenceOverflowError,
@@ -65,9 +41,6 @@ from app.mod_sdk.workbook_three_dimensional import (
 )
 
 PLAN_VERSION = 1
-
-# xlsx 规格上限；无界范围（如 ``BR:CC``）在保护区语义下必须覆盖全部行/列。
-
 KNOWN_PHASES = (
     {
         "clear_ranges",
@@ -82,7 +55,6 @@ KNOWN_PHASES = (
     | WORKBOOK_CONTROL_PHASES
     | WORKBOOK_STRUCTURAL_PHASES
 )
-
 _DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d")
 _DATETIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
@@ -91,6 +63,24 @@ _DATETIME_FORMATS = (
     "%Y-%m-%dT%H:%M",
     "%Y/%m/%d %H:%M",
 )
+
+
+def _preserve_zero_width_columns(wb):
+    from copy import copy
+    from openpyxl.worksheet.dimensions import ColumnDimension
+
+    class ZeroWidthColumn(ColumnDimension):
+        def __iter__(self):
+            yield from super().__iter__()
+            if self.width == 0:
+                yield ("width", "0")
+
+    for sheet in wb.worksheets:
+        for name, original in list(sheet.column_dimensions.items()):
+            if original.width == 0:
+                fixed = ZeroWidthColumn(**{**vars(original), "worksheet": sheet})
+                fixed._style = copy(original._style)
+                sheet.column_dimensions[name] = fixed
 
 
 def _load_plan(src_path: Optional[Path], payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -135,17 +125,13 @@ def _split_sheet_token(token: str) -> Tuple[Optional[str], str]:
     text = str(token or "").strip()
     if "!" in text:
         sheet, _, rng = text.partition("!")
-        return sheet.strip().strip("'"), rng.strip()
-    return None, text
+        return (sheet.strip().strip("'"), rng.strip())
+    return (None, text)
 
 
 def _range_bounds(
     ws, rng: str, *, unbounded_row: Optional[int] = None, unbounded_col: Optional[int] = None
 ) -> Tuple[int, int, int, int]:
-    """``A1:B2`` / ``BR:CC`` / ``A1`` → (min_row, min_col, max_row, max_col)，1-based 闭区间。
-
-    整列/整行写法缺行（列）界时，用 ``unbounded_row/col`` 兜底（缺省取 sheet 已用范围）。
-    """
     from openpyxl.utils.cell import range_boundaries
 
     try:
@@ -161,8 +147,6 @@ def _range_bounds(
 
 
 class _ProtectedZones:
-    """保护区索引：sheet → [(min_row, min_col, max_row, max_col), ...]。"""
-
     def __init__(self, wb, tokens: List[str]) -> None:
         self.zones: Dict[str, List[Tuple[int, int, int, int]]] = {}
         for token in tokens:
@@ -178,14 +162,13 @@ class _ProtectedZones:
             )
 
     def hit(self, sheet: str, row: int, col: int) -> Optional[Tuple[int, int, int, int]]:
-        for zone in self.zones.get(sheet, ()):  # 保护区通常个位数，逐一判断足够
+        for zone in self.zones.get(sheet, ()):
             min_row, min_col, max_row, max_col = zone
             if min_row <= row <= max_row and min_col <= col <= max_col:
                 return zone
         return None
 
     def shift_rows(self, sheet: str, insert_row: int, count: int) -> None:
-        """插入行后同步移动保护区坐标，避免后续写入落入已下移的受保护数据。"""
         shifted: List[Tuple[int, int, int, int]] = []
         for min_row, min_col, max_row, max_col in self.zones.get(sheet, ()):
             if min_row >= insert_row:
@@ -214,7 +197,7 @@ def _resolve_target(
             row, col = coordinate_to_tuple(ref.upper())
         except RECOVERABLE_ERRORS as exc:
             raise PlanError(f"{phase}[{idx}] 非法单元格引用：{ref!r}") from exc
-        return sheet, int(row), int(col)
+        return (sheet, int(row), int(col))
     try:
         row = int(item.get("row"))
         col = int(item.get("col"))
@@ -222,7 +205,7 @@ def _resolve_target(
         raise PlanError(f"{phase}[{idx}] 需要 ref 或 row+col。") from exc
     if row < 1 or col < 1:
         raise PlanError(f"{phase}[{idx}] row/col 必须 ≥ 1：row={row}, col={col}")
-    return sheet, row, col
+    return (sheet, row, col)
 
 
 def _coerce_value(item: Dict[str, Any], idx: int, warnings: List[str]) -> Any:
@@ -263,10 +246,7 @@ def _apply_number_format(ws, row: int, col: int, number_format: Any) -> None:
 
 
 def _run_clear_ranges(
-    wb,
-    phase: Dict[str, Any],
-    protected: _ProtectedZones,
-    stats: Dict[str, Any],
+    wb, phase: Dict[str, Any], protected: _ProtectedZones, stats: Dict[str, Any]
 ) -> None:
     ranges = phase.get("ranges")
     if not isinstance(ranges, list) or not ranges:
@@ -326,10 +306,7 @@ def _run_cell_writes(
 
 
 def _run_formula_writes(
-    wb,
-    phase: Dict[str, Any],
-    protected: _ProtectedZones,
-    stats: Dict[str, Any],
+    wb, phase: Dict[str, Any], protected: _ProtectedZones, stats: Dict[str, Any]
 ) -> None:
     writes = phase.get("writes")
     if not isinstance(writes, list) or not writes:
@@ -367,10 +344,7 @@ def _sheet_of(phase: Dict[str, Any], kind: str) -> str:
 
 
 def _run_insert_rows(
-    wb,
-    phase: Dict[str, Any],
-    protected: _ProtectedZones,
-    stats: Dict[str, Any],
+    wb, phase: Dict[str, Any], protected: _ProtectedZones, stats: Dict[str, Any]
 ) -> None:
     from copy import copy
 
@@ -378,7 +352,7 @@ def _run_insert_rows(
     if sheet not in wb.sheetnames:
         raise PlanError(f"insert_rows 引用不存在的 sheet：{sheet!r}；模板可用 {wb.sheetnames}")
     try:
-        row, count = int(phase.get("row")), int(phase.get("count"))
+        row, count = (int(phase.get("row")), int(phase.get("count")))
     except (TypeError, ValueError) as exc:
         raise PlanError("insert_rows 需要整数 row 与 count。") from exc
     if not 1 <= row <= XLSX_MAX_ROW:
@@ -389,7 +363,6 @@ def _run_insert_rows(
     last_row = max(ws.max_row, max(ws.row_dimensions, default=0))
     if last_row >= row and last_row + count > XLSX_MAX_ROW:
         raise PlanError("insert_rows 会使现有单元格超出工作表行数上限。")
-    # openpyxl 只移动单元格，不迁移合并区、行高与公式引用，这里逐项补齐。
     try:
         validate_three_dimensional_references(wb, row, count, sheet)
         validate_chart_insert(wb, sheet, row, count)
@@ -431,7 +404,6 @@ def _run_insert_rows(
         if ws.cell(r, c).has_style
     }
     dimensions = {idx: copy(dim) for idx, dim in ws.row_dimensions.items() if idx >= row}
-    # 必须先解除原坐标的合并，否则 unmerge 会删除已经移动到该坐标的原始数据。
     for rng in list(ws.merged_cells.ranges):
         if rng.max_row >= row:
             ws.unmerge_cells(str(rng))
@@ -455,16 +427,12 @@ def _run_insert_rows(
     for definition, text in defined_names:
         definition.attr_text = text
     apply_table_ranges(tables)
-
     protected.shift_rows(sheet, row, count)
     stats["rows_inserted"] += count
 
 
 def _run_merge_cells(
-    wb,
-    phase: Dict[str, Any],
-    protected: _ProtectedZones,
-    stats: Dict[str, Any],
+    wb, phase: Dict[str, Any], protected: _ProtectedZones, stats: Dict[str, Any]
 ) -> None:
     sheet = _sheet_of(phase, "merge_cells")
     if sheet not in wb.sheetnames:
@@ -476,9 +444,9 @@ def _run_merge_cells(
     target = (top, left, bottom, right)
     if top == bottom and left == right:
         raise PlanError("merge_cells 至少需要两个单元格。")
-    if (bottom - top + 1) * (right - left + 1) > 100_000:
+    if (bottom - top + 1) * (right - left + 1) > 100000:
         raise PlanError("merge_cells 区域过大（最多 100000 格）。")
-    if any(_overlaps(target, zone) for zone in protected.zones.get(sheet, ())):
+    if any((_overlaps(target, zone) for zone in protected.zones.get(sheet, ()))):
         raise PlanError("合并区域与保护区重叠。")
     ws = wb[sheet]
     for rng in ws.merged_cells.ranges:
@@ -488,10 +456,12 @@ def _run_merge_cells(
         if _overlaps(target, bounds):
             raise PlanError("合并区域与现有合并单元格重叠。")
     if any(
-        ws.cell(r, c).value is not None
-        for r in range(top, bottom + 1)
-        for c in range(left, right + 1)
-        if (r, c) != (top, left)
+        (
+            ws.cell(r, c).value is not None
+            for r in range(top, bottom + 1)
+            for c in range(left, right + 1)
+            if (r, c) != (top, left)
+        )
     ):
         raise PlanError("合并区域包含非左上角数据，合并会丢失内容。")
     ws.merge_cells(start_row=top, start_column=left, end_row=bottom, end_column=right)
@@ -503,7 +473,7 @@ def _run_set_row_height(wb, phase: Dict[str, Any], stats: Dict[str, Any]) -> Non
     if sheet not in wb.sheetnames:
         raise PlanError(f"set_row_height 引用不存在的 sheet：{sheet!r}")
     try:
-        row, height = int(phase.get("row")), float(phase.get("height"))
+        row, height = (int(phase.get("row")), float(phase.get("height")))
     except (TypeError, ValueError) as exc:
         raise PlanError("set_row_height 需要整数 row 与数值 height。") from exc
     if not 1 <= row <= XLSX_MAX_ROW:
@@ -516,7 +486,6 @@ def _run_set_row_height(wb, phase: Dict[str, Any], stats: Dict[str, Any]) -> Non
 
 def _run_set_column_width(wb, phase: Dict[str, Any]) -> None:
     from copy import copy
-
     from openpyxl.utils.cell import column_index_from_string, get_column_letter
 
     ws = _native_sheet(wb, _sheet_of(phase, "set_column_width"))
@@ -528,7 +497,6 @@ def _run_set_column_width(wb, phase: Dict[str, Any]) -> None:
         raise PlanError("set_column_width 需要 Excel 列名和数值宽度。") from exc
     if index > XLSX_MAX_COL or not 0 < width <= 255:
         raise PlanError("set_column_width 的列名或宽度超出 Excel 边界。")
-
     dimensions = ws.column_dimensions
     for dimension in dimensions.values():
         dimension.reindex()
@@ -537,17 +505,15 @@ def _run_set_column_width(wb, phase: Dict[str, Any]) -> None:
     else:
         dimension = dimensions[column]
         dimension.reindex()
-
-    # An existing grouped dimension can span this column. Preserve its other columns.
     for start, end in ((dimension.min, index - 1), (index + 1, dimension.max)):
         if start <= end:
             sibling = copy(dimension)
             sibling.index = get_column_letter(start)
-            sibling.min, sibling.max = start, end
+            sibling.min, sibling.max = (start, end)
             dimensions[sibling.index] = sibling
     dimension.index = column
     dimension.min = dimension.max = index
-    dimension.width, dimension.bestFit = width, False
+    dimension.width, dimension.bestFit = (width, False)
     dimensions[column] = dimension
 
 
@@ -567,13 +533,9 @@ def _run_freeze_panes(wb, phase: Dict[str, Any], stats: Dict[str, Any]) -> None:
 
 
 def _run_cell_styles(
-    wb,
-    phase: Dict[str, Any],
-    protected: _ProtectedZones,
-    stats: Dict[str, Any],
+    wb, phase: Dict[str, Any], protected: _ProtectedZones, stats: Dict[str, Any]
 ) -> None:
     from copy import copy
-
     from openpyxl.styles import PatternFill, Side
 
     sheet = str(phase.get("sheet") or "").strip().strip("'")
@@ -611,7 +573,7 @@ def _run_cell_styles(
             raise PlanError(f"font_size 必须是数值：{phase.get('font_size')!r}") from exc
         if not 1 <= font_size <= 409:
             raise PlanError(f"font_size 必须在 1..409：{font_size}")
-    if fill_color and not re.fullmatch(r"[0-9A-F]{6}", fill_color):
+    if fill_color and (not re.fullmatch("[0-9A-F]{6}", fill_color)):
         raise PlanError(f"fill_color 必须是 6 位十六进制：{fill_color!r}")
     if border and border != "thin":
         raise PlanError(f"不支持的 border：{border!r}")
@@ -657,19 +619,10 @@ def _run_cell_styles(
             if fill is not None:
                 cell.fill = copy(fill)
             if thin is not None:
-                from openpyxl.styles import Border
-
-                cell.border = Border(
-                    left=thin,
-                    right=thin,
-                    top=thin,
-                    bottom=thin,
-                    diagonal=cell.border.diagonal,
-                    diagonal_direction=cell.border.diagonal_direction,
-                    outline=cell.border.outline,
-                    vertical=cell.border.vertical,
-                    horizontal=cell.border.horizontal,
-                )
+                updated = copy(cell.border)
+                for edge in ("left", "right", "top", "bottom"):
+                    setattr(updated, edge, thin)
+                cell.border = updated
             styled += 1
     stats["styled_cells"] = int(stats.get("styled_cells") or 0) + styled
 
@@ -679,10 +632,10 @@ def _run_create_sheet(wb, phase: Dict[str, Any], stats: dict) -> None:
     if (
         not name.strip()
         or len(name) > 31
-        or re.search(r"[\\/*?:\[\]\x00-\x1f]", name)
+        or re.search("[\\\\/*?:\\[\\]\\x00-\\x1f]", name)
         or name.startswith("'")
         or name.endswith("'")
-        or name.casefold() in {item.casefold() for item in wb.sheetnames}
+        or (name.casefold() in {item.casefold() for item in wb.sheetnames})
     ):
         raise PlanError(f"需要合法且未占用的新工作表名称：{name!r}")
     wb.create_sheet(name)
@@ -713,9 +666,7 @@ def _run_sheet_prune(wb, phase: Dict[str, Any], stats: Dict[str, Any]) -> None:
 
 
 def _resolve_template_path(
-    template_path: Optional[Path],
-    plan: Dict[str, Any],
-    ctx: Dict[str, Any],
+    template_path: Optional[Path], plan: Dict[str, Any], ctx: Dict[str, Any]
 ) -> Path:
     if template_path is not None and Path(template_path).is_file():
         return Path(template_path)
@@ -728,8 +679,7 @@ def _resolve_template_path(
         if p.is_file():
             return p
     raise PlanError(
-        "模板缺失：请在 payload.template_path/template_relpath 指定模板 xlsx，"
-        "或在员工包 templates/ 目录内置模板，或在 plan.template.path 声明。"
+        "模板缺失：请在 payload.template_path/template_relpath 指定模板 xlsx，或在员工包 templates/ 目录内置模板，或在 plan.template.path 声明。"
     )
 
 
@@ -737,7 +687,7 @@ def _check_template_contract(wb, plan: Dict[str, Any]) -> None:
     hint = plan.get("template")
     if not isinstance(hint, dict):
         return
-    wanted = [str(n).strip() for n in (hint.get("sheet_names") or []) if str(n).strip()]
+    wanted = [str(n).strip() for n in hint.get("sheet_names") or [] if str(n).strip()]
     missing = [n for n in wanted if n not in wb.sheetnames]
     if missing:
         raise PlanError(f"模板缺少计划声明的 sheet：{missing}；模板实际 {wb.sheetnames}")
@@ -745,9 +695,8 @@ def _check_template_contract(wb, plan: Dict[str, Any]) -> None:
 
 def _apply_plan(wb, plan: dict, warnings: list[str], *, strict_protected: bool) -> dict:
     _check_template_contract(wb, plan)
-    tokens = [str(t) for t in (plan.get("protected_ranges") or [])]
+    tokens = [str(t) for t in plan.get("protected_ranges") or []]
     protected = _ProtectedZones(wb, tokens)
-
     stats: Dict[str, Any] = {
         "cells_written": 0,
         "formulas_written": 0,
@@ -765,7 +714,6 @@ def _apply_plan(wb, plan: dict, warnings: list[str], *, strict_protected: bool) 
     for ph in _normalize_phases(plan):
         kind = str(ph.get("phase"))
         if kind == "insert_rows":
-            # Row insertion changes later addresses; only compare writes in one stable layout.
             written.clear()
         if kind in {"cell_writes", "formula_writes"}:
             for index, item in enumerate(ph.get("writes") or []):
@@ -813,7 +761,6 @@ def _apply_plan(wb, plan: dict, warnings: list[str], *, strict_protected: bool) 
                 raise PlanError(f"{kind}：{exc}") from exc
         else:
             _run_sheet_prune(wb, ph, stats)
-
     if stats["violations"]:
         msg = f"{len(stats['violations'])} 条写入落在保护区"
         if strict_protected:
@@ -825,7 +772,6 @@ def _apply_plan(wb, plan: dict, warnings: list[str], *, strict_protected: bool) 
 
 
 def _stored_values(wb) -> dict:
-    # Use the loaded cells so distant formatting cannot expand the scan to a rectangle.
     return {
         (ws.title, row, col): (cell.data_type, cell.value)
         for ws in wb.worksheets
@@ -845,12 +791,11 @@ def _semantically_equal(left: tuple, right: tuple) -> bool:
     return (
         isinstance(left[1], datetime)
         and type(right[1]) is date
-        and left[1] == datetime.combine(right[1], datetime.min.time())
+        and (left[1] == datetime.combine(right[1], datetime.min.time()))
     )
 
 
 def review_literal_changes(template: Path, plan: dict) -> list[dict]:
-    """Apply the actual phases in memory and isolate proposed business-value changes."""
     from openpyxl import load_workbook
     from openpyxl.utils.cell import get_column_letter
 
@@ -865,7 +810,7 @@ def review_literal_changes(template: Path, plan: dict) -> list[dict]:
         "create_table",
         "create_sheet",
     }
-    if not value_phases.intersection(phase["phase"] for phase in phases):
+    if not value_phases.intersection((phase["phase"] for phase in phases)):
         return []
     wb = load_workbook(template, data_only=False, keep_links=False)
     try:
@@ -905,7 +850,6 @@ def review_literal_changes(template: Path, plan: dict) -> list[dict]:
                         structural_text.add((ws.title, top, col))
                     if column.totalsRowLabel is not None:
                         structural_text.add((ws.title, bottom, col))
-
         changes = []
         blank = ("blank", None)
         for (sheet, row, col), new in result.items():
@@ -914,7 +858,7 @@ def review_literal_changes(template: Path, plan: dict) -> list[dict]:
             if (
                 _semantically_equal(old, new)
                 or (new[0] == "f" and old[0] in {"blank", "f"})
-                or (old == blank and new[0] == "s" and (sheet, row, col) in structural_text)
+                or (old == blank and new[0] == "s" and ((sheet, row, col) in structural_text))
             ):
                 continue
             changes.append(
@@ -928,15 +872,17 @@ def review_literal_changes(template: Path, plan: dict) -> list[dict]:
                 }
             )
         changes.extend(
-            {
-                "sheet": sheet,
-                "ref": f"{get_column_letter(col)}{row}",
-                "source_ref": f"{get_column_letter(col)}{row}",
-                "kind": "clear",
-                "before": old,
-                "after": blank,
-            }
-            for (sheet, row, col), old in original.items()
+            (
+                {
+                    "sheet": sheet,
+                    "ref": f"{get_column_letter(col)}{row}",
+                    "source_ref": f"{get_column_letter(col)}{row}",
+                    "kind": "clear",
+                    "before": old,
+                    "after": blank,
+                }
+                for (sheet, row, col), old in original.items()
+            )
         )
         return changes
     finally:
@@ -966,12 +912,18 @@ def convert_file(
             f"不支持的 plan_version：{plan.get('plan_version')!r}（当前支持 {PLAN_VERSION}）"
         )
     phases = _normalize_phases(plan)
-
     template = _resolve_template_path(template_path, plan, ctx or {})
     if template.suffix.lower() not in {".xlsx", ".xlsm"}:
         raise PlanError(f"模板必须是 .xlsx/.xlsm：{template.name}")
     keep_vba = template.suffix.lower() == ".xlsm"
+    from app.mod_sdk.host_services import printer_settings_facts
 
+    try:
+        printer_settings = printer_settings_facts(template)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise PlanError(f"workbook_package_unsupported: {exc}") from exc
+    if printer_settings:
+        raise PlanError("unsupported_workbook_printer_settings: 当前写入器无法保留原生打印机配置")
     output_dir = output_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
     xlsx_path = output_path
@@ -984,17 +936,16 @@ def convert_file(
     if keep_vba and xlsx_path.suffix.lower() != ".xlsm":
         xlsx_path = xlsx_path.with_suffix(".xlsm")
         warnings.append("模板为 .xlsm，输出扩展名已改为 .xlsm 以保留宏。")
-
-    wb = load_workbook(template, data_only=False, keep_vba=keep_vba)
+    wb = load_workbook(template, data_only=False, keep_vba=keep_vba, rich_text=True)
     try:
         stats = _apply_plan(
             wb, plan, warnings, strict_protected=bool(payload.get("strict_protected"))
         )
+        _preserve_zero_width_columns(wb)
         wb.save(xlsx_path)
         output_sheet_names = list(wb.sheetnames)
     finally:
         wb.close()
-
     report = {
         "plan_version": PLAN_VERSION,
         "template": str(template),
@@ -1009,7 +960,6 @@ def convert_file(
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
     )
-
     return {
         "output_path": str(xlsx_path),
         "report_path": str(report_path),

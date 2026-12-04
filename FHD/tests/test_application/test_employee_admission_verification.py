@@ -13,9 +13,14 @@ from app.application.agent_orchestrator.result_verification import (
     freeze_verification_contract,
     verify_step_result,
 )
-from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-from app.application.employee_runtime.task_continuity import ledger_path, load_employee_task_ledger
+from app.application.employee_runtime.task_continuity import (
+    SOURCE,
+    _public_task,
+    ledger_path,
+    load_employee_task_ledger,
+    task_admission_origin,
+)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_sales_verification_readback import verify
 from tests.test_application.test_verification_readback import invocation
@@ -48,8 +53,70 @@ def admission(tmp_path, monkeypatch, trusted_actor):
     freeze_verification_contract(
         case.run, case.step, case.call, get_tool_action_spec("employee", "execute"), case.context
     )
-    output = AgentToolExecutor().execute(case.step, runtime_context=case.context)
-    assert output["success"], output
+    # Historical evidence is seeded as data. A readback regression must not
+    # start the retired JSON engine merely to obtain a successful old receipt.
+    task_id = "legacy-admission-task"
+    row = {
+        "task_id": task_id,
+        "root_task_id": task_id,
+        "parent_task_id": "",
+        "child_task_ids": [],
+        "conversation_id": "legacy-conversation",
+        "user_id": str(actor.user_id),
+        "tenant_id": str(actor.tenant_id),
+        "owner_employee": "clerk",
+        "holder_employee": "clerk",
+        "authorized_employees": ["clerk"],
+        "grants": {"clerk": ["*"]},
+        "agent_admission": task_admission_origin(case.context, root),
+        "goal": params["goal"],
+        "conditions": {},
+        "constraints": [],
+        "business_data": {},
+        "requirements": [],
+        "status": "running",
+        "error_code": "",
+        "error_message": "",
+        "completed_steps": [],
+        "remaining_steps": ["later"],
+        "result_payload": {},
+        "steps": [
+            {
+                "step_id": "later",
+                "name": "later",
+                "tool": "note",
+                "params": {"text": "pending"},
+                "depends_on": [],
+                "idempotency_key": f"{task_id}:later",
+                "idempotent": False,
+                "status": "pending",
+                "error_code": "",
+                "error_message": "",
+                "result_payload": {},
+                "tool_call_id": "",
+                "skipped_duplicate": False,
+            }
+        ],
+    }
+    evidence = {"E01_task_id": task_id, "E09_execution_status": "running"}
+    events = [{"kind": "task_created", "task_id": task_id, "evidence": evidence}]
+    ledger_path(root).parent.mkdir()
+    ledger_path(root).write_text(json.dumps({"tasks": {task_id: row}, "events": events}))
+    output = {
+        "success": True,
+        "message": "Historical task admission",
+        "employee_id": "clerk",
+        "data": {
+            "success": True,
+            "business_success": False,
+            "source": SOURCE,
+            "employee_id": "clerk",
+            "task_id": task_id,
+            "task": _public_task(row),
+            "events": events,
+            "evidence": evidence,
+        },
+    }
     return case, output, root, actor
 
 

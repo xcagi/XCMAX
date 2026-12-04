@@ -23,12 +23,14 @@ description: "数据库查询工具，支持查询产品、客户、发货记录
 ```python
 from app.services.database_service import with_db_session
 
+
 @with_db_session
 def query_products(db, name_like=None):
     from app.db.models import Product
+
     query = db.query(Product)
     if name_like:
-        query = query.filter(Product.name.like(f'%{name_like}%'))
+        query = query.filter(Product.name.like(f"%{name_like}%"))
     return query.limit(20).all()
 ```
 
@@ -42,7 +44,7 @@ db = SessionLocal()
 try:
     products = db.query(Product).limit(20).all()
     for p in products:
-        print(f'{p.model_number} - {p.name} - ¥{p.price}')
+        print(f"{p.model_number} - {p.name} - ¥{p.price}")
 finally:
     db.close()
 ```
@@ -55,9 +57,7 @@ from app.db.models import Product
 
 db = SessionLocal()
 try:
-    results = db.query(Product).filter(
-        Product.name.like('%关键词%')
-    ).all()
+    results = db.query(Product).filter(Product.name.like("%关键词%")).all()
 finally:
     db.close()
 ```
@@ -82,23 +82,18 @@ db.query(Product).limit(20).all()
 
 ### 按产品名称模糊搜索
 ```python
-db.query(Product).filter(
-    Product.name.like('%白色%')
-).all()
+db.query(Product).filter(Product.name.like("%白色%")).all()
 ```
 
 ### 查询客户信息
 ```python
-db.query(Customer).filter(
-    Customer.customer_name.like('%关键词%')
-).all()
+db.query(Customer).filter(Customer.customer_name.like("%关键词%")).all()
 ```
 
 ### 按时间范围查询发货记录
 ```python
 from datetime import datetime, timedelta
+
 start_date = datetime.now() - timedelta(days=30)
-db.query(ShipmentRecord).filter(
-    ShipmentRecord.created_at >= start_date
-).all()
+db.query(ShipmentRecord).filter(ShipmentRecord.created_at >= start_date).all()
 ```

@@ -200,17 +200,17 @@ def test_seed_archives_retired_official_mod_without_touching_database(tmp_path, 
     assert database.read_bytes() == b"durable business data"
 
 
-def test_seed_copies_bundled_employee_packs_without_overwriting_existing(tmp_path, monkeypatch):
+def test_seed_skips_management_employee_packs(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle"
     employees = bundle / "_employees"
-    for pack_id in ("pdf-generate-employee", "pdf-full-read-employee"):
+    for pack_id in ("excel-generate-employee", "top-architect", "xcagi-host-foundation-employee"):
         pack = employees / pack_id
         pack.mkdir(parents=True)
         (pack / "manifest.json").write_text(
             f'{{"id":"{pack_id}","artifact":"employee_pack"}}', encoding="utf-8"
         )
     target = tmp_path / "user-mods"
-    existing = target / "_employees" / "pdf-generate-employee"
+    existing = target / "_employees" / "excel-generate-employee"
     existing.mkdir(parents=True)
     (existing / "manifest.json").write_text('{"local":true}', encoding="utf-8")
     monkeypatch.setenv("XCAGI_BUNDLED_MODS_DIR", str(bundle))
@@ -224,9 +224,11 @@ def test_seed_copies_bundled_employee_packs_without_overwriting_existing(tmp_pat
     result = seed_edition_mods_from_bundle("minimal", mods_root=target)
 
     rows = {row["mod_id"]: row for row in result}
-    assert rows["_employees/pdf-generate-employee"]["status"] == "skipped"
-    assert rows["_employees/pdf-full-read-employee"]["status"] == "seeded"
-    assert (target / "_employees" / "pdf-full-read-employee" / "manifest.json").is_file()
+    assert rows["_employees/excel-generate-employee"]["status"] == "skipped"
+    assert rows["_employees/xcagi-host-foundation-employee"]["status"] == "seeded"
+    # 管理端编制员工（duty_roster areas/departments）不预装，按需安装。
+    assert rows["_employees/top-architect"]["status"] == "not_preselected"
+    assert not (target / "_employees" / "top-architect").exists()
     assert (existing / "manifest.json").read_text(encoding="utf-8") == '{"local":true}'
 
 
@@ -277,3 +279,33 @@ async def test_bootstrap_edition_pack_smoke(monkeypatch, tmp_path):
     data = await bootstrap_edition_pack("minimal")
     assert data["edition"] == "minimal"
     assert data["expected_count"] == len(MINIMAL_HOST_MOD_IDS)
+
+
+def test_seed_copies_bundled_employee_packs_without_overwriting_existing(tmp_path, monkeypatch):
+    bundle = tmp_path / "bundle"
+    employees = bundle / "_employees"
+    for pack_id in ("pdf-generate-employee", "pdf-full-read-employee"):
+        pack = employees / pack_id
+        pack.mkdir(parents=True)
+        (pack / "manifest.json").write_text(
+            f'{{"id":"{pack_id}","artifact":"employee_pack"}}', encoding="utf-8"
+        )
+    target = tmp_path / "user-mods"
+    existing = target / "_employees" / "pdf-generate-employee"
+    existing.mkdir(parents=True)
+    (existing / "manifest.json").write_text('{"local":true}', encoding="utf-8")
+    monkeypatch.setenv("XCAGI_BUNDLED_MODS_DIR", str(bundle))
+
+    from app.infrastructure.mods.mod_manager import ModManager
+
+    mm = ModManager(mods_root=str(target))
+    monkeypatch.setattr("app.infrastructure.mods.mod_manager.get_mod_manager", lambda: mm)
+    monkeypatch.setattr("app.mod_sdk.edition_policy.edition_mod_ids", lambda _edition: ())
+
+    result = seed_edition_mods_from_bundle("minimal", mods_root=target)
+
+    rows = {row["mod_id"]: row for row in result}
+    assert rows["_employees/pdf-generate-employee"]["status"] == "skipped"
+    assert rows["_employees/pdf-full-read-employee"]["status"] == "seeded"
+    assert (target / "_employees" / "pdf-full-read-employee" / "manifest.json").is_file()
+    assert (existing / "manifest.json").read_text(encoding="utf-8") == '{"local":true}'

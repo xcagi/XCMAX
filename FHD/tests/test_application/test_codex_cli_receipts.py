@@ -184,7 +184,7 @@ def test_sync_service_and_persisted_messages_remain_failed(failed_service, monke
                 "safe_to_fallback": True,
             },
         )
-    result = service.invoke(user_id=1, message="Explain sorting algorithms")
+    result = service._invoke_native(user_id=1, message="Explain sorting algorithms")
     assert result["dispatch"]["status"] == "failed"
     assert result["dispatch"]["success"] is False and result["dispatch"]["retryable"] is False
     assert result["assistant_message"]["status"] == "failed"
@@ -276,13 +276,13 @@ def test_message_history_never_starts_a_cli_backfill(failed_service):
 def test_failed_local_request_is_not_replayed_after_service_restart(failed_service, tmp_path):
     service, calls = failed_service
     context = {"request_id": "failed-local-request"}
-    first = service.invoke(user_id=1, message="Explain sorting algorithms", context=context)
+    first = service._invoke_native(user_id=1, message="Explain sorting algorithms", context=context)
     resumed_service = CodexSuperEmployeeService(
         storage_root=tmp_path / "messages",
         codex_cli_runner=lambda *args, **kwargs: pytest.fail("failed request replayed the CLI"),
     )
 
-    resumed = resumed_service.invoke(
+    resumed = resumed_service._invoke_native(
         user_id=1, message="Explain sorting algorithms", context=context
     )
 
@@ -325,7 +325,7 @@ def test_service_stream_exception_keeps_receipt_without_raw_diagnostics(
     async def collect():
         return [
             event
-            async for event in service.invoke_stream(
+            async for event in service._invoke_native_stream(
                 user_id=1, message="Explain sorting algorithms"
             )
         ]
@@ -362,7 +362,7 @@ def test_service_stream_requires_successful_terminal_receipt(
     async def collect():
         return [
             event
-            async for event in service.invoke_stream(
+            async for event in service._invoke_native_stream(
                 user_id=1, message="Explain sorting algorithms"
             )
         ]
@@ -375,9 +375,29 @@ def test_service_stream_requires_successful_terminal_receipt(
     assert "synthetic-stderr-secret" not in json.dumps(events)
 
 
-def test_failed_coding_does_not_verify_retry_or_publish(child, tmp_path):
+@pytest.mark.parametrize("failure_stage", ["coding", "verification", "publication"])
+def test_failed_development_preserves_original_work_without_retry(
+    child, tmp_path, monkeypatch, failure_stage
+):
+    child.write_text(
+        "from pathlib import Path\n"
+        "attempts = Path('attempts.txt')\n"
+        "attempts.write_text((attempts.read_text() if attempts.exists() else '') + 'called\\n')\n"
+        "Path('generated.txt').write_text(attempts.read_text())\n" + child.read_text(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XCMAX_DEV_LOOP_MAX_FIX", "4")
     effects = []
-    runtime = executor(child, "file", 7)
+    runtime = executor(child, "file", 7 if failure_stage == "coding" else 0)
+
+    def verify(path):
+        effects.append("verify")
+        return failure_stage != "verification", "verification fixture"
+
+    def publish(*args):
+        effects.append("publish")
+        return False, "publication fixture"
+
     workflow = DevelopmentWorkflow(
         CODEX_PROFILE,
         WorktreePorts(
@@ -388,8 +408,8 @@ def test_failed_coding_does_not_verify_retry_or_publish(child, tmp_path):
         ),
         DevelopmentPorts(
             prepare=lambda *args: (str(tmp_path), "fixture-branch"),
-            verify=lambda path: effects.append("verify"),
-            commit=lambda *args: effects.append("publish"),
+            verify=verify,
+            commit=publish,
             remove=lambda *args: effects.append("cleanup"),
             run_once=runtime.run_cli_once,
             work_prompt=lambda *args: "task",
@@ -399,7 +419,23 @@ def test_failed_coding_does_not_verify_retry_or_publish(child, tmp_path):
     )
     with pytest.raises(CliExecutionError) as raised:
         workflow.run_dev_task_loop(sys.executable, "task", str(tmp_path))
-    assert effects == []
-    assert raised.value.receipt["exit_code"] == 7
+    assert (
+        effects
+        == {
+            "coding": [],
+            "verification": ["verify"],
+            "publication": ["verify", "publish"],
+        }[failure_stage]
+    )
+    assert (tmp_path / "attempts.txt").read_text() == "called\n"
+    assert (tmp_path / "generated.txt").read_text() == "called\n"
+    assert raised.value.receipt["partial_text"] == "partial reply"
+    assert raised.value.receipt["error_code"] == (
+        "cli_nonzero_exit" if failure_stage == "coding" else f"development_{failure_stage}_failed"
+    )
+    if failure_stage == "coding":
+        assert raised.value.receipt["exit_code"] == 7
     assert raised.value.receipt["workspace"] == str(tmp_path)
     assert raised.value.receipt["workspace_preserved"] is True
+    assert raised.value.receipt["outcome"] == "unknown"
+    assert raised.value.receipt["retryable"] is False

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_agent_orchestrator import (
     _isolated_agent_usage_ledger as _isolated_agent_usage_ledger,
 )
@@ -322,11 +323,26 @@ def test_agent_orchestrator_uses_tool_spec_risk_over_planner_claim():
     assert step.idempotent is False
 
 
-def test_agent_orchestrator_starts_from_existing_plan():
+@pytest.mark.parametrize(("tool_id", "action"), [("business_db", "read"), ("products", "query")])
+def test_agent_orchestrator_starts_from_existing_plan(trusted_actor, monkeypatch, tool_id, action):
+    from decimal import Decimal
+
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+    from app.db.models.product import Product
 
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(role="admin", permissions=["product.view"])
+    with actor.factory.begin() as db:
+        db.add(
+            Product(
+                name="原产品",
+                model_number="5003",
+                price=Decimal("149.25"),
+                tenant_id=actor.tenant_id,
+            )
+        )
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="p-existing",
@@ -344,8 +360,8 @@ def test_agent_orchestrator_starts_from_existing_plan():
         nodes=[
             WorkflowNode(
                 node_id="read_products",
-                tool_id="business_db",
-                action="read",
+                tool_id=tool_id,
+                action=action,
                 params={"entity": "products", "keyword": "5003"},
                 risk="low",
                 idempotent=True,
@@ -353,20 +369,20 @@ def test_agent_orchestrator_starts_from_existing_plan():
         ],
     )
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": [{"model_number": "5003"}]},
-    ):
-        run = AgentOrchestrator(repository=repo).start_run_from_plan(
-            user_id="u1",
-            message="查数据库产品 5003",
-            plan=plan,
-            runtime_context={"source": "test"},
-        )
+    run = AgentOrchestrator(repository=repo).start_run_from_plan(
+        user_id=str(actor.user_id),
+        message="查数据库产品 5003",
+        plan=plan,
+        runtime_context={**actor.context, "source": "test"},
+    )
 
-    assert run.status == "completed"
+    assert run.status == "completed", (run.error, run.steps[0].output)
     assert run.plan_id == "p-existing"
     assert run.steps[0].status == "completed"
+    assert [(row["model_number"], row["price"]) for row in run.steps[0].output["data"]] == [
+        ("5003", 149.25)
+    ]
+    assert run.tool_calls[0].metadata["verification"]["accepted"] is True
     assert run.events[1].data["source"] == "provided_plan"
     assert run.metadata["artifact_count"] == 1
     assert run.artifacts[0].artifact_type == "excel_records"
@@ -555,35 +571,29 @@ def test_agent_orchestrator_executes_three_ordered_tools_in_one_conversation():
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
         side_effect=fake_execute,
-    ):
+    ) as mock_execute:
         repository = InMemoryAgentRunRepository()
         orchestrator = AgentOrchestrator(repository=repository)
-        waiting = orchestrator.start_run_from_plan(
+        run = orchestrator.start_run_from_plan(
             user_id="u1",
             message="查询演示客户和商品，然后创建第一张演示出货单",
             plan=plan,
             runtime_context={"source": "first-order-acceptance"},
         )
-        assert waiting.status == "waiting_user"
-        payload = waiting.steps[-1].params["payload"]
-        assert "product_source_node" not in payload
-        assert payload["products"][0]["tin_spec"] == 1
-        assert payload["products"][0]["unit_price"] == 99
-        frozen = waiting.metadata["plan"]["nodes"][-1]
-        assert frozen["params"] == waiting.steps[-1].params
-        assert [call.node_id for call in waiting.tool_calls] == ["find_customer", "find_product"]
-        run = orchestrator.continue_run(waiting.run_id, approved_by="u1")
 
-    assert run is not None
-    assert run.status == "blocked", (run.error, [step.to_dict() for step in run.steps])
-    assert [call.node_id for call in run.tool_calls] == [
-        "find_customer",
-        "find_product",
-        "create_first_order",
-    ]
-    assert run.metadata["tool_call_count"] == 3
-    assert run.tool_calls[-1].output["data"]["shipment_id"] == 30
+    assert run.status == "blocked"
+    assert run.error == "执行已返回，独立结果核验尚未通过；请核验原结果，勿重复执行业务"
+    assert run.final_output["verification"]["accepted"] is False
     assert run.metadata["verification"]["accepted"] is False
+    assert run.steps[0].status == "completed" and run.steps[0].node_id == "find_customer"
+    assert run.steps[0].output["data"] == [{"customer_id": 10}]
+    assert run.steps[1].status == "pending" and run.steps[2].status == "pending"
+    assert [call.node_id for call in run.tool_calls] == ["find_customer"]
+    assert run.tool_calls[0].status == "completed"
+    assert run.tool_calls[0].output["data"] == [{"customer_id": 10}]
+    assert run.metadata["tool_call_count"] == 1
+    assert mock_execute.call_count == 1
+    assert "product_source_node" in run.steps[2].params["payload"]
 
 
 def test_agent_orchestrator_skips_llm_repair_for_invalid_plan(tmp_path, monkeypatch):

@@ -265,6 +265,10 @@ def api_key_execution_context_current(context: dict[str, Any]) -> bool:
     return _keys.execution_context_current(context)
 
 
+def api_key_execution_publication_scope(context: dict[str, Any]) -> AbstractContextManager[bool]:
+    return _keys.execution_publication_scope(context)
+
+
 def api_key_permits_execution(context: dict[str, Any], tool_id: str, action: str) -> bool:
     return _keys.permits_execution(context, tool_id, action)
 
@@ -305,7 +309,7 @@ def _tool_api_catalog() -> dict[str, Any]:
     from app.application.capability_catalog import discover_capabilities
     from app.infrastructure.aiopen.principal_context import current_execution_context
 
-    return discover_capabilities(current_execution_context())
+    return discover_capabilities(current_execution_context(), include_execution_facts=False)
 
 
 def _tool_chat(app: ASGIApp, args: dict[str, Any]) -> dict[str, Any]:

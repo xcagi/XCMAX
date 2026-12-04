@@ -30,11 +30,12 @@ class NeuroBusManager:
 
     async def start(self):
         """启动 NeuroBus"""
-        if self._started:
+        bus = get_neuro_bus()
+        if self._started and self._bus is bus and bus.is_running:
             logger.warning("NeuroBus already started")
             return
 
-        self._bus = get_neuro_bus()
+        self._bus = bus
         await self._bus.start()
         self._started = True
 
@@ -54,13 +55,18 @@ class NeuroBusManager:
 
     def _register_system_handlers(self):
         """注册系统级事件处理器"""
+        assert self._bus is not None
+        if getattr(self._bus, "_system_log_subscription", None) is not None:
+            return
 
         async def on_system_event(event: NeuroEvent):
             """系统事件日志"""
             logger.debug("System event: %s source=%s", event.event_type, event.metadata.source)
 
         # 订阅所有系统事件
-        self._bus.subscribe("system.*", on_system_event, priority=100)
+        self._bus._system_log_subscription = self._bus.subscribe(
+            "system.*", on_system_event, priority=100
+        )
 
     def get_bus(self) -> NeuroBus | None:
         """获取总线实例"""

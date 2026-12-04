@@ -21,6 +21,7 @@ from app.application.agent_runtime.pipeline import (
     recall_knowledge_context,
     remember_run_outcome,
 )
+from app.mod_sdk import mod_employee_llm
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -281,7 +282,66 @@ class TestOrchestratorMainLinkWiring:
         mock_remember.assert_called_once()
         assert mock_remember.call_args.kwargs["success"] is True
         assert mock_remember.call_args.kwargs["summary"] == "Created A"
+        assert mock_remember.call_args.kwargs["metadata"]["task_id"] == "task-original"
+        assert mock_remember.call_args.kwargs["metadata"]["root_run_id"] == "root-original"
         assert any(e.event_type == "runtime.memory_writeback" for e in run.events)
+
+    @pytest.mark.parametrize("caller_fills_root", [False, True])
+    def test_partial_committed_task_skips_memory_without_changing_business_result(
+        self, monkeypatch, caller_fills_root
+    ):
+        from tests.test_application.test_verified_result_feedback import verified_run
+
+        monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
+        orch = self._build_orchestrator()
+        run = verified_run(monkeypatch)
+        run.metadata["task_context"].pop("root_run_id")
+        orch._repo.save(run)
+        before = orch._repo.get(run.run_id).to_dict()
+        if caller_fills_root:
+            run.metadata["task_context"]["root_run_id"] = "uncommitted-root"
+        with patch(
+            "app.application.agent_runtime.pipeline.remember_run_outcome", return_value=True
+        ) as mock_remember:
+            orch._remember_run_outcome_for(run)
+        mock_remember.assert_not_called()
+        assert run.events[-1].event_type == "runtime.memory_writeback"
+        assert run.events[-1].data["remembered"] is False
+        assert run.events[-1].data["reason"] == "source_task_identity_unavailable"
+        assert "memory_feedback" not in run.metadata
+        after = run.to_dict()
+        for key in ("status", "error", "steps", "tool_calls", "final_output", "artifacts"):
+            assert after[key] == before[key]
+        assert orch._repo.get(run.run_id).to_dict() == before
+
+    @pytest.mark.parametrize(
+        "field,reason",
+        [
+            ("task_id", "result_not_verified"),
+            ("root_run_id", "source_task_identity_changed"),
+        ],
+    )
+    def test_uncommitted_task_identity_cannot_redirect_memory(self, monkeypatch, field, reason):
+        from tests.test_application.test_verified_result_feedback import verified_run
+
+        monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
+        orch = self._build_orchestrator()
+        run = verified_run(monkeypatch)
+        orch._repo.save(run)
+        before = orch._repo.get(run.run_id).to_dict()
+        run.metadata["task_context"][field] = "uncommitted-identity"
+        with patch(
+            "app.application.agent_runtime.pipeline.remember_run_outcome", return_value=True
+        ) as mock_remember:
+            orch._remember_run_outcome_for(run)
+        mock_remember.assert_not_called()
+        assert run.events[-1].data["reason"] == reason
+        assert run.events[-1].data["remembered"] is False
+        assert "memory_feedback" not in run.metadata
+        after = run.to_dict()
+        for key in ("status", "error", "steps", "tool_calls", "final_output", "artifacts"):
+            assert after[key] == before[key]
+        assert orch._repo.get(run.run_id).to_dict() == before
 
     def test_writeback_skipped_when_hooks_off(self):
         orch = self._build_orchestrator()
@@ -396,6 +456,110 @@ class TestEmployeeModLlmMetering:
                 mod_employee_llm.mod_employee_complete([{"role": "user", "content": "hi"}])
             )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            "read_timeout",
+            "read_error",
+            "invalid_json",
+            "duplicate_key",
+            "nan",
+            "infinity",
+            "missing_usage",
+        ],
+    )
+    async def test_unknown_direct_result_never_replays_or_falls_back(self, failure):
+        import httpx
+
+        candidate = {
+            "use_direct": True,
+            "provider": "primary",
+            "model": "model",
+            "api_key": "fixture-key",
+            "chat_url": "https://model.invalid/v1/chat/completions",
+        }
+        bodies = {
+            "invalid_json": b'{"choices":',
+            "duplicate_key": b'{"choices":[],"choices":[{"message":{"content":"claim"}}]}',
+            "nan": b'{"choices":[{"message":{"content":"claim"}}],"usage":{"total_tokens":NaN}}',
+            "infinity": b'{"choices":[{"message":{"content":"claim"}}],"usage":{"total_tokens":Infinity}}',
+            "missing_usage": b'{"choices":[{"message":{"content":"claim"}}]}',
+        }
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        if failure in {"read_timeout", "read_error"}:
+            kind = httpx.ReadTimeout if failure == "read_timeout" else httpx.ReadError
+            client.post.side_effect = kind("injected after dispatch")
+        else:
+            client.post.return_value = httpx.Response(
+                200,
+                content=bodies[failure],
+                request=httpx.Request("POST", candidate["chat_url"]),
+            )
+        with (
+            patch.object(mod_employee_llm, "_resolve_provider_override", return_value=candidate),
+            patch.object(
+                mod_employee_llm,
+                "_resolve_fallback_overrides",
+                return_value=[{**candidate, "provider": "backup"}],
+            ),
+            patch("httpx.AsyncClient", return_value=client),
+            patch(
+                "app.infrastructure.llm.invoke.chat_completion_openai_format",
+                new_callable=AsyncMock,
+            ) as host,
+            patch.object(mod_employee_llm, "_meter_direct_completion") as meter,
+        ):
+            result = await mod_employee_llm.mod_employee_complete(
+                [{"role": "user", "content": "fixture"}]
+            )
+        assert result["success"] is False
+        assert result["outcome"] == "unknown"
+        assert result["retryable"] is False and result["reconciliation_required"] is True
+        assert "run_id" not in result and "request_id" not in result
+        client.post.assert_awaited_once()
+        host.assert_not_awaited()
+        meter.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failed", [False, True])
+    async def test_original_request_scope_precedes_every_environment_route(self, failed):
+        import httpx
+
+        from app.infrastructure.llm.client import llm_client_scope
+
+        provider = object()
+        host = AsyncMock(
+            side_effect=httpx.ReadTimeout("original request unknown") if failed else None,
+            return_value={
+                "choices": [{"message": {"content": "owner response"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+        with (
+            llm_client_scope(object(), "owner-model"),
+            patch.object(mod_employee_llm, "_resolve_provider_override") as override,
+            patch.object(mod_employee_llm, "_resolve_fallback_overrides") as fallbacks,
+            patch.object(mod_employee_llm, "_call_openai_compatible_chat") as direct,
+            patch(
+                "app.infrastructure.llm.providers.registry.get_active_provider",
+                return_value=provider,
+            ),
+            patch("app.infrastructure.llm.invoke.chat_completion_openai_format", host),
+        ):
+            result = await mod_employee_llm.mod_employee_complete(
+                [{"role": "user", "content": "fixture"}]
+            )
+        assert result["success"] is not failed
+        assert host.await_args.kwargs["provider"] is provider
+        host.assert_awaited_once()
+        override.assert_not_called()
+        fallbacks.assert_not_called()
+        direct.assert_not_called()
+        if failed:
+            assert result["retryable"] is False and result["reconciliation_required"] is True
+
     def test_direct_channel_meters_usage(self, tmp_path):
         result = self._run_complete(self._raw_response())
         assert result["success"] is True
@@ -407,11 +571,30 @@ class TestEmployeeModLlmMetering:
         assert entries[0]["metadata"]["channel"] == "mod_direct"
         assert entries[0]["total_tokens"] == 10
 
-    def test_zero_usage_not_metered(self, tmp_path):
+    @pytest.mark.parametrize("content", [None, 42, ""])
+    def test_received_usage_is_metered_once_even_when_content_is_invalid(self, tmp_path, content):
+        raw = self._raw_response()
+        raw["choices"][0]["message"]["content"] = content
+        result = self._run_complete(raw)
+        assert result["success"] is False and result["retryable"] is False
+        entries = _read_ledger(tmp_path)
+        assert len(entries) == 1 and entries[0]["total_tokens"] == 10
+
+    def test_missing_usage_is_unknown_and_not_fabricated(self, tmp_path):
         raw = {"model": "m", "choices": [{"message": {"content": "ok"}}]}
         result = self._run_complete(raw)
-        assert result["success"] is True
+        assert result["success"] is False
+        assert result["outcome"] == "unknown"
+        assert result["retryable"] is False and result["reconciliation_required"] is True
         assert _read_ledger(tmp_path) == []
+
+    def test_explicit_zero_usage_still_records_the_received_call(self, tmp_path):
+        raw = self._raw_response()
+        raw["usage"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        result = self._run_complete(raw)
+        assert result["success"] is True
+        entries = _read_ledger(tmp_path)
+        assert len(entries) == 1 and entries[0]["total_tokens"] == 0
 
     def test_metering_failure_does_not_break_completion(self, tmp_path):
         with patch(

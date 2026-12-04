@@ -189,14 +189,14 @@ async def test_executed_claude_argv_obeys_current_scope(
     if entry == "stream":
         events = [
             event
-            async for event in service.invoke_stream(
+            async for event in service._invoke_native_stream(
                 user_id=1, message="Explain fixture behavior precisely", context=context
             )
         ]
         assert events[-1]["type"] == "done"
         captured = json.loads(events[-1]["result"]["response"])
     else:
-        result = service.invoke(
+        result = service._invoke_native(
             user_id=1, message="Explain fixture behavior precisely", context=context
         )
         captured = json.loads(result["assistant_message"]["body"])
@@ -285,7 +285,7 @@ def test_default_grant_is_product_deny_by_default():
 
 
 def _stub_dispatch(svc, monkeypatch):
-    """挡掉网络/CLI 重路径，让 invoke 走到落库 + 审计日志即可。"""
+    """挡掉网络/CLI 重路径，让原生执行走到落库 + 审计日志即可。"""
     monkeypatch.setattr(svc, "_should_reply_with_cli", lambda text, ctx: False)
     monkeypatch.setattr(svc, "_dispatch", lambda req: {"status": "queued", "accepted": False})
     monkeypatch.setattr(svc, "_cli_reply_body", lambda text, ctx: "")
@@ -296,7 +296,7 @@ def test_factory_dispatch_is_audited(tmp_path, caplog, monkeypatch):
     svc = ClaudeSuperEmployeeService(storage_root=tmp_path)
     _stub_dispatch(svc, monkeypatch)
     with caplog.at_level(logging.INFO):
-        svc.invoke(user_id=7, message="加个接口", context=factory_context("xcmax"))
+        svc._invoke_native(user_id=7, message="加个接口", context=factory_context("xcmax"))
     assert any(
         "factory dispatch" in r.getMessage() and "workspace=xcmax" in r.getMessage()
         for r in caplog.records
@@ -309,7 +309,7 @@ def test_rejected_factory_token_warns(tmp_path, caplog, monkeypatch):
     _stub_dispatch(svc, monkeypatch)
     with caplog.at_level(logging.WARNING):
         # 带令牌却不匹配 → 降级产品域 + 警告留痕（可疑越权尝试）。
-        svc.invoke(user_id=7, message="hi", context={"_factory_token": "wrong-guess"})
+        svc._invoke_native(user_id=7, message="hi", context={"_factory_token": "wrong-guess"})
     assert any("token rejected" in r.getMessage() for r in caplog.records)
 
 

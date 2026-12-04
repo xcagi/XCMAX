@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import copy
 import json
 import os
@@ -12,7 +11,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 FHD_ROOT = Path(__file__).resolve().parents[2]
 if str(FHD_ROOT) not in sys.path:
@@ -65,10 +64,12 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
     Positive SQL/file/admission cases use real isolated authority stores; the
     score is still a fixture contract score, never process/runtime acceptance.
     """
+    from app.application import user_memory_vector_app_service as memory_vector
     from app.application.agent_orchestrator import tool_permission
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
     from app.domain.shared_services.kitten_ai_document import pickup
     from app.infrastructure.llm import trace_store
+    from app.infrastructure.persistence import user_memory_vector_store as memory_store
 
     class FixtureToolExecutor(AgentToolExecutor):
         def execute_with_deadline(self, step, *, runtime_context, deadline_monotonic):
@@ -82,6 +83,8 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
             "XCAGI_GENAI_TRACE_DIR": str(tmp_path / "xcagi-data" / "logs" / "genai_traces"),
             "DATASET_RAG_STORE_PATH": str(tmp_path / "dataset-rag" / "datasets.json"),
             "DATASET_RAG_VECTOR_INDEX_PATH": str(tmp_path / "dataset-rag" / "vectors.sqlite3"),
+            "USER_MEMORY_VECTOR_DB_PATH": str(tmp_path / "user-memory.sqlite3"),
+            "ENABLE_SQLITE_VECTOR_FALLBACK": "1",
             "MODEL_USAGE_LEDGER_PATH": str(tmp_path / "model-usage.json"),
             "XCAGI_TOOL_IDEMPOTENCY_PATH": str(tmp_path / "tool-idempotency.sqlite"),
             "KITTEN_PICKUP_DIR": str(tmp_path / "document-pickup"),
@@ -89,6 +92,10 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
         with (
             patch.dict(os.environ, isolated_env, clear=False),
             patch.object(trace_store, "_store", None),
+            patch.object(memory_store, "_user_memory_vector_store_instance", None),
+            patch.object(memory_store, "_user_memory_sqlite_vector_store_instance", None),
+            patch.object(memory_vector, "_user_memory_vector_ingest_service", None),
+            patch.object(memory_vector, "_user_memory_rag_service", None),
             patch.object(tool_permission, "_IDEMPOTENCY", {}),
             patch.object(tool_permission, "_LIVE_OWNERS", set()),
             patch.object(pickup, "_CACHED_BASE", None),
@@ -130,8 +137,6 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
 @contextmanager
 def _isolated_task_execution_queue(root: Path):
     """Keep the production approval lookup inside this evaluation's real database."""
-    import weakref
-
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
@@ -141,12 +146,11 @@ def _isolated_task_execution_queue(root: Path):
     engine = create_engine("sqlite:///" + str(root / "task-execution.sqlite"))
     AgentApprovalConsumption.__table__.create(engine)
     try:
-        with patch.object(queues, "_OPEN_REPOSITORIES", weakref.WeakSet()):
-            repository = queues.SQLAlchemyTaskExecutionRepository(
-                session_factory=sessionmaker(bind=engine)
-            )
-            with patch.object(queues, "_task_execution_repository", repository):
-                yield repository
+        repository = queues.SQLAlchemyTaskExecutionRepository(
+            session_factory=sessionmaker(bind=engine)
+        )
+        with patch.object(queues, "_task_execution_repository", repository):
+            yield repository
     finally:
         engine.dispose()
 
@@ -173,6 +177,7 @@ def _authenticated_route_fixture(client, *, tenant_id=7, role_name="user", permi
     from sqlalchemy.orm import sessionmaker
 
     from app import db as host_db
+    from app.db.bootstrap.orm_tables import _serialized_schema_bind
     from app.db.db_base import Base
     from app.db.models.permission import DEFAULT_PERMISSIONS, Permission, Role
     from app.db.models.user import Session as UserSession
@@ -184,7 +189,8 @@ def _authenticated_route_fixture(client, *, tenant_id=7, role_name="user", permi
 
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
         engine = create_engine("sqlite:///" + str(Path(root) / "fixture-host.sqlite"))
-        Base.metadata.create_all(engine)
+        with _serialized_schema_bind(engine) as schema:
+            Base.metadata.create_all(schema)
         factory = sessionmaker(bind=engine)
         sid = uuid4().hex
         with factory.begin() as db:
@@ -517,6 +523,14 @@ def _route_auth_fixture(client, repository, **kwargs):
 
 
 def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
+    if "employee_pack" in task and (
+        type(task["employee_pack"]) is not str or task["employee_pack"] != "approval_clerk"
+    ):
+        raise ValueError("unknown employee pack fixture")
+    product_fixture = task.get("product_fixture")
+    if "product_fixture" in task and product_fixture != "search_5003":
+        raise ValueError("unknown product fixture")
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from starlette.requests import Request
@@ -548,6 +562,8 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
         )
         if dispatch_index < len(mock_results):
             return dict(mock_results[dispatch_index])
+        if product_fixture and (tool_id, action) == ("business_db", "read"):
+            return execute_registered_workflow_tool(tool_id, action, params)
         if (tool_id, action) in {
             ("business_db", "write"),
             ("employee", "execute"),
@@ -586,6 +602,18 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
             )
             principal = require_agent_principal(request, x_user_id=None)
             actor_id = principal.user_id
+            if product_fixture:
+                from app import db as host_db
+                from app.db.models.product import Product
+
+                with host_db.HostSessionLocal.begin() as db:
+                    db.add(
+                        Product(
+                            name="Sample product",
+                            model_number="5003",
+                            tenant_id=principal.tenant_id,
+                        )
+                    )
             wallet_backend = str(task.get("wallet_backend") or "audit").strip().lower() or "audit"
             env_patch = {
                 "XCAGI_PRODUCT_SKU": "enterprise",
@@ -594,6 +622,25 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
                 "MODEL_USAGE_WALLET_BACKEND": wallet_backend,
                 "MODEL_USAGE_WALLET_REQUIRED": "1" if task.get("wallet_required") else "",
             }
+            if "employee_pack" in task:
+                # The task selects synthetic fixture data; arbitrary employee
+                # configuration must never be copied into the fixture store.
+                manifest = {
+                    "artifact": "employee_pack",
+                    "id": "clerk",
+                    "scope": "global",
+                    "name": "Fixture quotation clerk",
+                    "version": "1.0.0",
+                    "employee_config_v2": {
+                        "tools": ["sales.quote"],
+                        "actions": {"handlers": ["agent"]},
+                    },
+                }
+                mods = Path(tmp_dir) / "mods"
+                pack = mods / "_employees" / manifest["id"]
+                pack.mkdir(parents=True)
+                (pack / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                env_patch["XCAGI_MODS_ROOT"] = str(mods)
             if wallet_backend == "market":
                 env_patch.update(
                     {
@@ -837,45 +884,44 @@ def _resolve_active_provider_id() -> str:
 
 
 def _run_llm_trace_task(task: dict[str, Any]) -> dict[str, Any]:
-    from app.domain.shared_services.conversation.api import ApiMixin
+    from app.application.agent_runtime.pipeline import completion_usage, meter_llm_call
+    from app.infrastructure.billing.model_usage import list_model_usage_entries
 
-    class EvalApi(ApiMixin):
-        def __init__(self) -> None:
-            self._deepseek_async_client = None
-            self._deepseek_async_loop = None
-            self.model = "xcauto-account"
-
-    provider = SimpleNamespace(
-        provider_id="openai_compatible",
-        _adapter=SimpleNamespace(provider_name="xcauto", model_name="xcauto-account"),
-        chat_completion=AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "ok"}}],
-                "model": "xcauto-account",
-                "usage": {
-                    "prompt_tokens": 2,
-                    "completion_tokens": 3,
-                    "total_tokens": 5,
-                },
-            }
-        ),
-    )
-    service = EvalApi()
+    # This fixture exercises the live runtime metering seam and its durable
+    # readback. It never constructs the retired conversation model executor.
     with (
-        patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
+        tempfile.TemporaryDirectory() as root,
+        patch.dict(
+            os.environ,
+            {
+                "MODEL_USAGE_LEDGER_PATH": str(Path(root) / "model-usage.json"),
+                "MODEL_USAGE_WALLET_BACKEND": "audit",
+                "MODEL_USAGE_WALLET_REQUIRED": "",
+            },
         ),
-        patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
     ):
-        result = asyncio.run(service.call_llm_api([{"role": "user", "content": "hi"}]))
-
-    trace = dict((result or {}).get("_xcagi_trace") or {})
+        trace = (
+            meter_llm_call(
+                source="agent_eval",
+                run_id=str(task["id"]),
+                user_id="eval-user",
+                provider_id="openai_compatible",
+                provider="xcauto",
+                model="xcauto-account",
+                usage=completion_usage(
+                    {"usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}}
+                ),
+            )
+            or {}
+        )
+        entries = list_model_usage_entries(run_id=str(task["id"]), limit=10)
     checks: list[dict[str, Any]] = []
     for key, expected_value in dict(task.get("expected") or {}).items():
         _check_equal(checks, key, trace.get(key), expected_value)
-    _check_equal(checks, "last_trace", getattr(service, "_last_llm_trace", {}), trace)
-    return _result(task, checks, {"trace": trace})
+    _check_equal(checks, "persisted_count", len(entries), 1)
+    _check_equal(checks, "persisted_trace", entries[0] if entries else None, trace)
+    _check_equal(checks, "run_id", trace.get("run_id"), task["id"])
+    return _result(task, checks, {"trace": trace, "entries": entries})
 
 
 class _EvalMarketWalletResponse:

@@ -44,10 +44,14 @@ def reserve(run, metadata, *, calls=24, seconds=120):
 
 
 def reviewing(run, metadata):
-    metadata.update(active_phase="verification", generation=1)
+    # Stay on the live grant generation. A frozen fixture inventory may already
+    # have reserved generation 1, so create() starts at 2; overwriting that
+    # would make later claim_call see token_invalid instead of verification_only.
+    generation = int(metadata.get("generation") or 1)
+    metadata.update(active_phase="verification", generation=generation)
     run.metadata[JOB_KEY] = {
         "job_id": "verify-original",
-        "generation": 1,
+        "generation": generation,
         "state": "running",
         "version": VERIFIER_VERSION,
         "input_digest": "original-evidence",
@@ -77,6 +81,30 @@ def test_budget_is_reserved_once_inside_original_limits(gateway):
     )
     assert verification_reserve(metadata) == (0, 0)
     assert "reserved_cost_units" not in store.run.metadata
+
+
+def test_large_source_budget_reserves_all_batches_without_extending_original_limits(gateway):
+    _, store, _, _, _ = gateway
+    store.run.message = "\n".join(f"解释第{index}项" for index in range(1000))
+    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
+    budget = reserve(store.run, store.binding.metadata, calls=24, seconds=120)
+    assert budget["source_batches"] == 16
+    assert budget["model_calls"] == 16 and budget["max_model_calls"] == 17
+    assert budget["seconds"] == 90 < 120
+    assert budget["model_calls"] < 24
+    assert reserve(store.run, store.binding.metadata, calls=1000, seconds=10000) == budget
+
+
+@pytest.mark.parametrize("insufficient", ["calls", "cost"])
+def test_large_source_admission_rejects_inadequate_original_budget(gateway, insufficient):
+    _, store, _, _, _ = gateway
+    store.run.message = "\n".join(f"解释第{index}项" for index in range(1000))
+    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
+    if insufficient == "cost":
+        store.run.metadata["ai_cost_budget_units"] = 100
+    with pytest.raises(XiaoxBindingError, match="预算不足"):
+        reserve(store.run, store.binding.metadata, calls=16 if insufficient == "calls" else 24)
+    assert "verification_budget" not in store.binding.metadata
 
 
 @pytest.mark.parametrize("calls", [0, 1])
@@ -164,7 +192,7 @@ def test_inadequate_remaining_cost_is_rejected_before_any_call(gateway, amount, 
 
 def test_execution_cannot_consume_final_review_call_allowance(gateway, monkeypatch):
     client, store, calls, _, _ = gateway
-    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", str(store.route_max_model_calls))
+    monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
     reserve(store.run, store.binding.metadata)
     store.binding.metadata["model_requests"] = {
         str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)
@@ -184,6 +212,24 @@ def test_execution_cannot_consume_final_review_cost_allowance(gateway):
     reviewing(store.run, store.binding.metadata)
     assert post_review(client).status_code == 200
     assert len(calls) == 1 and store.run.metadata["ai_cost_units_total"] == 2
+
+
+def test_gateway_records_batch_identity_from_host_job_and_settles_once(gateway):
+    from app.infrastructure.billing.model_reservation import settle_model_usage
+    from app.infrastructure.billing.model_usage import get_model_wallet
+
+    client, store, calls, _, _ = gateway
+    reserve(store.run, store.binding.metadata)
+    reviewing(store.run, store.binding.metadata)
+    store.run.metadata[JOB_KEY]["progress"] = {"batch_id": "batch-2", "state": "requesting"}
+    result = post_review(client, metadata={"verification_batch_id": "forged-batch"})
+    assert result.status_code == 200 and len(calls) == 1
+    row = next(iter(store.binding.metadata["model_requests"].values()))
+    assert row["verification_batch_id"] == "batch-2"
+    assert row["verification_response"] == result.json()
+    assert get_model_wallet("71")["balance_units"] == 98
+    settle_model_usage(row["usage_key"], row["usage"])
+    assert get_model_wallet("71")["balance_units"] == 98
 
 
 @pytest.mark.parametrize("failure", ["forged", "missing_header", "changed_generation", "stream"])
@@ -209,7 +255,7 @@ def test_only_host_review_uses_reserved_time_and_never_extends_total_deadline(ga
     assert phase_deadline(store.run, metadata) == metadata["execution_deadline_at"]
     reviewing(store.run, metadata)
     assert phase_deadline(store.run, metadata) == metadata["deadline_at"]
-    metadata["generation"] = 2
+    metadata["generation"] = int(metadata["generation"]) + 1
     assert phase_deadline(store.run, metadata) == metadata["execution_deadline_at"]
 
 
@@ -397,12 +443,19 @@ def test_compensation_validation_allows_original_unmet_objective_without_declari
     }
     contract = build_goal_contract(verifier.run)
     verifier.run.metadata["runtime_goal_contract"] = contract
+    verifier.freeze(
+        {"source": "查询first", "kind": "read"},
+        {"source": "查询second", "source_id": "objective", "kind": "read"},
+        {"source": "再查询second", "kind": "read"},
+    )
+    contract = verifier.run.metadata["runtime_goal_contract"]
     verifier.rows = verifier.rows[:1]
     raw = review(
         goal(),
         goal(
             "查询second", goal_id="second", source_id="objective", status="unmet", evidence_ids=[]
         ),
+        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
     )
     snapshot = goal_evidence_snapshot(contract, verifier.rows, verifier.output)
     assert valid_compensation_review(raw, contract, snapshot, verifier.output)

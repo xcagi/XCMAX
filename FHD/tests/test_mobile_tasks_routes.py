@@ -56,6 +56,31 @@ def test_task_summary_exposes_display_fields_only() -> None:
     assert "tenant_id" not in summary
 
 
+def test_task_summary_preserves_independent_phase_facts() -> None:
+    dimensions = {
+        "execution_status": "completed",
+        "approval_status": "approved",
+        "verification_status": "failed",
+        "delivery_status": "withheld",
+    }
+    summary = task_summary(_FakeTask(status="blocked", **dimensions))
+    assert {key: summary[key] for key in dimensions} == dimensions
+    assert summary["status"] == "blocked"
+    assert summary["approval_required"] is False
+    stored = task_summary(_FakeTask(metadata={"state_dimensions": dimensions}))
+    assert {key: stored[key] for key in dimensions} == dimensions
+    for key in dimensions:
+        assert task_summary(_FakeTask())[key] == "unknown"
+
+
+def test_task_summary_does_not_infer_delivered_or_pending_approval() -> None:
+    summary = task_summary(_FakeTask(status="waiting_user", attention_state="input_required"))
+    assert summary["approval_status"] == "unknown"
+    assert summary["approval_required"] is False
+    summary = task_summary(_FakeTask(status="completed"))
+    assert summary["delivery_status"] == "unknown"
+
+
 def test_task_list_scopes_to_current_user_and_tenant() -> None:
     captured: dict[str, Any] = {}
 

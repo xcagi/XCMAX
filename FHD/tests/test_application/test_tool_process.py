@@ -160,7 +160,7 @@ def test_real_adapter_reaps_hung_tool_and_child_then_reuses_executor(tmp_path, b
         runtime_context={"tenant_id": 9},
         timeout_seconds=5,
     )
-    assert next_result["success"] and next_result["tenant"] == 9
+    assert next_result["success"] and next_result["tenant"] == 9, next_result
     assert next_result["pid"] != os.getpid()
     time.sleep(max(0, write_deadline + 0.5 - time.monotonic()))
     assert not late.exists()
@@ -353,7 +353,7 @@ def test_default_adapter_refuses_unserializable_or_expired_start_without_dispatc
     children = {child.pid for child in multiprocessing.active_children()}
     for context, budget, codes in (
         ({"transaction": object()}, 1, {"tool_context_not_serializable"}),
-        ({}, 0.001, {"tool_worker_not_started", "tool_timeout_unknown"}),
+        ({}, 0.001, {"tool_worker_not_started", "tool_timeout_unknown", "tool_deadline_expired"}),
     ):
         result = execute_with_tool_deadline(
             AgentToolExecutor(),
@@ -361,7 +361,11 @@ def test_default_adapter_refuses_unserializable_or_expired_start_without_dispatc
             runtime_context=context,
             timeout_seconds=budget,
         )
-        assert result["error_code"] in codes and result["success"] is False, result
+        evidence = result.get("reconciliation_evidence", result)
+        assert evidence["error_code"] in codes and result["success"] is False, result
+        if result["error_code"] == "tool_deadline_expired":
+            assert result["execution_status"] == result["outcome"] == "not_started", result
+            assert result["retryable"] is False
         assert {child.pid for child in multiprocessing.active_children()} <= children
 
 

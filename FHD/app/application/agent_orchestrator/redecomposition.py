@@ -15,11 +15,11 @@ import math
 import time
 from typing import Any
 
-from app.application.agent_orchestrator.budget import (
+from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_runtime.verification_budget import (
     budget_exceeded_payload,
     extract_ai_cost_budget_units,
 )
-from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.workflow.workflow_types import PlanGraph, plan_from_dict, plan_to_dict
 
 _MAX_ATTEMPTS = 4
@@ -129,7 +129,7 @@ def _budget_check(
     # A new plan cannot acquire a new wall-clock envelope.
     deadline = runtime.get("execution_deadline_at", runtime.get("deadline_at"))
     if runtime.get("active_budget"):
-        from app.application.agent_orchestrator.budget import runtime_time_remaining
+        from app.application.agent_runtime.verification_budget import runtime_time_remaining
 
         if estimated_duration_ms / 1000 >= runtime_time_remaining(run, runtime):
             raise RedecompositionBlocked("runtime_budget_exhausted", "原任务剩余时长不足以重拆")

@@ -36,6 +36,7 @@ def _coerce_access_context(
         else "",
         permissions=permissions,
         is_admin=bool(value.get("is_admin") or value.get("admin")),
+        mod_id=str(value.get("mod_id") or ""),
     )
 
 

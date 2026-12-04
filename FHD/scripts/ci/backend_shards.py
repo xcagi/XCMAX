@@ -142,10 +142,14 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
     if not files:
         raise ValueError("Empty backend test source inventory")
     configuration["conftests"] = dict(sorted(conftests.items()))
-    from scripts.ci.pr_test_scope import fingerprint, read_scope
+    from scripts.ci.pr_test_scope import MODSTORE, fingerprint, read_scope
 
-    scope = read_scope(root.parent)
-    if scope is not None:
+    repo_root = next(
+        (candidate for candidate in (root, *root.parents) if (candidate / ".git").exists()),
+        root.parent,
+    )
+    scope = read_scope(repo_root)
+    if scope is not None and root.resolve() == (repo_root / "FHD").resolve():
         from scripts.ci.trusted_backend_controls import execution_selection
 
         selected, required, controls = execution_selection(scope)
@@ -155,6 +159,13 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
         configuration["pr_scope_sha256"] = fingerprint(scope)
         configuration["scope_measurement"] = scope["measurement"]
         configuration["required_backend_nodes"] = required
+        files = {name: files[name] for name in selected}
+    elif scope is not None and root.resolve() == (repo_root / MODSTORE).resolve():
+        selected = list(scope["lanes"]["modstore"]["tests"])
+        if not selected or not set(selected) <= set(files):
+            raise ValueError("PR scope contains missing or undiscoverable MODstore tests")
+        configuration["pr_scope_sha256"] = fingerprint(scope)
+        configuration["scope_measurement"] = scope["measurement"]
         files = {name: files[name] for name in selected}
     return configuration, dict(sorted(files.items()))
 

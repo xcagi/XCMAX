@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.application.agent_orchestrator import task_execution_repository as queues
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator, _runtime_dependencies
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
@@ -26,6 +27,17 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 NAME = "闭环待审批客户丁"
 REJECTED_NAME = "闭环驳回不应写入"
+
+
+@pytest.fixture(autouse=True)
+def task_queue_authority(monkeypatch):
+    monkeypatch.setattr(queues, "_task_execution_repository", InMemoryTaskExecutionRepository())
+
+
+def _approval_queue(**kwargs) -> InMemoryTaskExecutionRepository:
+    queue = InMemoryTaskExecutionRepository(**kwargs)
+    queues.set_task_execution_repository_for_tests(queue)
+    return queue
 
 
 def _names(engine) -> list[str]:
@@ -92,7 +104,7 @@ def _execute(task_id: str, name: str, **extra) -> dict:
 
 
 def _reject(name: str = "reject me") -> tuple[InMemoryTaskExecutionRepository, str]:
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     run = AgentRun(user_id="11", message=name, status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "11", "task_id": run.run_id}
     queue.enqueue(run)
@@ -141,7 +153,7 @@ def test_other_task_approval_does_not_authorize(customers_db) -> None:
     engine, _audit = customers_db
     allowed = AgentRun(user_id="11", message="other", status="queued")
     allowed.metadata["runtime_context"] = {"tenant_id": "11"}
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     queue.enqueue(allowed)
     assert queue.claim("worker", lease_seconds=30) is not None
     queue.request_approval(allowed.run_id, "boss")
@@ -154,7 +166,7 @@ def test_other_task_approval_does_not_authorize(customers_db) -> None:
 
 def test_other_tenant_approval_does_not_authorize(customers_db) -> None:
     engine, _audit = customers_db
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     run = AgentRun(user_id="22", message="foreign", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "22"}
     queue.enqueue(run)
@@ -179,7 +191,7 @@ def test_resubmit_after_reject_still_has_no_row(customers_db) -> None:
 
 def test_cancelled_approval_does_not_insert_a_customer(customers_db) -> None:
     engine, _audit = customers_db
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     run = AgentRun(user_id="11", message="cancel", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "11"}
     queue.enqueue(run)
@@ -196,7 +208,7 @@ def test_cancelled_approval_does_not_insert_a_customer(customers_db) -> None:
 
 def test_waiting_approval_denies_before_write(customers_db) -> None:
     engine, _audit = customers_db
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     run = AgentRun(user_id="11", message="wait", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "11"}
     queue.enqueue(run)
@@ -210,7 +222,7 @@ def test_waiting_approval_denies_before_write(customers_db) -> None:
 
 def test_expired_approval_denies_before_write(customers_db) -> None:
     engine, _audit = customers_db
-    queue = InMemoryTaskExecutionRepository(approval_timeout_seconds=0)
+    queue = _approval_queue(approval_timeout_seconds=0)
     run = AgentRun(user_id="11", message="expire", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "11"}
     queue.enqueue(run)
@@ -223,7 +235,7 @@ def test_expired_approval_denies_before_write(customers_db) -> None:
 
 def test_logical_task_id_uses_its_current_run_approval(customers_db) -> None:
     engine, _audit = customers_db
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     run = AgentRun(user_id="11", message="logical task", status="queued")
     run.metadata.update(
         runtime_context={"tenant_id": "11"}, task_context={"task_id": "logical-task"}
@@ -252,7 +264,7 @@ def test_run_id_cannot_detach_a_write_from_its_rejected_task(customers_db, run_b
 
 def test_approved_write_is_not_success_when_commit_fails(customers_db, monkeypatch) -> None:
     engine, _audit = customers_db
-    queue = InMemoryTaskExecutionRepository()
+    queue = _approval_queue()
     run = AgentRun(user_id="11", message="approve", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "11"}
     queue.enqueue(run)

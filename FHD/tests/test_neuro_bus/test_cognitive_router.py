@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,123 @@ from app.neuro_bus.routing.cognitive_router import (
     get_cognitive_router,
     reset_cognitive_router,
 )
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", None])
+def test_canary_ratio_cannot_enable_nonfinite_traffic(value):
+    from app.neuro_bus.routing.policy_router import _parse_canary_ratio
+
+    assert _parse_canary_ratio(value) == 0
+
+
+def test_scoped_router_reuses_root_cohort_and_version_across_rollouts(monkeypatch):
+    """The application pin resolves SQL roots; the router consumes that exact pin."""
+    from app.application import neuro_learning as service
+    from app.infrastructure import neuro_learning as storage
+    from app.neuro_bus.routing import policy_router as router
+
+    state = {"mode": "canary", "canary_ratio": 0.8, "release_epoch": "epoch-one"}
+    pin, observed, logged = {}, [], []
+    monkeypatch.setattr(
+        storage, "get_learning_store", lambda: SimpleNamespace(state=lambda scope: dict(state))
+    )
+    monkeypatch.setattr(
+        router,
+        "get_policy",
+        lambda **kw: SimpleNamespace(
+            policy_identity={"policy_version": state["release_epoch"], "weights_sha256": "a" * 64}
+        ),
+    )
+
+    def assignment(*, identity, release):
+        if not pin:
+            pin.update(
+                root_run_id="original-root",
+                assignment_id="b" * 64,
+                cohort_value=0.2,
+                assignment_probability=0.8,
+                assigned_to_policy=True,
+                release=release,
+            )
+        return pin
+
+    def predict(features, *, scope, release, policy_version):
+        observed.append((policy_version, release["release_epoch"]))
+        return 2, 0.9, {**release["pinned_policy"], "behavior_probabilities": [0.0, 0.0, 1.0]}
+
+    monkeypatch.setattr(service, "pin_routing_release", assignment)
+    monkeypatch.setattr(service, "record_routing_decision_for_run", lambda **kw: None)
+    monkeypatch.setattr(router, "predict_with_receipt", predict)
+    monkeypatch.setattr(router, "append_routing_decision", lambda **row: logged.append(row))
+    assert router.decide_processor_with_policy(
+        "original task", extra={"user_id": "owner", "run_id": "root"}
+    )
+    state.update(canary_ratio=1.0, release_epoch="epoch-two")
+    assert router.decide_processor_with_policy(
+        "child task", extra={"user_id": "owner", "run_id": "child"}
+    )
+    assert observed == [("epoch-one", "epoch-one")] * 2
+    assert all(row["extra"]["assignment_id"] == "b" * 64 for row in logged)
+    # Known assignment probability is not fabricated action exploration support.
+    assert all(row["extra"]["behavior_probabilities"] is None for row in logged)
+
+
+def test_scoped_canary_cannot_route_without_a_durable_assignment(monkeypatch):
+    from app.application import neuro_learning as service
+    from app.infrastructure import neuro_learning as storage
+    from app.neuro_bus.routing import policy_router as router
+
+    monkeypatch.setattr(
+        storage,
+        "get_learning_store",
+        lambda: SimpleNamespace(state=lambda _: {"mode": "full", "canary_ratio": 1.0}),
+    )
+    monkeypatch.setattr(router, "get_policy", lambda **kw: None)
+    monkeypatch.setattr(service, "pin_routing_release", lambda **kw: None)
+    monkeypatch.setattr(
+        router, "predict_with_receipt", lambda *a, **kw: pytest.fail("unbound inference")
+    )
+    assert router.decide_processor_with_policy("task", extra={"user_id": "owner"}) is None
+
+
+@pytest.mark.parametrize("rejection", ["manifest_revoked", "rolled_back"])
+def test_revoked_pinned_policy_does_not_redraw_or_fall_forward(monkeypatch, rejection):
+    from app.application import neuro_learning as service
+    from app.infrastructure import neuro_learning as storage
+    from app.neuro_bus.routing import policy_router as router
+
+    release = {
+        "mode": "full",
+        "canary_ratio": 1.0,
+        "pinned_policy": {"policy_version": "old", "weights_sha256": "a" * 64},
+    }
+    assignment = {
+        "release": release,
+        "assignment_id": "b" * 64,
+        "root_run_id": "root",
+        "cohort_value": 0.2,
+    }
+    current = {"mode": "full", "canary_ratio": 1.0}
+    if rejection == "rolled_back":
+        current["last_rollback"] = {"version": "old", "reason": "business_outcome_regression"}
+    monkeypatch.setattr(
+        storage, "get_learning_store", lambda: SimpleNamespace(state=lambda _: current)
+    )
+    monkeypatch.setattr(router, "get_policy", lambda **kw: None)
+    monkeypatch.setattr(service, "pin_routing_release", lambda **kw: assignment)
+    called = []
+
+    def unavailable(features, **kw):
+        called.append(kw["policy_version"])
+        return -1, 0.0, {}
+
+    monkeypatch.setattr(router, "predict_with_receipt", unavailable)
+    assert (
+        router.decide_processor_with_policy("task", extra={"user_id": "owner", "run_id": "child"})
+        is None
+    )
+    assert called == (["old"] if rejection == "manifest_revoked" else [])
+    assert assignment["release"]["pinned_policy"]["policy_version"] == "old"
 
 
 def _read_rows(log_path: Path) -> list[dict]:
@@ -76,6 +194,7 @@ class TestCognitiveRouterRoute:
     def test_route_returns_none_in_shadow_mode(self, clean_env, tmp_path):
         """shadow 模式：记录决策到日志但不路由，返回 None。"""
         pytest.importorskip("torch")  # MLP 策略需 torch；CI 未装 ml 依赖时跳过
+        pytest.importorskip("torch.nn", reason="Real PyTorch NN backend is required")
         log_path = tmp_path / "log.jsonl"
         clean_env.setenv("XCAGI_ROUTING_LOG_PATH", str(log_path))
         clean_env.setenv("XCAGI_ROUTING_POLICY_ENABLED", "shadow")
@@ -96,6 +215,7 @@ class TestCognitiveRouterRoute:
     def test_route_returns_decision_in_full_mode(self, clean_env, tmp_path):
         """full 模式 + canary_ratio=1.0：返回 RoutingDecision，MLP 决策生效。"""
         pytest.importorskip("torch")  # MLP 策略需 torch；CI 未装 ml 依赖时跳过
+        pytest.importorskip("torch.nn", reason="Real PyTorch NN backend is required")
         log_path = tmp_path / "log.jsonl"
         clean_env.setenv("XCAGI_ROUTING_LOG_PATH", str(log_path))
         clean_env.setenv("XCAGI_ROUTING_POLICY_ENABLED", "full")

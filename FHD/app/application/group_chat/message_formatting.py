@@ -128,6 +128,7 @@ class ChatFormatting:
             "failed": "失败",
             "blocked": "阻塞",
             "cancelled": "已取消",
+            "needs_review": "待独立验收",
         }.get(str(status or "").strip().lower(), str(status or "已回报"))
 
     @staticmethod
@@ -171,6 +172,11 @@ class ChatFormatting:
             "assigned": "已接单",
             "running": "执行中",
             "in_progress": "执行中",
+            "waiting_approval": "等待审批",
+            "waiting_input": "等待补充信息",
+            "unknown": "等待原始业务对账",
+            "needs_review": "待独立验收",
+            "cancelled": "已取消",
             "completed": "完成",
             "done": "完成",
             "failed": "失败",
@@ -180,7 +186,13 @@ class ChatFormatting:
         branch = str(report.get("branch_context") or report.get("branch") or "").strip()
         summary = str(report.get("summary") or "").strip() or "无结果摘要"
         risk = str(report.get("risk") or "").strip() or ("未发现阻塞。" if ok else "存在执行阻塞。")
-        if raw_status == "queued":
+        if raw_status in {"waiting_approval", "waiting_input"}:
+            next_step = "请处理原任务中的待办；完成后会自动读取同一任务的验收结果。"
+        elif raw_status == "unknown":
+            next_step = "先核对原始业务结果，禁止直接重复执行。"
+        elif raw_status == "needs_review":
+            next_step = "原任务等待独立业务或制品证据，勿重复执行。"
+        elif raw_status == "queued":
             next_step = "我完成后会自动回到群里汇报。"
         elif ok:
             next_step = "等其他负责人回报后，小C会给出总体验收。"

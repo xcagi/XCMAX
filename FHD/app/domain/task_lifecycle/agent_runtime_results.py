@@ -15,6 +15,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
+    verification_supports_business_completion,
 )
 
 ClassifiedRunStatus = Literal["blocked", "waiting_user", "running", "failed", "completed"]
@@ -44,6 +45,8 @@ def base_runtime_result(run_id: str) -> dict[str, Any]:
 
 def withhold_runtime_output(result: dict[str, Any], *, status: str, error: str) -> None:
     """Keep reviewed evidence, but retract an apparent success rejected by the host."""
+    if isinstance(result.get("state_dimensions"), dict):
+        result["state_dimensions"]["delivery_status"] = "withheld"
     result.pop("file_sources", None)
     if files := result.pop("output_artifacts", None):
         result["artifacts"] = [item for item in result.get("artifacts", []) if item not in files]
@@ -59,6 +62,78 @@ def withhold_runtime_output(result: dict[str, Any], *, status: str, error: str) 
             message for message in result.get("session_messages", []) if message["role"] == "user"
         ],
     )
+
+
+def interrupted_queue_result(run: Any, request_key: str) -> dict[str, Any] | None:
+    """Use the committed result only for the interrupted worker that owned this queue turn."""
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    binding = run.metadata.get("xiaox_runtime") or {}
+    requests = run.metadata.get("runtime_requests") or {}
+    generation = pending.get("generation")
+    worker_turn = pending.get("worker_turn_id")
+    if (
+        run.status != "blocked"
+        or pending.get("request_key") != request_key
+        or pending.get("state") != "queued"
+        or (requests.get(request_key) or {}).get("state") != "queued"
+        or type(generation) is not int
+        or binding.get("generation") != generation + 1
+        or binding.get("coordinator_active") is not False
+        or binding.get("revoked") is not True
+        or not isinstance(worker_turn, str)
+        or not worker_turn
+    ):
+        return None
+    worker_key = canonical_digest({"turn_id": worker_turn, "owner": run.user_id})
+    worker = requests.get(worker_key) or {}
+    result = run.final_output.get("xiaox_result")
+    if (
+        worker.get("state") == "interrupted"
+        and worker.get("turn_id") == worker_turn
+        and isinstance(result, dict)
+        and result.get("run_id") == run.run_id
+        and result.get("execution_state") == "unknown"
+        and result.get("reconciliation_required") is True
+        and result.get("ok") is False
+    ):
+        return copy.deepcopy(result)
+    return None
+
+
+def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
+    """Describe the current failure; recovered attempts remain in their own ledger."""
+    stage = kind = reason = ""
+    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
+        report = run.metadata.get("runtime_goal_verification") or {}
+        stage = "goal_verification"
+        kind = str(
+            result["exit_status"]
+            if result["exit_status"] == "goal_verification_invalid_gap"
+            else report.get("error_code") or "goal_verification_required"
+        )
+        reason = str(report.get("feedback") or result.get("error") or "")
+    elif result.get("execution_state") == "unknown":
+        model_unknown = any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
+        stage = "model" if model_unknown else "business"
+        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
+        reason = str(result.get("error") or "")
+    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
+        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
+        kind = str(
+            run.metadata.get("runtime_failure_kind")
+            or result.get("error_code")
+            or result.get("exit_status")
+            or "runtime_failed"
+        )
+        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+        if kind == "model_call_budget_exhausted":
+            stage = "model"
+        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
+            stage = "planning"
+    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
 def receipt_state(row: dict[str, Any]) -> str:
@@ -104,6 +179,7 @@ def receipt_verified(row: dict[str, Any]) -> bool:
         and receipt_state(row) == "completed"
         and receipt.get("success") is True
         and receipt.get("verified") is True
+        and verification_supports_business_completion(receipt.get("verification"))
         and not execution_result_error(receipt)
     )
 
@@ -196,7 +272,40 @@ def classification_metadata(run: Any) -> dict[str, Any]:
         "goal_contract": run.metadata.get("runtime_goal_contract"),
         "goal_verification": run.metadata.get("runtime_goal_verification"),
         "goal_answers": goal_answers(run),
+        **(
+            {"runtime_hierarchy": copy.deepcopy(run.metadata["runtime_hierarchy"])}
+            if "runtime_hierarchy" in run.metadata
+            else {}
+        ),
     }
+
+
+def hierarchy_review_state(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> dict | None:
+    """Derive optional tree proof from the same original call receipts, never model status."""
+    if "runtime_hierarchy" not in metadata:
+        return None
+    from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot
+
+    try:
+        return hierarchy_snapshot(
+            metadata["runtime_hierarchy"], {str(row.get("call_id") or ""): row for row in rows}
+        )
+    except (KeyError, TypeError, ValueError):
+        return {
+            "hierarchy_digest": canonical_digest(metadata["runtime_hierarchy"]),
+            "all_business_verified": False,
+            "error_code": "hierarchy_invalid",
+        }
+
+
+def hierarchy_report_verified(
+    metadata: dict[str, Any], rows: list[dict[str, Any]], report: dict[str, Any] | None
+) -> bool:
+    hierarchy = hierarchy_review_state(metadata, rows)
+    return hierarchy is None or (
+        hierarchy.get("all_business_verified") is True
+        and (report or {}).get("hierarchy_digest") == hierarchy.get("hierarchy_digest")
+    )
 
 
 def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
@@ -268,14 +377,33 @@ def classify_runtime_result(
         for row in rows
     )
     if "unknown" in states or unbound_write or model_unsettled(metadata):
+        notice = "执行或模型计量结果尚未确定，请核对原任务回执"
+        lines = [notice + "。"]
+        verified_reads = [
+            row for row in rows if row.get("read_only") is True and receipt_verified(row)
+        ]
+        if verified_reads:
+            labels = list(
+                dict.fromkeys(f"{row.get('tool_id')}.{row.get('action')}" for row in verified_reads)
+            )
+            lines.append(
+                f"已核验的只读结果 {len(verified_reads)} 项："
+                + "、".join(labels[:8])
+                + ("…" if len(labels) > 8 else "")
+                + "。写入结果仍需核对。"
+            )
+        base = str(result.get("output") or "").strip()
+        if base and base != notice and "本轮运行尚未完成" not in base:
+            lines.append("中断前模型答复（未经回执核对）：\n" + base)
+        output = "\n".join(lines)
         result.update(
             exit_status="unknown",
             execution_state="unknown",
             reconciliation_required=True,
             needs_verification=True,
             retryable=False,
-            error="执行或模型计量结果尚未确定，请核对原任务回执",
-            output="执行或模型计量结果尚未确定，请核对原任务回执。",
+            error=notice,
+            output=output,
         )
         return "blocked"
     if states & WAITING_STATES:
@@ -334,6 +462,8 @@ def classify_runtime_result(
         metadata.get("goal_answers"),
         report,
     )
+    if not hierarchy_report_verified(metadata, rows, report):
+        coverage = {**coverage, "completed": False}
     result["goal_coverage"] = coverage
     unavailable_plan = result.pop("plan_unavailable", "")
     # Historic failures only cease to block when their *own* receipt proves
@@ -432,6 +562,46 @@ def classify_runtime_result(
         runtime_completed=runtime_status == "completed",
     )
     return "completed"
+
+
+def hierarchy_incomplete_update(hierarchy: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "error_code": hierarchy.get("error_code") or "hierarchy_incomplete",
+        "feedback": "层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
+        "pending_goal_node_ids": [
+            key
+            for key, node in hierarchy.get("nodes", {}).items()
+            if not node.get("child_node_ids") and node.get("state") != "verified"
+        ],
+    }
+
+
+def hierarchy_review_payload(
+    hierarchy: dict[str, Any], rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str]:
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    task_hierarchy = {
+        **{
+            key: hierarchy[key]
+            for key in ("version", "hierarchy_digest", "root_node_id", "all_business_verified")
+        },
+        "dependency_digest": canonical_digest(hierarchy["execution_dependencies"]),
+        "nodes": {
+            key: {
+                **{field: node[field] for field in ("parent_node_id", "kind", "state")},
+                "evidence_ids": sorted(
+                    {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
+                ),
+            }
+            for key, node in hierarchy["nodes"].items()
+        },
+    }
+    rule = (
+        "任务树是执行者提交的目标组织方式，不定义验收范围。逐层对照独立业务回执核验，"
+        "再独立检查全部原始请求与约束；已核验子节点不能替代原始目标完整性判断。"
+    )
+    return task_hierarchy, rule
 
 
 def revised_reader_calls(

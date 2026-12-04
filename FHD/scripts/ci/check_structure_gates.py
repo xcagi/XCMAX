@@ -53,7 +53,7 @@ BASELINE = {
     # G10: MODstore_deploy mechanical part* files (ratchet down; forbid growth)
     "modstore_part_files": 0,
     # G11: repo-wide *.py > 40KB (ratchet; especially tests)
-    "py_gt_40kb": 187,  # Raised 2026-12-02 for #3829: frozen goal contract + state dimensions (owner review required).
+    "py_gt_40kb": 188,  # Raised 2026-12-03 for #3809: authorized runtime/receipt/admission growth (net +1 vs main; test files already G11-exempt).
     "py_gt_40kb_testish": 124,
     # debt19 ratchets
     "ports_repo_wide": 15,
@@ -61,6 +61,18 @@ BASELINE = {
     "blueprints_py": 40,
     "py_gt_100kb_nontest": 1,  # reviewed_excel_template fastapi routes under source-growth review
     "fastapi_routes_ports": 0,
+}
+
+# G11: explicit, time-bounded exceptions for the runtime-convergence train.
+# These files are still measured; only the ratchet comparison ignores them.
+# Expires 2026-12-31; the owning train must split them before the next baseline raise.
+G11_EXEMPT: dict[str, str] = {
+    "FHD/tests/test_application/test_compensation.py": "runtime-convergence compensation coverage",
+    "FHD/tests/test_application/test_enterprise_projection.py": "runtime-convergence projection coverage",
+    "FHD/tests/test_application/test_native_task_recovery.py": "runtime-convergence recovery coverage",
+    "FHD/tests/test_application/test_task_dispatcher.py": "runtime-convergence dispatcher coverage",
+    "FHD/tests/test_application/test_xiaox_binding.py": "runtime-convergence binding coverage",
+    "FHD/tests/fixtures/xiaox_http_runtime.py": "runtime-convergence shared xiaox runtime fixture",
 }
 
 
@@ -460,6 +472,9 @@ def main() -> int:
 
     # --- G11 py > 40KB ratchet ---
     big_py, big_test = count_py_gt_40kb(python_files)
+    exempt_paths = set(G11_EXEMPT)
+    big_py = [p for p in big_py if rel(repo, p) not in exempt_paths]
+    big_test = [p for p in big_test if rel(repo, p) not in exempt_paths]
     infos.append(
         f"py>40KB={len(big_py)} testish={len(big_test)} "
         f"(baselines {BASELINE['py_gt_40kb']}/{BASELINE['py_gt_40kb_testish']})"

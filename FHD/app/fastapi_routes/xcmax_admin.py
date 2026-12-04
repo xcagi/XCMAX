@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Request
 
+from app.application.admin_control.employee_run import EmployeeRunner
 from app.application.admin_control.protocols import ErrorPolicy, JsonObject, LocalProxy, MarketProxy
 from app.fastapi_routes.mac_control_proxy import router as mac_control_router
 from app.fastapi_routes.xcmax_admin_auth import (
@@ -37,7 +38,6 @@ from .admin_control.deployment import Deployment
 from .admin_control.digest import DigestReader
 from .admin_control.employee_backend import CanonicalEmployeeBackend, employee_identity
 from .admin_control.employee_execution import EmployeeExecution
-from .admin_control.employee_run import EmployeeRunner
 from .admin_control.employees import LocalEmployees
 from .admin_control.entitlements import AccountEntitlements
 from .admin_control.health import RemoteHealth

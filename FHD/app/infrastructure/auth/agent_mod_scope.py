@@ -7,7 +7,7 @@ import os
 import secrets
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from app.infrastructure.session.session_manager import session_has_expired
@@ -144,7 +144,7 @@ def bind_agent_actor_scope(
         return _actor_binding(row, execution_tenant_id, mod_id)
 
 
-def _bound_actor(context: dict[str, Any]) -> Any:
+def _bound_actor(context: dict[str, Any], *, session: Any = None) -> Any:
     from app.application.tenant_rbac_policy import role_belongs_to_user
     from app.db import HostSessionLocal
     from app.db.models.user import Session as UserSession
@@ -152,8 +152,21 @@ def _bound_actor(context: dict[str, Any]) -> Any:
     binding = context.get("_actor_authorization")
     if not isinstance(binding, dict) or type(binding.get("session_row_id")) is not int:
         raise AgentModAuthorizationError("工具缺少可信登录会话绑定")
-    with HostSessionLocal() as db:
+    with nullcontext(session) if session is not None else HostSessionLocal() as db:
         row = db.get(UserSession, binding["session_row_id"])
+        if row is not None and session is not None:
+            from types import SimpleNamespace
+
+            # The expiry rule narrows its input deadline. A caller-owned
+            # publication transaction only reads authority; do not persist
+            # that rule's temporary session projection with its run update.
+            row = SimpleNamespace(
+                **{
+                    column.name: getattr(row, column.name)
+                    for column in UserSession.__table__.columns
+                },
+                user=row.user,
+            )
         _check_actor_row(db, row, str(binding.get("user_id") or ""))
         effective_tenant = binding.get("execution_tenant_id")
         if not isinstance(effective_tenant, str):
@@ -296,4 +309,5 @@ def agent_dataset_access_context(runtime_context: dict[str, Any]):
         permissions=frozenset(get_auth_service().get_user_permissions(user)),
         is_admin=user.role == "admin" and user.tier == "admin" and user.tenant_id is None,
         mod_id=str(runtime_context.get("mod_id") or runtime_context.get("active_mod_id") or ""),
+        source_authorization=dict(runtime_context.get("_actor_authorization") or {}),
     )

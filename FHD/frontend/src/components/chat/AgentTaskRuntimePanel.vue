@@ -52,6 +52,28 @@
       <p>{{ resultSummary }}</p>
     </div>
     <AgentArtifactDownloadList :files="downloadableArtifacts" :scope="task.id" />
+    <section v-if="canReviewDelivery" class="agent-result-verification agent-delivery-review" aria-label="交付签收">
+      <strong>交付签收</strong>
+      <button type="button" class="btn btn-secondary btn-sm" :disabled="deliveryPending" @click="loadDelivery">
+        {{ deliveryPending ? '正在核对…' : '核对交付版本' }}
+      </button>
+      <template v-if="delivery">
+        <p>当前成果已通过独立目标核验，包含 {{ delivery.manifest.artifacts.length }} 个文件。请查看业务结果与文件后确认。</p>
+        <AgentArtifactDownloadList :files="deliveryArtifacts" :scope="`${task.id}:${delivery.manifest.manifest_sha256}`" />
+        <p v-if="delivery.acceptance" role="status">
+          {{ delivery.acceptance.decision === 'accept' ? '已签收当前成果。' : '已记录拒收及问题，修复尚未开始。' }}
+        </p>
+        <template v-else>
+          <label :for="`delivery-notes-${task.id}`">验收意见（拒收时必填）</label>
+          <textarea :id="`delivery-notes-${task.id}`" v-model="deliveryNotes" maxlength="4000" rows="2" :disabled="deliveryPending" />
+          <div class="task-actions">
+            <button type="button" class="btn btn-success btn-sm" :disabled="deliveryPending || deliveryNeedsRefresh || !!controlState?.pending" @click="decideDelivery('accept')">签收此版本</button>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="deliveryPending || deliveryNeedsRefresh || !deliveryNotes.trim() || !!controlState?.pending" @click="decideDelivery('reject')">拒收并反馈问题</button>
+          </div>
+        </template>
+      </template>
+      <p v-if="deliveryError" role="alert">{{ deliveryError }}</p>
+    </section>
     <details v-if="hasResultEvidence" class="agent-result-evidence">
       <summary>技术明细（高级）</summary>
       <pre v-if="verificationDetailsText" class="agent-verification-details">{{ verificationDetailsText }}</pre>
@@ -94,7 +116,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AgentArtifactDownloadList from './AgentArtifactDownloadList.vue'
 import AgentClarificationForm, { type ClarificationQuestion } from './AgentClarificationForm.vue'
 import { activeRunIdOfTask } from '@/utils/agentTaskWorkspaceModel'
-import type { AgentArtifact, AgentRunStep, AgentToolCall, AgentVerificationReport, AgentVerificationStatus } from '@/api/agentRuns'
+import type { AgentArtifact, AgentDeliveryReview, AgentRunStep, AgentToolCall, AgentVerificationReport, AgentVerificationStatus } from '@/api/agentRuns'
 import agentRunsApi from '@/api/agentRuns'
 import { readAgentArtifactDownloads } from '@/utils/agentArtifactDownloads'
 import { readActiveModIdFromStorage } from '@/utils/chatStorageKeys'
@@ -104,6 +126,7 @@ import type { TaskControlState } from '@/composables/useAgentTaskWorkspace'
 import type { TaskItem } from '@/composables/useChatPersistence'
 
 type AgentTaskPayload = {
+  taskId?: string
   runCount?: number
   attempt?: number
   workspaceId?: string
@@ -143,7 +166,7 @@ const verificationLabels: Record<AgentVerificationStatus, string> = {
   failed: '核验未通过',
   inconclusive: '结果待核验，证据暂不可确认',
   pending: '等待核验',
-  not_required: '已完成输出契约检查，无需独立读回',
+  not_required: '仅完成输出契约检查，不代表业务事实已核验',
   not_verified: '尚无独立核验证据',
 }
 const verification = computed(() => {
@@ -151,6 +174,92 @@ const verification = computed(() => {
   return report && typeof report === 'object' && !Array.isArray(report) ? report as AgentVerificationReport : null
 })
 const rawRunStatus = computed(() => String(payload.value.rawRunStatus || props.task.status))
+const canReviewDelivery = computed(() => Boolean(payload.value.taskId && runId.value && rawRunStatus.value === 'completed'))
+const delivery = ref<AgentDeliveryReview | null>(null)
+const deliveryNotes = ref('')
+const deliveryError = ref('')
+const deliveryPending = ref(false)
+const deliveryNeedsRefresh = ref(false)
+let deliveryEpoch = 0
+let deliveryReviewScope = ''
+const deliveryScope = () => JSON.stringify([props.task.id, runId.value, getAuthSessionEpoch(), productReadScopeKey(readActiveModIdFromStorage()), payload.value.taskId, rawRunStatus.value, props.task.updatedAt])
+function retireDelivery(): void {
+  deliveryEpoch++
+  delivery.value = null
+  deliveryNotes.value = ''
+  deliveryError.value = ''
+  deliveryPending.value = false
+  deliveryNeedsRefresh.value = false
+  deliveryReviewScope = ''
+}
+watch(deliveryScope, retireDelivery, { flush: 'sync' })
+onBeforeUnmount(retireDelivery)
+function deliveryCurrent(epoch: number, scope: string): boolean {
+  if (epoch !== deliveryEpoch) return false
+  if (scope === deliveryScope()) return true
+  retireDelivery()
+  return false
+}
+function matchesDelivery(value: AgentDeliveryReview | undefined, taskId: string, activeRunId: string): value is AgentDeliveryReview {
+  const manifest = value?.manifest
+  return Boolean(manifest && manifest.protocol === 'xcagi.delivery.v1' && manifest.run_id === activeRunId &&
+    manifest.task_id === taskId && /^[a-f0-9]{64}$/.test(manifest.manifest_sha256) && Array.isArray(manifest.artifacts) &&
+    manifest.artifacts.every(file => file && /^[A-Za-z0-9_-]{1,160}$/.test(file.run_id) &&
+      /^[A-Za-z0-9_-]{1,160}$/.test(file.artifact_id) && /^[a-f0-9]{64}$/.test(file.sha256) &&
+      file.uri === `/api/agent/runs/${file.run_id}/artifacts/${file.artifact_id}`) &&
+    (value?.acceptance === null || (value?.acceptance && ['accept', 'reject'].includes(value.acceptance.decision) &&
+      value.acceptance.manifest_sha256 === manifest.manifest_sha256 && value.acceptance.result_digest === manifest.result_digest)))
+}
+async function loadDelivery(): Promise<void> {
+  if (!canReviewDelivery.value || deliveryPending.value) return
+  const taskId = payload.value.taskId!
+  const activeRunId = runId.value
+  const scope = deliveryScope()
+  const epoch = ++deliveryEpoch
+  deliveryPending.value = true
+  deliveryError.value = ''
+  delivery.value = null
+  try {
+    const response = await agentRunsApi.getTaskDelivery(taskId)
+    if (!deliveryCurrent(epoch, scope)) return
+    if (response.success !== true || !matchesDelivery(response.data, taskId, activeRunId)) throw new Error('delivery_not_ready')
+    delivery.value = response.data
+    deliveryReviewScope = scope
+    deliveryNeedsRefresh.value = false
+  } catch {
+    if (deliveryCurrent(epoch, scope)) deliveryError.value = '当前交付版本尚不可确认，请刷新任务并核对独立核验结果。'
+  } finally {
+    if (epoch === deliveryEpoch) deliveryPending.value = false
+  }
+}
+async function decideDelivery(decision: 'accept' | 'reject'): Promise<void> {
+  if (!delivery.value || delivery.value.acceptance || deliveryPending.value || deliveryNeedsRefresh.value || props.controlState?.pending ||
+      (decision === 'reject' && !deliveryNotes.value.trim())) return
+  if (deliveryReviewScope !== deliveryScope()) { retireDelivery(); return }
+  const taskId = payload.value.taskId!
+  const activeRunId = runId.value
+  const manifest = delivery.value.manifest
+  const scope = deliveryScope()
+  const epoch = ++deliveryEpoch
+  deliveryPending.value = true
+  deliveryError.value = ''
+  try {
+    const response = await agentRunsApi.decideTaskDelivery(taskId, {
+      decision, request_id: crypto.randomUUID(), manifest_sha256: manifest.manifest_sha256, notes: deliveryNotes.value.trim(),
+    })
+    if (!deliveryCurrent(epoch, scope)) return
+    if (response.success !== true || !matchesDelivery(response.data, taskId, activeRunId) ||
+        response.data.manifest.manifest_sha256 !== manifest.manifest_sha256 || response.data.acceptance?.decision !== decision) throw new Error('delivery_decision_unconfirmed')
+    delivery.value = response.data
+  } catch {
+    if (deliveryCurrent(epoch, scope)) {
+      deliveryNeedsRefresh.value = true
+      deliveryError.value = '签收状态暂未确认，请先重新核对交付版本。'
+    }
+  } finally {
+    if (epoch === deliveryEpoch) deliveryPending.value = false
+  }
+}
 const verificationAccepted = computed(() => rawRunStatus.value !== 'unknown' &&
   verification.value?.accepted === true && ['verified', 'not_required'].includes(verification.value.status),
 )
@@ -211,6 +320,9 @@ async function reverify(): Promise<void> {
   }
 }
 const downloadableArtifacts = computed(() => readAgentArtifactDownloads(artifacts.value, runId.value))
+const deliveryArtifacts = computed(() => readAgentArtifactDownloads((delivery.value?.manifest.artifacts ?? []).map(file => ({
+  ...file, artifact_type: 'file', metadata: { sha256: file.sha256 },
+}))).filter(file => !downloadableArtifacts.value.some(existing => existing.uri === file.uri)))
 const resultSummary = computed(() => {
   const output = payload.value.finalOutput
   if (!output || typeof output !== 'object') return ''

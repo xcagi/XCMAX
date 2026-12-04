@@ -15,10 +15,9 @@ test_super_employee_service_cov.py (147 tests) 和 test_codex_super_employee_ser
 - _run_conversation_turn：idle/hardcap/resume 失效/新 sid
 - _verify_workspace：自定义命令 / py 编译错误 / 无改动 / 重命名路径
 - _commit_and_push：无改动 / commit 失败 / push 失败 / 异常
-- _run_dev_task_loop：worktree 失败 / 验证失败 / 修复循环
+- _run_dev_task_loop：worktree 失败 / 验证失败不重派 / 首轮成功发布
 - _prepare_worktree：非 git / worktree add 失败
 - _session_get/_session_set：文件读写异常
-- _ensure_session_workspace：已有工作区 / 非 git / worktree add 分支
 - _parse_stream_json_full：session_id 提取
 - _cli_subprocess_env：代理设置
 - _fetch_para_task：各错误分支
@@ -1471,18 +1470,35 @@ class TestRunDevTaskLoop:
         assert error.value.receipt["execution_state"] == "not_started"
         run_once.assert_not_called()
 
-    def test_verify_fail_triggers_fix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_stdout_runner("fixed"))
+    @pytest.mark.parametrize("legacy_fix_limit", ["1", "4", "invalid"])
+    def test_verify_failure_preserves_original_without_retry(
+        self, tmp_path, monkeypatch, legacy_fix_limit
+    ) -> None:
+        monkeypatch.setenv("XCMAX_DEV_LOOP_MAX_FIX", legacy_fix_limit)
+        svc = _make_svc(tmp_path, cli_runner=_stdout_runner("original output"))
         wt_path = str(tmp_path / "wt")
         Path(wt_path).mkdir()
         with (
             patch.object(svc, "_prepare_worktree", return_value=(wt_path, "branch")),
-            patch.object(svc, "_verify_workspace", side_effect=[(False, "error"), (True, "ok")]),
-            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")),
-            patch.object(svc, "_remove_worktree"),
+            patch.object(svc, "_run_cli_once", return_value="original output") as run_once,
+            patch.object(
+                svc, "_verify_workspace", side_effect=[(False, "error"), (True, "ok")]
+            ) as verify,
+            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")) as publish,
+            patch.object(svc, "_remove_worktree") as cleanup,
+            pytest.raises(CliExecutionError) as error,
         ):
-            result = svc._run_dev_task_loop("/fake/cli", "do task", str(tmp_path))
-            assert "fixed" in result
+            svc._run_dev_task_loop("/fake/cli", "do task", str(tmp_path))
+        assert error.value.receipt["error_code"] == "development_verification_failed"
+        assert error.value.receipt["partial_text"] == "original output"
+        assert error.value.receipt["workspace"] == wt_path
+        assert error.value.receipt["workspace_preserved"] is True
+        assert error.value.receipt["outcome"] == "unknown"
+        assert error.value.receipt["retryable"] is False
+        run_once.assert_called_once()
+        verify.assert_called_once_with(wt_path)
+        publish.assert_not_called()
+        cleanup.assert_not_called()
 
     def test_success_path(self, tmp_path) -> None:
         svc = _make_svc(tmp_path, cli_runner=_stdout_runner("done"))
@@ -1490,97 +1506,18 @@ class TestRunDevTaskLoop:
         Path(wt_path).mkdir()
         with (
             patch.object(svc, "_prepare_worktree", return_value=(wt_path, "branch")),
-            patch.object(svc, "_verify_workspace", return_value=(True, "ok")),
-            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")),
-            patch.object(svc, "_remove_worktree"),
+            patch.object(svc, "_run_cli_once", return_value="done") as run_once,
+            patch.object(svc, "_verify_workspace", return_value=(True, "ok")) as verify,
+            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")) as publish,
+            patch.object(svc, "_remove_worktree") as cleanup,
         ):
             result = svc._run_dev_task_loop("/fake/cli", "do task", str(tmp_path))
             assert "done" in result
             assert "✅" in result
-
-
-# ───────────────────── _ensure_session_workspace ─────────────────────
-
-
-class TestEnsureSessionWorkspace:
-    @pytest.fixture(autouse=True)
-    def _isolate_session_store(self, tmp_path, monkeypatch):
-        # _session_store_path and _ensure_session_workspace use get_app_data_dir()
-        # which is global; redirect it to tmp_path so tests are fully isolated.
-        monkeypatch.setattr(
-            "app.application.super_employee_service.get_app_data_dir",
-            lambda: str(tmp_path),
-        )
-
-    def test_existing_workspace_returned(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        wt = str(tmp_path / "existing_wt")
-        Path(wt).mkdir()
-        # Pre-populate session store
-        svc._session_set("codex:test", {"workspace": wt, "branch": "b1"})
-        result = svc._ensure_session_workspace("codex:test")
-        assert result == (wt, "b1")
-
-    def test_not_git_repo_returns_none(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        with (
-            patch.object(svc, "_is_git_repo", return_value=False),
-            patch.object(svc, "_cli_workspace", return_value=str(tmp_path)),
-        ):
-            result = svc._ensure_session_workspace("codex:newkey")
-            assert result == (None, None)
-
-    def test_worktree_add_existing_branch(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        mock_remove = MagicMock()  # worktree remove (in try/except)
-        mock_rev_parse = MagicMock()
-        mock_rev_parse.returncode = 0  # branch exists
-        mock_worktree_add = MagicMock()
-        mock_worktree_add.returncode = 0
-        mock_worktree_add.stderr = ""
-        mock_worktree_add.stdout = ""
-        with (
-            patch.object(svc, "_is_git_repo", return_value=True),
-            patch.object(svc, "_cli_workspace", return_value=str(tmp_path)),
-            patch.object(svc, "_git", side_effect=[mock_remove, mock_rev_parse, mock_worktree_add]),
-        ):
-            result = svc._ensure_session_workspace("codex:newkey2")
-            assert result[0] is not None
-
-    def test_worktree_add_new_branch(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        mock_remove = MagicMock()  # worktree remove (in try/except)
-        mock_rev_parse = MagicMock()
-        mock_rev_parse.returncode = 1  # branch doesn't exist
-        mock_worktree_add = MagicMock()
-        mock_worktree_add.returncode = 0
-        mock_worktree_add.stderr = ""
-        mock_worktree_add.stdout = ""
-        with (
-            patch.object(svc, "_is_git_repo", return_value=True),
-            patch.object(svc, "_cli_workspace", return_value=str(tmp_path)),
-            patch.object(svc, "_git", side_effect=[mock_remove, mock_rev_parse, mock_worktree_add]),
-        ):
-            result = svc._ensure_session_workspace("codex:newkey3")
-            assert result[0] is not None
-            assert "super-employee/codex/" in result[1]
-
-    def test_worktree_add_fails_returns_none(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        mock_remove = MagicMock()  # worktree remove (in try/except)
-        mock_rev_parse = MagicMock()
-        mock_rev_parse.returncode = 1
-        mock_worktree_add = MagicMock()
-        mock_worktree_add.returncode = 1
-        mock_worktree_add.stderr = "error"
-        mock_worktree_add.stdout = ""
-        with (
-            patch.object(svc, "_is_git_repo", return_value=True),
-            patch.object(svc, "_cli_workspace", return_value=str(tmp_path)),
-            patch.object(svc, "_git", side_effect=[mock_remove, mock_rev_parse, mock_worktree_add]),
-        ):
-            result = svc._ensure_session_workspace("codex:newkey4")
-            assert result == (None, None)
+        run_once.assert_called_once()
+        verify.assert_called_once_with(wt_path)
+        publish.assert_called_once_with(wt_path, "branch", "do task")
+        cleanup.assert_called_once_with(str(tmp_path), wt_path)
 
 
 # ───────────────────── _conversation_mode_enabled ─────────────────────

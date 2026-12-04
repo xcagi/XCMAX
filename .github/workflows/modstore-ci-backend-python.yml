@@ -11,6 +11,7 @@ on:
       - "packages/xcagi_common/**"
       - "packages/retort_engine/**"
       - "FHD/mods/_employees/**"
+      - "FHD/mods_admin/_employees/**"
   pull_request:
     branches: [main, develop, master]
     paths:
@@ -18,6 +19,7 @@ on:
       - "packages/xcagi_common/**"
       - "packages/retort_engine/**"
       - "FHD/mods/_employees/**"
+      - "FHD/mods_admin/_employees/**"
   workflow_dispatch:
     inputs:
       release_sha:

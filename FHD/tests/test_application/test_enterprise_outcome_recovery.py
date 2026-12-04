@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -16,7 +15,7 @@ from app.application.enterprise_cognition.outcomes import (
     reconcile_pending_outcomes,
     recover_terminal_outcome,
 )
-from tests.test_application.test_enterprise_outcomes import NOW, snapshot
+from tests.test_application.test_enterprise_outcomes import NOW, completed_run, snapshot
 from tests.test_application.test_enterprise_outcomes import runtime as runtime
 
 KEY = "enterprise_outcome_recovery"
@@ -69,8 +68,7 @@ def test_sql_due_filter_precedes_limit_and_skips_unrelated_or_malformed_rows(run
 
     with runtime.sessions.begin() as db:
         db.get(AgentRunRecord, ordinary.run_id).payload_json = "not valid JSON"
-    delayed = copy.deepcopy(runtime.run)
-    delayed.run_id = "delayed-outcome"
+    delayed = completed_run()
     delayed.metadata[KEY] = {"status": "pending", "next_attempt_at": 5000}
     runtime.repo.save(delayed)
     assert (
@@ -215,7 +213,7 @@ def test_stop_does_not_claim_or_observe_pending_rows(runtime):
 def test_dispatcher_startup_recovers_evidence_without_blocking_queue(runtime, monkeypatch):
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
     from app.application.agent_orchestrator.task_execution_repository import (
-        InMemoryTaskExecutionRepository,
+        SQLAlchemyTaskExecutionRepository,
     )
 
     runtime.repo.save(runtime.run)
@@ -227,7 +225,7 @@ def test_dispatcher_startup_recovers_evidence_without_blocking_queue(runtime, mo
         assert release.wait(timeout=5)
         return read(*args, **kwargs)
 
-    class Queue(InMemoryTaskExecutionRepository):
+    class Queue(SQLAlchemyTaskExecutionRepository):
         def claim(self, *args, **kwargs):
             queue_polled.set()
             return super().claim(*args, **kwargs)
@@ -236,7 +234,9 @@ def test_dispatcher_startup_recovers_evidence_without_blocking_queue(runtime, mo
         "app.application.enterprise_cognition.outcomes.observe_terminal_run", slow_observer
     )
     dispatcher = AgentTaskDispatcher(
-        run_repository=runtime.repo, execution_repository=Queue(), poll_seconds=0.02
+        run_repository=runtime.repo,
+        execution_repository=Queue(session_factory=runtime.sessions),
+        poll_seconds=0.02,
     )
     dispatcher.start()
     try:

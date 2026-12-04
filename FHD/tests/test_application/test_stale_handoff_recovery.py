@@ -24,6 +24,7 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.db.db_base import Base
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
@@ -38,15 +39,15 @@ from tests.test_application.test_stale_run_reconciler import (
 from tests.test_application.test_stale_run_reconciler import (
     _offline_recovery as _offline_recovery,
 )
-from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 
 def _registered_handoff(repo, *, attempt, depth=1):
     from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
-    from app.application.agent_orchestrator.task_context import apply_task_context
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.task_context import apply_task_context, task_context_of
     from app.application.agent_orchestrator.tool_permission import handoff_runtime_context
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+    from app.application.employee_runtime.handoff_commit import _plan
+    from app.application.workflow.workflow_types import plan_to_dict
 
     parent = AgentRun(user_id="1", message="original handoff", status="waiting_user")
     context = {
@@ -61,26 +62,36 @@ def _registered_handoff(repo, *, attempt, depth=1):
     repo.save(parent)
     ancestors = [parent]
     for index in range(depth):
+        parent = repo.get(parent.run_id)
+        parent_task_id = task_context_of(parent)["task_id"]
         context = handoff_runtime_context(
-            context,
+            parent.metadata["runtime_context"],
             employee_id=f"employee-{index}",
             allowlist=["business_db.read"],
-            parent_task_id="registered-handoff",
+            parent_task_id=parent_task_id,
             parent_run_id=parent.run_id,
         )
-        plan = PlanGraph(
-            plan_id=f"registered-plan-{index}",
-            intent="query",
-            nodes=[
-                WorkflowNode(
-                    node_id="read-customers",
-                    tool_id="business_db",
-                    action="read",
-                    params={"entity": "customers"},
-                    risk="low",
-                    idempotent=True,
-                )
-            ],
+        plan = _plan("business_db", "read", {"entity": "customers"}, parent_task_id, "query")
+        # Construct a host handoff request before its original SQL admission.
+        # No execution/verification is fabricated by this recovery-only fixture.
+        plan.metadata["handoff_request"] = canonical_hash(
+            {
+                "idempotency_key": f"{parent.run_id}:handoff:{index}",
+                "identity": {
+                    "task_id": parent_task_id,
+                    "employee_id": parent.metadata["runtime_context"].get("employee_id", ""),
+                    "tenant_id": context["tenant_id"],
+                    "user_id": context["user_id"],
+                },
+                "bindings": {"workspace_id": context["workspace_id"]},
+                "parent_run_id": parent.run_id,
+                "target": context["employee_id"],
+                "permissions": context["employee_tool_allowlist"],
+                "tool_id": "business_db",
+                "action": "read",
+                "params": {"entity": "customers"},
+                "goal": plan.intent,
+            }
         )
         child = AgentRun(
             user_id=parent.user_id,
@@ -92,8 +103,13 @@ def _registered_handoff(repo, *, attempt, depth=1):
         child.metadata.update(runtime_context=context, plan=plan_to_dict(plan))
         apply_task_context(child, context)
         repo.save(child)
-        assert attach_child_result(parent, child)
-        repo.save(parent)
+        contract = repo.get(child.run_id).metadata["subtask_contract"]
+        assert contract["relation"] == "handoff"
+        assert contract["task_id"] == contract["parent_task_id"] == "registered-handoff"
+        assert (
+            repo.get(parent.run_id).metadata["child_results"][child.run_id]["contract_digest"]
+            == contract["digest"]
+        )
         if index < depth - 1:
             ancestors.append(child)
         parent = child

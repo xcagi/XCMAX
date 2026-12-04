@@ -13,6 +13,17 @@ from modstore_server import employee_specialized_tools as specialized
 from modstore_server.mod_employee_agent_runner import EmployeeAgentRunner
 
 ROLE_ROOT = Path(__file__).resolve().parents[3] / "FHD" / "mods" / "_employees"
+ADMIN_ROLE_ROOT = Path(__file__).resolve().parents[3] / "FHD" / "mods_admin" / "_employees"
+
+
+def _role_dir(employee_id: str) -> Path:
+    for root in (ROLE_ROOT, ADMIN_ROLE_ROOT):
+        candidate = root / employee_id
+        if candidate.is_dir():
+            return candidate
+    return ROLE_ROOT / employee_id
+
+
 AGENT_ROLES = {
     "self-checker",
 }
@@ -30,7 +41,7 @@ DIRECT_AUDIT_ROLES = {
 def test_reviewed_roles_declare_their_bounded_real_capability() -> None:
     for employee_id in sorted(AGENT_ROLES):
         manifest = json.loads(
-            (ROLE_ROOT / employee_id / "manifest.json").read_text(encoding="utf-8")
+            (_role_dir(employee_id) / "manifest.json").read_text(encoding="utf-8")
         )
         actions = manifest["employee_config_v2"]["actions"]
         assert actions["handlers"] == ["agent"]
@@ -38,7 +49,7 @@ def test_reviewed_roles_declare_their_bounded_real_capability() -> None:
 
     for employee_id in sorted(DIRECT_AUDIT_ROLES):
         manifest = json.loads(
-            (ROLE_ROOT / employee_id / "manifest.json").read_text(encoding="utf-8")
+            (_role_dir(employee_id) / "manifest.json").read_text(encoding="utf-8")
         )
         actions = manifest["employee_config_v2"]["actions"]
         direct = actions["direct_python"]
@@ -48,7 +59,7 @@ def test_reviewed_roles_declare_their_bounded_real_capability() -> None:
         assert direct["read_only"] is True
 
     self_checker = json.loads(
-        (ROLE_ROOT / "self-checker" / "manifest.json").read_text(encoding="utf-8")
+        (_role_dir("self-checker") / "manifest.json").read_text(encoding="utf-8")
     )
     assert self_checker["employee_config_v2"]["actions"]["agent"]["capabilities"] == [
         "xcemp_validate"

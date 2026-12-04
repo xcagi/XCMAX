@@ -15,7 +15,6 @@ from typing import Any, Literal
 
 from sqlalchemy.exc import IntegrityError
 
-from app.application.agent_orchestrator.budget import apply_ai_budget_metadata
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
@@ -23,9 +22,19 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_permission import redact
+from app.application.agent_runtime import instructions as runtime_instructions
 from app.application.agent_runtime.configuration import (
     RuntimeSetupError,
     get_account_runtime_settings,
+)
+from app.application.agent_runtime.goal_admission import (
+    RUNTIME_PRIVATE_KEYS as _PRIVATE_KEYS,
+)
+from app.application.agent_runtime.goal_admission import (
+    trusted_runtime_context as _trusted_context,
+)
+from app.application.agent_runtime.instructions import (
+    frozen_developer_instructions as _frozen_developer_instructions,
 )
 from app.application.agent_runtime.instructions import goal_instructions as _goal_instructions
 from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
@@ -33,7 +42,10 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
 )
 from app.domain.task_lifecycle.agent_runtime_results import base_runtime_result
+from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
+from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
+from app.infrastructure.llm.response_completion import required_model_capabilities
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
     XiaoxBindingStore,
@@ -44,40 +56,10 @@ from app.infrastructure.xiaox.policy import (
     RuntimeSettings,
     runtime_settings,
 )
+from app.infrastructure.xiaox.queued_runtime import admit_runtime_request
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-_PRIVATE_KEYS = frozenset(
-    {
-        "runtime_context",
-        "goal_response",
-        "verification_feedback",
-        "runtime_goal_verification",
-        "runtime_goal_verification_task",
-        "verification_budget",
-        "verification_response",
-        "active_phase",
-        "execution_deadline_at",
-        "failure_reason",
-        "runtime_failure_reason",
-        "runtime_error",
-        "upstream_error",
-        "token_hashes",
-        "model_token",
-        "mcp_token",
-        "provider_token",
-        "route_token",
-        "credential",
-        "auth_token",
-        "api_key",
-        "access_token",
-        "refresh_token",
-        "authorization",
-        "proof",
-        "secret",
-        "password",
-    }
-)
 _CONTEXT_COMPARISON = (
     "user_id",
     "actor_id",
@@ -148,62 +130,6 @@ def _failure(code: str, message: str, *, run_id: str = "") -> dict[str, Any]:
     }
 
 
-def _trusted_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    if not isinstance(raw, dict):
-        raise XiaoxBindingError("runtime_identity_required", "运行需要可信登录身份")
-    context = copy.deepcopy(raw)
-    actor = _bound_actor(context)
-    owner = str(actor.id)
-    if context.get("local_user_id") not in (None, "", actor.id, owner):
-        raise XiaoxBindingError("owner_changed", "会话持久用户与登录身份不一致")
-    conversation = str(context.get("conversation_id") or "")
-    session = str(context.get("session_id") or "")
-    if conversation and session and conversation != session:
-        raise XiaoxBindingError("conversation_changed", "会话标识不一致")
-    if (conversation or session) and (
-        type(context.get("_conversation_revision")) is not int
-        or context["_conversation_revision"] < 0
-    ):
-        raise XiaoxBindingError("conversation_changed", "会话缺少可信历史版本")
-    turn = context.get("turn_id")
-    if not isinstance(turn, str) or not turn.strip() or len(turn) > 160:
-        raise XiaoxBindingError("runtime_request_identity_required", "运行需要稳定的服务端请求标识")
-    # These are always supplied by the host's explicit factory arguments or
-    # qualified deployment configuration, never copied from request metadata.
-    for key in (
-        *(_PRIVATE_KEYS - {"runtime_context"}),
-        "expected_operations",
-        "runtime_expected_operations",
-        "frozen_plan",
-        "runtime_frozen_plan",
-        "runtime_goal_digest",
-        "runtime_goal_contract",
-        "task_complexity",
-        "task_complexity_config",
-        "task_complexity_feedback",
-        "task_complexity_reassessment",
-        "runtime_goal_verification",
-        "runtime_task_id",
-        "deadline_at",
-        "model_requests",
-        "admit_goal",
-        "runtime_goal_admission",
-        "start_paused",
-        "start_queued",
-        "runtime_config",
-        "runtime_authorized_model_routes",
-        "runtime_effective_model_route",
-        "authorized_model_routes",
-        "runtime_type",
-    ):
-        context.pop(key, None)
-    if "desktop_navigation" in context:
-        from app.infrastructure.xiaox.tools import desktop_navigation_items
-
-        context["desktop_navigation"] = desktop_navigation_items(context["desktop_navigation"])
-    return context, owner
-
-
 def _actions(value: list[str] | None) -> list[str] | None:
     if value is None:
         return None
@@ -230,7 +156,15 @@ def _same_owner(
         key for key in _CONTEXT_COMPARISON if not ancestor or key not in _EMPLOYEE_CONTEXT
     )
     for key in fields:
-        if original.get(key) != incoming.get(key):
+        before, after = original.get(key), incoming.get(key)
+        matches = (
+            str(before) == str(after)
+            if key in {"user_id", "tenant_id"}
+            and type(before) in {str, int}
+            and type(after) in {str, int}
+            else before == after
+        )
+        if not matches:
             raise XiaoxBindingError("owner_changed", "原任务的身份、会话或员工范围已变化")
     merge_runtime_context(run, {key: incoming[key] for key in fields if key in incoming})
     _bound_actor(original)
@@ -243,7 +177,10 @@ def _same_owner(
             raise XiaoxBindingError("owner_changed", "原调用凭据无法核验") from exc
         if not credential_current:
             raise XiaoxBindingError("owner_changed", "原调用凭据已撤销、过期或授权范围已变化")
-    if error := continuation_conversation_error(run, original):
+    conversation = (
+        {**original, "history": incoming["history"]} if incoming.get("history") else original
+    )
+    if error := continuation_conversation_error(run, conversation):
         raise XiaoxBindingError("conversation_changed", error)
 
 
@@ -275,6 +212,9 @@ def _insert_parent(
 
     try:
         with repository.transaction() as db:
+            from app.application.agent_orchestrator.subtask_contract_sql import bind_new_subtask
+
+            bind_new_subtask(db, repository, run)
             record = AgentRunRecord(
                 run_id=run.run_id,
                 user_id=run.user_id,
@@ -430,6 +370,7 @@ async def run_runtime_task_async(
 
         mode = normalize_mode(context.get(CONTEXT_KEY))
         actions = _actions(allowed_actions)
+        employee_catalogue_bound = actions is not None
         repository = _repository or get_agent_run_repository()
         if not isinstance(repository, SQLAlchemyAgentRunRepository):
             raise XiaoxBindingError("durable_storage_required", "运行需要持久化任务仓储")
@@ -461,6 +402,23 @@ async def run_runtime_task_async(
             if ancestor is None:
                 raise XiaoxBindingError("parent_missing", "员工父任务不存在")
             _same_owner(ancestor, context, owner, ancestor=True)
+        from app.infrastructure.xiaox.hierarchy_tools import (
+            narrow_hierarchy_actions,
+            scoped_hierarchy_data,
+        )
+
+        authority_context = (
+            (parent.metadata.get("runtime_context") or {}) if run_id and parent else context
+        )
+        if run_id and parent is not None and actions is None:
+            actions = copy.deepcopy(parent.metadata.get("runtime_allowed_actions"))
+        actions, gate, context_keys = narrow_hierarchy_actions(
+            authority_context, actions, gate, repository=repository
+        )
+        context = scoped_hierarchy_data(context, context_keys) or {}
+        input_data = scoped_hierarchy_data(input_data, context_keys)
+        if context_keys is not None and "history" not in context_keys:
+            history = None
         queued_payload = {
             "task": task,
             "input_data": input_data,
@@ -577,6 +535,7 @@ async def run_runtime_task_async(
         )
         explicit_settings = settings is not None
         settings = settings or runtime_settings()
+        required_capabilities = required_model_capabilities({"input": [input_data, history]})
         if settings.engine != "xiaox":
             return _failure(
                 "runtime_not_selected", "当前部署未选择 Xiaox 运行时", run_id=resolved_id
@@ -591,13 +550,36 @@ async def run_runtime_task_async(
                     "runtime_changed", "原任务缺少模型路由绑定，请恢复原部署配置。"
                 )
             options = {"qualify": False} if deferred else {}
+            from app.application.agent_runtime.model_feedback import RoutingScope
+            from app.infrastructure.llm.model_router import RoutingRequest
+
+            mod_binding = context.get("_mod_authorization")
+            mod_binding = mod_binding if isinstance(mod_binding, dict) else {}
             settings = await asyncio.to_thread(
-                get_account_runtime_settings, owner, previous=previous, **options
+                get_account_runtime_settings,
+                owner,
+                previous=previous,
+                task_routing=True,
+                routing_request=RoutingRequest(
+                    message=task,
+                    tool_count=len(actions or []),
+                    conversation_history_len=len(history or []),
+                    profile=context.get("llm_profile"),
+                    required_capabilities=required_capabilities,
+                ),
+                routing_scope=RoutingScope(
+                    repository=repository,
+                    tenant_id=str(context.get("tenant_id") or ""),
+                    mod_id=str(mod_binding.get("mod_id") or ""),
+                ),
+                **options,
             )
         surface = "employee" if context.get("employee_id") else "chat"
         if surface not in settings.surfaces:
             raise RuntimePolicyError("当前入口未启用固定 Xiaox 执行器")
         routes = () if deferred else settings.qualified_routes()
+        if not deferred:
+            settings.require_capabilities(required_capabilities)
         route = settings.route if deferred else routes[0]
         if route is None or settings.runtime_root is None:
             raise RuntimePolicyError("Xiaox model route and private runtime_root are required")
@@ -613,6 +595,12 @@ async def run_runtime_task_async(
 
             queue = durable_queue(repository)
         if not is_resume:
+            from app.application.agent_orchestrator.run_terminal_metrics import observed_source_sha
+
+            policy = runtime_instructions.parse_decomposition_policy(
+                runtime_instructions.DECOMPOSITION_POLICY
+            )
+            developer_instructions = _goal_instructions(system_prompt, policy=policy)
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
@@ -622,9 +610,30 @@ async def run_runtime_task_async(
                 runtime_context=context,
                 runtime_route_identity=route.identity,
                 runtime_authorized_model_routes=authorized_routes,
-                runtime_route=route.runtime_identity(),
+                runtime_route={
+                    **route.runtime_identity(),
+                    **(
+                        {
+                            "fallback_routes": [
+                                item.route.runtime_identity()
+                                for item in settings.authorized_fallbacks
+                                if item.route is not None
+                            ]
+                        }
+                        if settings.authorized_fallbacks
+                        else {}
+                    ),
+                },
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
+                runtime_decomposition_policy=policy,
+                runtime_decomposition_policy_digest=canonical_digest(policy),
+                _xiaox_developer_instructions=developer_instructions,
+                runtime_developer_instruction_digest=canonical_digest(developer_instructions),
+                runtime_replanning_strategy_digest=canonical_digest(
+                    runtime_instructions.REPLANNING_STRATEGY_PROMPT
+                ),
+                runtime_planning_source_sha=observed_source_sha(),
                 runtime_completion_mode=completion_mode,
                 **(
                     {"runtime_requested_deliverable": "action_plan", "plan_delivery_version": 1}
@@ -633,18 +642,12 @@ async def run_runtime_task_async(
                 ),
                 **{METADATA_KEY: mode},
                 runtime_allowed_actions=actions,
+                runtime_employee_catalogue_bound=employee_catalogue_bound,
                 _xiaox_system_prompt=system_prompt,
                 _xiaox_input_data=copy.deepcopy(input_data),
                 _xiaox_history=copy.deepcopy(history),
-                runtime_requests={
-                    request_key: {
-                        "digest": canonical_digest(requested),
-                        "state": "admitted",
-                        "turn_id": context["turn_id"],
-                        "created_at": utc_now_iso(),
-                    }
-                },
             )
+            admit_runtime_request(parent, request_key, digest, context["turn_id"])
             if start_paused or start_queued:
                 parent.status = "paused" if start_paused else "queued"
                 parent.metadata["xiaox_runtime"] = {
@@ -732,12 +735,7 @@ async def run_runtime_task_async(
                     _metadata["runtime_config"].setdefault(
                         "authorized_model_routes", authorized_routes
                     )
-                requests[request_key] = {
-                    "digest": digest,
-                    "state": "admitted",
-                    "turn_id": context["turn_id"],
-                    "created_at": utc_now_iso(),
-                }
+                admit_runtime_request(run, request_key, digest, context["turn_id"])
                 if queue_resume:
                     stage_queued_request(run, request_key, queued_payload)
                 else:
@@ -775,6 +773,14 @@ async def run_runtime_task_async(
         app.state.xiaox_tool_bridge = bridge
         app.state.xiaox_model_route = route
         app.state.xiaox_model_routes = routes
+        qualified_settings = {
+            candidate.route.identity: candidate
+            for candidate in (settings, *settings.authorized_fallbacks)
+            if candidate.route is not None
+        }
+        app.state.xiaox_require_model_capabilities = lambda candidate, required: qualified_settings[
+            candidate.identity
+        ].require_capabilities(required)
         app.include_router(model_router)
         app.include_router(mcp_router)
         with LocalRuntimeServer(app) as server:
@@ -794,7 +800,7 @@ async def run_runtime_task_async(
             result = await run_xiaox_agent(
                 run_id=resolved_id,
                 task=task,
-                system_prompt=_goal_instructions(system_prompt),
+                system_prompt=_frozen_developer_instructions(parent, system_prompt),
                 config=config,
                 binding_store=store,
                 history=history,
@@ -830,11 +836,16 @@ async def run_runtime_task_async(
             except RECOVERABLE_ERRORS:
                 pass  # Preserve cancellation; durable coordinator receipts remain authoritative.
         raise
-    except (AgentModAuthorizationError, RuntimePolicyError, XiaoxBindingError) as exc:
+    except (
+        AgentModAuthorizationError,
+        RuntimePolicyError,
+        XiaoxBindingError,
+        SubtaskContractError,
+    ) as exc:
         result = _failure(
             getattr(exc, "code", "runtime_policy_blocked"), str(exc), run_id=resolved_id
         )
-        if isinstance(exc, RuntimePolicyError) and not admitted:
+        if isinstance(exc, (RuntimePolicyError, SubtaskContractError)) and not admitted:
             result["execution_state"] = "blocked"
         if isinstance(exc, RuntimeSetupError):
             result.update(
