@@ -299,7 +299,7 @@ def resolve_attachment_inputs(
                 raise AttachmentInputError("附件解析失败，请重新上传可读取的文件") from exc
             if not text.strip():
                 raise AttachmentInputError("附件没有可读取的文字，请重新上传清晰文件")
-            if limit_prompt_preview and len(text) > 2000:
+            if budget is None and limit_prompt_preview and len(text) > 2000:
                 # Bound the per-file prompt preview so 16 bound workbooks do not
                 # overflow the model context; full content stays tool-readable.
                 text = text[:2000]

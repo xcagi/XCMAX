@@ -27,7 +27,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     classify_runtime_result,
 )
 from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot, revise_hierarchy
-from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
+from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import _review
@@ -256,7 +256,7 @@ def test_three_level_refinement_executes_original_sql_children_once(
     parent_actions = (parent.metadata.get("xiaox_runtime") or {}).get("allowed_actions")
     if not isinstance(parent_actions, list) or not parent_actions:
         parent_actions = ["customers.create"]
-    grant = state.bridge.store.create(
+    state.bridge.store.create(
         querying_run.run_id,
         allowed_actions=parent_actions,
         runtime_config={
@@ -410,6 +410,55 @@ def test_cached_original_goal_review_cannot_cover_revised_pending_tree(verifier)
         == "blocked"
     )
     assert result["ok"] is False
+
+
+def test_first_sql_hierarchy_keeps_frozen_obligations_from_user_history(trusted_actor):
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
+
+    actor = trusted_actor(role="admin")
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    run = AgentRun(str(actor.user_id), "解释当前库存", status="running", intent="xiaox.runtime")
+    history = "只使用上一轮确认的只读汇总范围"
+    run.metadata.update(
+        runtime_type="xiaox",
+        runtime_context=copy.deepcopy(actor.context),
+        _xiaox_history=[{"role": "user", "content": history}],
+    )
+    contract = build_goal_contract(run)
+    run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    repository.save(run)
+    store = XiaoxBindingStore(repository)
+    grant = store.create(
+        run.run_id, runtime_config={"provider_id": "fixture", "route_identity": "fixed"}
+    )
+    store.update(
+        run.run_id,
+        lambda current, _meta: freeze_inventory(
+            current,
+            [
+                {"source": run.message, "kind": "reply"},
+                {"source_id": "history:0:user", "source": history, "kind": "constraint"},
+            ],
+        ),
+    )
+    before = repository.get(run.run_id)
+    contract = before.metadata["runtime_goal_contract"]
+    goals = contract["obligations"]["goals"]
+    assert history not in contract["request"]["text"]
+    requirements = [{"requirement_id": row["goal_id"], "source": row["source"]} for row in goals]
+    proposal = _revision(
+        0,
+        [_node("check", "按历史约束说明库存", covers=[row["goal_id"] for row in goals])],
+        requirements=requirements,
+    )
+    store.revise_hierarchy(run.run_id, proposal, generation=grant.binding.metadata["generation"])
+
+    reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory).get(run.run_id)
+    assert reopened.metadata["runtime_goal_contract"] == contract
+    stored = reopened.metadata["runtime_hierarchy"]
+    assert stored["version"] == 1 and stored["requirements"] == requirements
 
 
 def test_sql_verification_commit_rechecks_hierarchy_even_with_valid_original_review(review_task):

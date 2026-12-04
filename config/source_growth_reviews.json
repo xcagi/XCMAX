@@ -28,12 +28,12 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "5e4643c65d9ab0b9fa1ca518d2be9389fdf926b9",
-      "head_blob": "98c39d5a972212fedd9e4a278ae40e79a4edd0d2",
+      "head_blob": "93eb6aae5bf3ecea9768a313df57d5f277d963ae",
       "before_lines": 1729,
-      "after_lines": 1968,
-      "reason": "原工作入队遇到旧请求未冻结父任务和根运行，首次落库时由原父绑定补全，保持旧绑定与已运行的请求不变。",
+      "after_lines": 1970,
+      "reason": "原工作入队遇到旧请求未冻结父任务和根运行，首次落库时由原父绑定补全，保持旧绑定与已运行的请求不变。 使用原 SQL 快照冻结的义务重验同一层级提案，支持来自历史消息或宿主的义务。",
       "boundary": "时间、父子绑定和原队列状态仍在 SQL 仓储原事务内核对。",
-      "validation": "旧绑定和首次入队回归 78 项通过。正式同提交后端 CI 待核对。",
+      "validation": "旧绑定和首次入队回归 78 项通过。正式同提交后端 CI 待核对。 原层级入口从历史消息读出冻结义务后成功落库，相关 SQLite 和 PostgreSQL 事务回归通过。",
       "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },

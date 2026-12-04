@@ -398,6 +398,7 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
         validate_runtime_goal,
     )
     from app.domain.task_lifecycle.hierarchy import revise_hierarchy
+    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
 
     validate_runtime_goal(previous)
     event = new_events[0]
@@ -413,6 +414,7 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
         calls=runtime.get("calls") or {},
         allowed_actions=runtime.get("allowed_actions"),
         budget_units=previous.metadata.get("ai_cost_budget_units"),
+        original_obligations=original_obligations(previous),
     )
     expected.update(
         owner_run_id=previous.run_id,

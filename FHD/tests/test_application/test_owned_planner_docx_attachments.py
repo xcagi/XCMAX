@@ -21,8 +21,9 @@ def _docx_bytes(document):
     return stream.getvalue()
 
 
+@pytest.mark.parametrize("long_document", [False, True])
 def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
-    trusted_actor, monkeypatch, tmp_path
+    trusted_actor, monkeypatch, tmp_path, long_document
 ):
     import json
 
@@ -33,6 +34,7 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
     from app.application.agent_orchestrator import set_agent_run_repository_for_tests
     from app.application.agent_orchestrator.attachment_inputs import (
         AttachmentInputError,
+        _decode,
         resolve_attachment_context,
     )
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -63,7 +65,15 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
     document = Document()
     document.add_paragraph("对账单示例")
     document.add_table(rows=1, cols=2).rows[0].cells[1].text = "120.50"
+    if long_document:
+        document.add_paragraph("a" * 2_400 + "备注结尾")
     raw = _docx_bytes(document)
+    full_text, full_coverage = _decode(raw, ".docx", inline_context=True)
+    assert full_coverage["truncated"] is False
+    if long_document:
+        assert len(full_text) > 2_000 and "备注结尾" in full_text
+    else:
+        assert full_text == "对账单示例\n[表格 1 行 1 列 2] 120.50"
     form = {
         "file": (
             "对账单.docx",
@@ -90,7 +100,8 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
     attachments = {"attachment_upload_ids": [receipt["upload_id"]]}
     context, (artifact,) = resolve_attachment_context({**owner.context, **attachments})
     [verified] = context["file_context"]["verified_uploads"]
-    assert verified["text"] == "对账单示例\n[表格 1 行 1 列 2] 120.50"
+    assert verified["text"] == full_text[:2_000]
+    assert verified["coverage"]["truncated"] is long_document
     assert artifact["source"] == "owned_elt_upload" and artifact["uri"] == ""
     assert artifact["metadata"]["sha256"] == hashlib.sha256(raw).hexdigest()
     assert artifact["metadata"]["skip_dataset_ingest"] is True
@@ -161,7 +172,7 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
                 [verified_step] = found["verification"]["steps"]
                 assert verified_step["status"] == "verified"
                 [tool] = found["tool_calls"]
-                assert tool["output"]["data"]["text"] == verified["text"]
+                assert tool["output"]["data"]["text"] == full_text
                 assert tool["output"]["data"]["sha256"] == artifact["metadata"]["sha256"]
 
         def next_turn(session, fresh=False):
@@ -188,7 +199,8 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
         assert catalogue["verified_read"] == {
             **entry,
             "sha256": artifact["metadata"]["sha256"],
-            **artifact["preview"],
+            "text": full_text,
+            "coverage": full_coverage,
         }
 
         conversation_context = continuation.metadata["runtime_context"]
@@ -228,7 +240,7 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
 
         recalled = read(token, reference, "recall-verified")
         assert recalled["status"] == "completed" and recalled["verified"], recalled
-        assert recalled["tool_calls"][0]["output"]["data"]["text"] == verified["text"]
+        assert recalled["tool_calls"][0]["output"]["data"]["text"] == full_text
         assert read(token, receipt["upload_id"], "bare-id")["status"] == "failed"
 
         binding = {
