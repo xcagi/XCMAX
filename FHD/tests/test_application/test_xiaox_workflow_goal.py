@@ -118,11 +118,32 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     dynamic_runtime, monkeypatch
 ):
     import time
+    from datetime import datetime
 
-    from app.application.tool_execution_deadline import remaining_invocation_seconds
+    from app.application import tool_execution_deadline
+    from app.application.agent_orchestrator import execution_lease, subtask_contracts, tool_executor
+    from app.application.agent_runtime import verification_budget
+    from app.infrastructure.xiaox import binding, tools
 
     state = dynamic_runtime
     now = time.time()
+    clock = SimpleNamespace(time=lambda: now, monotonic=lambda: 100.0)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now, tz)
+
+    monkeypatch.setattr(subtask_contracts, "datetime", FrozenDatetime)
+    for module in (
+        binding,
+        execution_lease,
+        tool_execution_deadline,
+        tool_executor,
+        tools,
+        verification_budget,
+    ):
+        monkeypatch.setattr(module, "time", clock)
     state.store.update(
         state.parent.run_id,
         lambda run, metadata: metadata.update(active_started_at=now, deadline_at=now + 2.0),
@@ -130,7 +151,7 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     observed = []
 
     def dispatch(tool, action, params):
-        observed.append(remaining_invocation_seconds(60))
+        observed.append(tool_execution_deadline.remaining_invocation_seconds(60))
         return {"success": True, "data": []}
 
     monkeypatch.setattr(
@@ -153,8 +174,8 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     )
     result = state.execute("read-with-budget", {})
     assert result["verified"] is True
-    assert len(observed) == 1 and 0 < observed[0] <= 2
-    assert remaining_invocation_seconds(60) == 60
+    assert observed == [2.0]
+    assert tool_execution_deadline.remaining_invocation_seconds(60) == 60
 
 
 @pytest.mark.parametrize("fault", ["budget", "token_expired", "token_invalid"])
