@@ -311,8 +311,7 @@
         "FHD/app/domain/shared_services/gate.py",
         "FHD/scripts/ci/measure_required_checks.py",
         "FHD/scripts/ci/para_pr_coordination_store.py",
-        "FHD/scripts/autonomy/runtime_tools/merge_worker.mjs",
-        "FHD/scripts/autonomy/runtime_tools/merge_worker.test.mjs",
+        "FHD/scripts/autonomy/runtime_tools/*.mjs",
         "FHD/scripts/ci/check_structure_gates.py",
         "FHD/.github/workflows/independent-review.yml",
         ".github/workflows/fhd-independent-review.yml"
