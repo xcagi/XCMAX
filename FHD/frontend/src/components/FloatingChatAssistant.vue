@@ -101,6 +101,7 @@
           <i class="fa fa-phone" aria-hidden="true"></i>
           <span class="floating-chat-call-entry-label">语音通话</span>
         </button>
+        <slot v-if="!callOpen" name="tools" />
         <button
           v-if="props.desktopWindow"
           class="floating-chat-call-entry"

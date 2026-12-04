@@ -84,7 +84,11 @@
       :visible="shouldShowFloatingChatAssistant"
       :male-avatar="adminConsoleSpa"
       :expand-call-panel="!isChatSidebarActive(currentRouteName, route)"
-    />
+    >
+      <template v-if="AdminXiaoxAutonomyControl" #tools>
+        <AdminXiaoxAutonomyControl />
+      </template>
+    </FloatingChatAssistant>
     <VirtualCursor />
     <OnboardingTutorial />
     <TutorialOverlay v-if="!onboardingTutorialStore.active" />
@@ -94,7 +98,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElDrawer } from 'element-plus'
 import 'element-plus/theme-chalk/base.css'
 import 'element-plus/theme-chalk/el-overlay.css'
@@ -177,6 +181,9 @@ const showMobileBottomNav = ref(false)
 let mobileBottomNavMedia = null
 let layoutActive = true
 const adminConsoleSpa = detectAdminConsoleSpa()
+const AdminXiaoxAutonomyControl = import.meta.env.VITE_XCMAX_ADMIN_CONSOLE === '1'
+  ? defineAsyncComponent(() => import('../../../admin-console/src/components/admin/XiaoxAutonomyControl.vue'))
+  : null
 
 const { buildContext: tutorialBuildContext } = useTutorialCatalog()
 setTutorialBuildContextFactory(() => tutorialBuildContext.value)

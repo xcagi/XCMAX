@@ -6,11 +6,11 @@ import { ElPopover } from 'element-plus/es/components/popover/index'
 import { ElSlider } from 'element-plus/es/components/slider/index'
 import './xiaocLife.css'
 import { xiaocLevelLabels, xiaocStateLabel } from '../../application/xiaocLifeApi'
-import { useXiaoCLife } from '../../composables/useXiaoCLife'
+import { useXiaoCLife, type XiaoCLifeSettingsApi } from '../../composables/useXiaoCLife'
 
-const props = defineProps<{ owner: number; light?: boolean; compact?: boolean }>()
+const props = defineProps<{ owner: number; light?: boolean; compact?: boolean; api?: XiaoCLifeSettingsApi }>()
 const emit = defineEmits<{ (e: 'open-life'): void }>()
-const life = useXiaoCLife(() => props.owner)
+const life = useXiaoCLife(() => props.owner, props.api)
 const selection = ref(1)
 const expanded = ref(false)
 const confirmation = ref<{ owner: number; level: number; revision: number } | null>(null)

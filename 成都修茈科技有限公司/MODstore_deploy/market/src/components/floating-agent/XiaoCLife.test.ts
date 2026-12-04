@@ -142,10 +142,10 @@ describe('企业唯一小 C 管理界面', () => {
   })
 
   it('工具栏紧凑模式仅在确认后更新企业等级，等待服务端回执', async () => {
-    vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue(snapshot())
+    const read = vi.fn().mockResolvedValue(snapshot())
     const next = deferred<XiaoCLifeState>()
-    const update = vi.spyOn(xiaocLifeApi, 'update').mockReturnValue(next.promise)
-    const wrapper = track(mount(XiaoCLifeControl, { attachTo: document.body, props: { owner: 11, compact: true }, global: { stubs: { teleport: true } } }))
+    const update = vi.fn().mockReturnValue(next.promise)
+    const wrapper = track(mount(XiaoCLifeControl, { attachTo: document.body, props: { owner: 11, compact: true, api: { read, update } }, global: { stubs: { teleport: true } } }))
     await flushPromises()
     const trigger = wrapper.get('[data-xiaoc-autonomy-trigger]')
     expect(trigger.attributes('aria-expanded')).toBe('false')

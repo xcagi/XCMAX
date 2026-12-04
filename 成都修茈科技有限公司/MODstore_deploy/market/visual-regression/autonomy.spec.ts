@@ -1,10 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { existsSync, readFileSync } from 'node:fs'
 import { capture, isolate } from './capture'
-
-const controlSource = new URL('../src/components/floating-agent/XiaoCLifeControl.vue', import.meta.url)
-const baselineLacksPopover = process.env.VISUAL_CAPTURE_SIDE === 'baseline'
-  && (!existsSync(controlSource) || !readFileSync(controlSource, 'utf8').includes('data-xiaoc-autonomy-trigger'))
 
 // Fixed synthetic identity. The scenario never authorizes or mutates a real company.
 const lifeState = {
@@ -22,8 +17,7 @@ const touchTest = test.extend({ hasTouch: true })
 
 for (const [width, height] of [[1440, 900], [375, 812]]) {
   const viewportTest = width === 375 ? touchTest : test
-  viewportTest('autonomy popover keyboard and touch viewport ' + width, async ({ page, baseURL }) => {
-    test.skip(baselineLacksPopover, 'New autonomy popover absent from base; explicit visual review required')
+  viewportTest('market work activity remains available at viewport ' + width, async ({ page, baseURL }) => {
     await page.setViewportSize({ width, height })
     await isolate(page, baseURL!)
     const origin = new URL(baseURL!).origin
@@ -59,47 +53,14 @@ for (const [width, height] of [[1440, 900], [375, 812]]) {
     await expect(balanceSuggestion).toBeVisible()
     await ball.click()
     await expect(balanceSuggestion).toBeHidden()
-    const trigger = page.locator('.panel-tools [data-xiaoc-autonomy-trigger]')
-    await expect(trigger).toBeVisible({ timeout: 30000 })
-    await expect(trigger).toHaveText('自主任务 · L4')
-    await capture(page, 'autonomy-collapsed-' + width)
-    if (width === 375) await trigger.tap()
-    else await trigger.click()
-    const popup = page.locator('.xiaoc-autonomy-popover .xiaoc-life-control--compact')
-    await expect(popup).toBeVisible()
-    await expect(popup).toBeInViewport({ ratio: 1 })
-    const thumb = popup.getByRole('slider')
-    await expect(thumb).toHaveAttribute('aria-valuenow', '4')
-    await thumb.click({ trial: true })
-    await capture(page, 'autonomy-open-' + width)
-    const value = popup.locator('.xiaoc-life-control__value')
-    await expect(value).toHaveText('L4 · 自治运营')
-    await expect(popup.getByRole('button')).toHaveCount(0)
-    if (width === 375) {
-      const runway = popup.locator('.el-slider__runway')
-      const box = await runway.boundingBox()
-      expect(box).not.toBeNull()
-      await runway.tap({ position: { x: box!.width * 0.8, y: box!.height / 2 } })
-    } else {
-      await thumb.focus()
-      await thumb.press('ArrowRight')
-      await expect(thumb).toHaveAttribute('aria-valuetext', /^L5 · /)
-      await expect(value).toHaveText('L5 · 自主成长')
-      await page.keyboard.press('Enter')
+    if (process.env.VISUAL_CAPTURE_SIDE !== 'baseline') {
+      await expect(page.locator('[data-xiaoc-autonomy-trigger]')).toHaveCount(0)
     }
-    const dialog = page.getByRole('dialog', { name: '切换自主任务档位' })
-    await expect(popup).toBeHidden()
-    await expect(dialog).toContainText('L5 · 自主成长')
-    await expect(dialog.getByRole('button', { name: '确认切换' })).toBeEnabled()
-    await capture(page, 'autonomy-preview-' + width)
-    await dialog.getByRole('button', { name: '取消' }).click()
-    await expect(trigger).toBeFocused()
-    await trigger.click()
-    await expect(thumb).toHaveAttribute('aria-valuetext', 'L4 · 自治运营')
     await page.getByRole('button', { name: '工作动态' }).click()
     await page.getByRole('button', { name: '自主状态' }).click()
     await expect(page.getByRole('button', { name: '暂停自主活动' })).toBeVisible()
     await expect(page.getByRole('button', { name: '设置预算' })).toBeVisible()
+    await capture(page, 'market-life-activity-' + width)
     expect(lifeWrites).toBe(0)
   })
 }
