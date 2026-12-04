@@ -953,3 +953,65 @@ def test_customer_gap_scheduler_creates_review_only_candidate_without_chat(ports
     assert goal["acceptance"]["baseline"] == 3
     assert goal["evidence_refs"] == [result["details"]["sources"][0]["ref"]]
     assert result["actual_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("disposition", "files", "expected"),
+    [
+        ("repair_pr", ["app/route.py"], "completed"),
+        ("baseline", [], "completed"),
+        ("repair_pr", ["unobserved.py"], "blocked"),
+    ],
+)
+def test_original_pr_triage_uses_existing_life_cycle(ports, monkeypatch, disposition, files, expected):
+    from modstore_server import para_github_repair
+
+    store, calls, current, llm, _ = ports
+    source = {
+        "repository": "xcagi/XCMAX",
+        "github_issue": 4011,
+        "pull_request": 4012,
+        "source_sha": "a" * 40,
+        "source_run_id": 71,
+        "source_run_attempt": 1,
+        "request_digest": "b" * 64,
+        "changed_files": ["app/route.py"],
+        "failure_annotations": [{"path": "app/route.py", "message": "Invalid route"}],
+        "failed_checks": ["backend-quality"],
+    }
+    monkeypatch.setattr(para_github_repair, "pending_triage_observation", lambda owner: source)
+
+    async def chat(_provider, _model, messages, **_kwargs):
+        calls.append(messages)
+        current["receipts"].append({"status": "settled", "actual_tokens": 42})
+        fact = json.loads(messages[1]["content"])["observations"][0]
+        assert fact["original_pr"] == source
+        assert "engineering_triage" in messages[0]["content"]
+        return {
+            "ok": True,
+            "content": json.dumps({
+                "action": "reflect",
+                "summary": "原 PR 归因",
+                "evidence_refs": [fact["ref"]],
+                "engineering_triage": {
+                    "title": "归因",
+                    "description": "依据原 CI 检查",
+                    "evidence_refs": [fact["ref"]],
+                    "disposition": disposition,
+                    "files": files,
+                },
+            }),
+        }
+
+    monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", chat)
+    result = asyncio.run(runtime.tick_async())
+    assert len(calls) == 1 and store.phases[:2] == ["observe", "decide"]
+    assert result["status"] == expected and not result.get("goals")
+    receipt = result["details"].get("engineering_triage")
+    if expected == "completed":
+        assert receipt["request_digest"] == source["request_digest"]
+        assert receipt["disposition"] == disposition
+        assert receipt["files"] == files
+        assert receipt["evidence_refs"] == result["evidence_refs"]
+    else:
+        assert receipt is None

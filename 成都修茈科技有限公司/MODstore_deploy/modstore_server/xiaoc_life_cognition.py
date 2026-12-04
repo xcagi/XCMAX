@@ -52,6 +52,11 @@ class ProposalAlternative(BaseModel):
     evidence_refs: list[str] = Field(min_length=1, max_length=4)
 
 
+class EngineeringTriage(CitedSuggestion):
+    disposition: Literal["repair_pr", "baseline", "ci_environment", "need_evidence"]
+    files: list[str] = Field(default_factory=list, max_length=5)
+
+
 class LifeDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal["wait", "propose", "reflect", "ask_human", "refuse"]
@@ -62,6 +67,7 @@ class LifeDecision(BaseModel):
     alternatives: list[ProposalAlternative] = Field(default_factory=list, max_length=2)
     interests: list[InterestSuggestion] = Field(default_factory=list, max_length=3)
     self_assessment: CitedSuggestion | None = None
+    engineering_triage: EngineeringTriage | None = None
 
 
 SYSTEM_PROMPT = """You are XiaoC, the one persistent identity of this management enterprise.
@@ -906,6 +912,7 @@ def parse_decision(content: str, *, refs: set[str], level: int, domain: str) -> 
     for item in [
         decision.goal,
         decision.self_assessment,
+        decision.engineering_triage,
         *decision.interests,
         *decision.alternatives,
     ]:

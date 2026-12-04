@@ -663,3 +663,20 @@ def test_completed_worker_event_resumes_original_producer_without_dispatch(
             )
         report = json.loads((dispatch.REPORT_DIR / "para_issue_dispatch_42.json").read_text())
         assert report["status"] == "pr_updated_ci_observed" and report["ci_run_id"] == 71
+
+
+def test_original_repair_diff_must_stay_in_xiaox_scope():
+    from modstore_server.para_github_repair import _candidate_within_scope
+
+    base, candidate = "a" * 40, "b" * 40
+
+    def github(method, path):
+        assert (method, path) == ("GET", f"/repos/owner/repo/compare/{base}...{candidate}")
+        return {
+            "status": "ahead",
+            "merge_base_commit": {"sha": base},
+            "files": [{"filename": "FHD/app/observed.py"}],
+        }
+
+    assert _candidate_within_scope(github, "owner/repo", base, candidate, ["FHD/app/observed.py"])
+    assert not _candidate_within_scope(github, "owner/repo", base, candidate, ["FHD/app/other.py"])

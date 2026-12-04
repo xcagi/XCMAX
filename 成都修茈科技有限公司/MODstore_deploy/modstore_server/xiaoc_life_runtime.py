@@ -14,6 +14,8 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypedDict, TypeVar
 
+from fastapi import HTTPException
+
 from modstore_server.operational_errors import BOUNDARY_ERRORS
 from modstore_server.xiaoc_goal_management import (
     candidate_gate,
@@ -60,6 +62,8 @@ BLOCKED_SUMMARIES = {
     "research_returned_no_sources": "本轮研究没有返回可用来源，未据此生成新结论。",
     "no_observed_context": "本轮没有可用的企业观察来源，未调用模型。",
     "model_returned_no_usable_result": "模型未返回可用结果，已保存实际调用用量。",
+    "original_pr_triage_evidence_unconfirmed": "原 PR 归因与证据或修复范围不一致，未授权派单。",
+    "original_pr_triage_source_missing": "未观察到原 PR 证据，拒绝采纳归因结果。",
     "experience_reuse_scope_unverified": "历史经验的指标、阈值、方向或观察窗与当前提案不同，禁止把经验作为新方案依据。",
 }
 
@@ -76,6 +80,7 @@ class LifeCycle(TypedDict, total=False):
     summary: str
     status: str
     model_receipt: dict[str, Any]
+    engineering_triage: dict[str, Any]
 
 
 def _store():
@@ -319,6 +324,22 @@ class CyclePorts:
         pending = evolution.pending_budget(self.state, self.domain)
         if pending is not None:
             return {"evolution": pending, "facts": []}
+        if self.domain == "enterprise":
+            from modstore_server.para_github_repair import pending_triage_observation
+
+            try:
+                pending_pr = await asyncio.to_thread(
+                    pending_triage_observation, self.claim["owner_user_id"]
+                )
+            except HTTPException as exc:
+                self.details["engineering_evidence_error"] = exc.status_code
+                pending_pr = None
+            self.active()
+            if pending_pr is not None:
+                fact = _fact("original-pr", pending_pr, original_pr=pending_pr)
+                self.details["sources"] = [fact]
+                return {"facts": [fact]}
+
         from modstore_server.strategy_planner import collect_context
 
         context = await self.write_in_thread(collect_context)
@@ -568,6 +589,23 @@ class CyclePorts:
             )
         except CognitionContextError as exc:
             raise LifeBlocked(str(exc)) from exc
+        original_pr = next(
+            (
+                row
+                for row in state["facts"]
+                if "original_pr" in row and row["ref"] in refs
+            ),
+            None,
+        )
+        if original_pr is not None:
+            messages[0]["content"] += (
+                "\nFor this original PR, return action=reflect and engineering_triage="
+                "{title,description,evidence_refs,disposition,files}. "
+                "Use repair_pr only when the evidence identifies a change in this PR; "
+                "otherwise use baseline, ci_environment or need_evidence. "
+                "List up to five observed changed files only for repair_pr. "
+                "Do not propose goals, grant authorization or claim a repair."
+            )
         self.details["attention"] = {
             "selected_refs": sorted(refs),
             "observations_considered": len(state["facts"]),
@@ -611,6 +649,46 @@ class CyclePorts:
             level=self.state["level"],
             domain=self.domain,
         )
+        if original_pr is not None:
+            triage = decision.engineering_triage
+            source = original_pr["original_pr"]
+            if (
+                triage is None
+                or decision.action != "reflect"
+                or set(triage.evidence_refs) != {original_pr["ref"]}
+                or decision.goal
+                or decision.interests
+                or decision.self_assessment
+                or (
+                    triage.disposition == "repair_pr"
+                    and (
+                        not triage.files
+                        or not set(triage.files) <= set(source["changed_files"])
+                        or not any(
+                            path in source.get("incident_excerpt", "")
+                            or any(path == row["path"] for row in source["failure_annotations"])
+                            for path in triage.files
+                        )
+                    )
+                )
+                or (triage.disposition != "repair_pr" and triage.files)
+            ):
+                raise LifeBlocked("original_pr_triage_evidence_unconfirmed")
+            self.evidence = [original_pr["ref"]]
+            return {
+                "decision": decision.model_dump(),
+                "engineering_triage": {
+                    "request_digest": source["request_digest"],
+                    **triage.model_dump(),
+                },
+                "model_receipt": {
+                    "actual_tokens": self.actual_tokens,
+                    "model": self.model,
+                    "evidence_refs": self.evidence,
+                },
+            }
+        if decision.engineering_triage is not None:
+            raise LifeBlocked("original_pr_triage_source_missing")
         # Reusing a human-confirmed case is a scoped citation in a NEW proposal,
         # not a task approval, a causal result or an executable strategy.
         if decision.goal is not None:
@@ -663,6 +741,13 @@ class CyclePorts:
 
     async def act(self, state: LifeCycle) -> LifeCycle:
         self.active()
+        if state.get("engineering_triage"):
+            triage = state["engineering_triage"]
+            return {
+                "status": "completed",
+                "summary": triage["description"],
+                "engineering_triage": triage,
+            }
         if state.get("portfolio"):
             return await self.advance_portfolio(state["portfolio"])
         if state.get("evolution"):
@@ -1252,6 +1337,8 @@ class CyclePorts:
                     details=self.details,
                 )
             )
+        if result.get("engineering_triage"):
+            self.details["engineering_triage"] = result["engineering_triage"]
         return dict(
             _store().finish_cycle(
                 self.claim,
