@@ -8,7 +8,6 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.application.agent_orchestrator.budget import budget_exceeded_payload
 from app.application.agent_orchestrator.plan_revision import PlanRevision, PlanRevisionError
 from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
 from app.application.agent_orchestrator.redecomposition import (
@@ -26,6 +25,7 @@ from app.application.agent_orchestrator.strategy_candidates import (
 )
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.tool_spec import validate_tool_call
+from app.application.agent_runtime.verification_budget import budget_exceeded_payload
 from app.application.workflow.workflow_types import plan_from_dict
 from app.infrastructure.xiaox.binding import XiaoxBindingError, canonical_digest
 
@@ -92,7 +92,9 @@ def preflight_revision(
     No call is claimed, no approval is granted and no business tool is invoked.
     Concrete inputs and business readback remain the existing executor's duty.
     """
+    from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
     from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
     candidate = prepare_plan_revision(child, revision, selection_id=selection_id)
     graph = plan_from_dict(candidate.metadata["plan"])
@@ -101,6 +103,12 @@ def preflight_revision(
         raise XiaoxBindingError("schema_changed", "替代节点必须逐项绑定当前能力契约摘要")
     cost, specs = 0, {}
     for node in revision.nodes:
+        try:
+            check_subtask_execution(
+                child, bridge.store.repository.get, action=f"{node.tool_id}.{node.action}"
+            )
+        except SubtaskContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
         parameters = bridge.action_parameters(
             {"tool_id": node.tool_id, "action": node.action, "params": node.params}
         )
@@ -184,7 +192,7 @@ def _parent_reservation(
         raise XiaoxBindingError("waiting_user", "原任务当前不能修改执行计划")
     if model_unsettled(metadata):
         raise XiaoxBindingError("reconciliation_required", "原模型请求或费用尚待核对")
-    from app.application.agent_orchestrator.budget import runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import runtime_time_remaining
 
     deadline = metadata.get("execution_deadline_at", metadata.get("deadline_at"))
     remaining = (

@@ -19,19 +19,36 @@ def make_binding(
     *,
     runtime_config=None,
     goal_bound=True,
+    goal_kind="write",
     completion_mode="auto",
+    message="查询并生成报告",
     **context,
 ):
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    run = AgentRun(user_id=str(actor.user_id), message="查询并生成报告", status="running")
+    run = AgentRun(user_id=str(actor.user_id), message=message, status="running")
     run.metadata["runtime_context"] = {**actor.context, **context}
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 
     run.metadata["runtime_completion_mode"] = completion_mode
+    # The frozen goal/subtask contract must be rebuilt against the same runtime
+    # identity the binding grant will use; otherwise child input digests differ.
+    run.metadata["runtime_type"] = "xiaox"
+    repository.save(run)
+    # Saving normalizes host task context (task/root ids); build the frozen
+    # goal contract from that persisted identity, never from the pre-save stub.
+    run = repository.get(run.run_id)
     if goal_bound:
         contract = build_goal_contract(run)
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    repository.save(run)
+        from tests.fixtures.xiaox_goal_review import (
+            freeze_inventory,
+            official_inventory_requirements,
+        )
+
+        # Tool execution now requires the original obligations frozen before the
+        # first action; bind the same host inventory the runtime would freeze.
+        freeze_inventory(run, official_inventory_requirements(run, kind=goal_kind))
+        repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)
     store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60))
@@ -315,6 +332,7 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
     store.update(
         run.run_id, lambda parent, metadata: parent.metadata.update(ai_cost_budget_units=10)
     )
+    baseline = store.get(run.run_id).run.metadata["ai_cost_units_total"]
     call, _ = store.claim_call(run.run_id, "a", **customer_write_options(grant, {}, cost_units=2))
     store.record_call(
         run.run_id,
@@ -327,8 +345,8 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
         },
     )
     parent = store.get(run.run_id)
-    assert parent.run.metadata["ai_cost_units_total"] == 3
-    assert parent.run.metadata["reserved_cost_units"] == 7
+    assert parent.run.metadata["ai_cost_units_total"] == baseline + 3
+    assert parent.run.metadata["reserved_cost_units"] == 7 - baseline
     with binding_error("reconciliation_required"):
         store.check_current(run.run_id)
 
@@ -583,8 +601,10 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
 
 def _binding_with_observed_time(actor, *, legacy=False):
     """Use the original host callbacks; these records contain no business verdict."""
-    from app.application.agent_orchestrator.budget import record_runtime_time
-    from app.application.agent_runtime.verification_budget import initialize_verification_budget
+    from app.application.agent_runtime.verification_budget import (
+        initialize_verification_budget,
+        record_runtime_time,
+    )
 
     store, run, grant = make_binding(
         actor, runtime_config={} if legacy else {"max_active_seconds": 40.0}
@@ -671,7 +691,10 @@ def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
 def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
     trusted_actor, damage
 ):
-    from app.application.agent_orchestrator.budget import fold_runtime_time, runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import (
+        fold_runtime_time,
+        runtime_time_remaining,
+    )
 
     store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
     original = store.repository.get(run.run_id)
@@ -719,7 +742,10 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
 
 
 def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+    from app.application.agent_runtime.verification_budget import (
+        prepare_child_time,
+        time_budget_write,
+    )
     from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
     from tests.test_application.test_task_dispatcher import _admit_deferred_timed_child
     from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge
@@ -730,7 +756,7 @@ def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
         tmp_path,
         runtime_config={**inventory_route().runtime_identity(), "max_active_seconds": 40.0},
     )
-    settle_original_goal(setup.store, setup.grant, [{"source": setup.run.message, "kind": "read"}])
+    settle_original_goal(setup.store, setup.grant, [{"source": setup.run.message, "kind": "write"}])
     child = _admit_deferred_timed_child(setup, monkeypatch)
     with time_budget_write(child.run_id):
         prepare_child_time(setup.store.repository, child)
@@ -801,7 +827,7 @@ def test_original_time_call_binding_allows_receipt_progress_and_next_admission(
 def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
     trusted_actor, save_kind, archive
 ):
-    from app.application.agent_orchestrator.budget import time_budget_write
+    from app.application.agent_runtime.verification_budget import time_budget_write
 
     store, run, grant = _binding_with_observed_time(trusted_actor())
     store.claim_call(

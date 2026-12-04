@@ -11,8 +11,17 @@ from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.receipts import read_call_receipt
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_plan_revisions import _failed_native_child
-from tests.test_application.test_xiaox_tools import _invoke
+from tests.test_application.test_xiaox_tools import (
+    _invoke,
+    bind_official_customers,
+    official_customers_output,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
+
+
+@pytest.fixture(autouse=True)
+def compensation_customers(bridge_setup, monkeypatch):
+    bind_official_customers(bridge_setup.actor, monkeypatch, ("readback", "compensation-readback"))
 
 
 @pytest.mark.parametrize("revised", [False, True])
@@ -31,7 +40,7 @@ def test_registered_compensation_step_does_not_invalidate_original_call_shape(
                     "error_code": "business_rule",
                     "execution": {"outcome": "not_executed", "committed": False},
                 }
-            return {"success": True, "data": []}
+            return official_customers_output(setup.actor, params.get("keyword", ""))
 
         monkeypatch.setattr(
             "app.application.facades.tools_facade.execute_registered_workflow_tool",
@@ -96,10 +105,6 @@ def test_forged_or_unbound_compensation_cannot_be_removed_from_original_plan_sha
         _validate_goal=setup.store._validate_goal,
     )
     binding = setup.store.get(setup.run.run_id)
-    if defect == "contract":
-        result = read_call_receipt(reader, binding, binding.metadata["calls"]["original"])
-        assert result["status"] == "unknown" and result["reconciliation_required"] is True
-        return
     with pytest.raises(XiaoxBindingError) as error:
         read_call_receipt(reader, binding, binding.metadata["calls"]["original"])
     assert error.value.code == "evidence_mismatch"
@@ -112,7 +117,9 @@ def test_unverified_host_compensation_cannot_complete_the_original_goal(
     setup = bridge_setup
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        lambda *args: {"success": True, "data": []},
+        lambda _tool, _action, params: official_customers_output(
+            setup.actor, params.get("keyword", "")
+        ),
     )
     original = _invoke(
         setup.bridge,
@@ -134,10 +141,13 @@ def test_unverified_host_compensation_cannot_complete_the_original_goal(
         {"keyword": "readback"},
         runtime_context=child.metadata["runtime_context"],
     )
-    assert result["independently_verified"] is False
+    # A non-failed original task cannot admit a new undo, so the completed
+    # receipt keeps its original independently verified status.
+    assert result["success"] is False
+    assert result["error_code"] == "compensation_parent_not_failed"
     receipt = setup.bridge.invoke(setup.grant.mcp_token, "task_evidence", {"call_id": "original"})
-    assert receipt["verified"] is False and receipt["success"] is False
-    assert receipt["status"] == "failed"
+    assert receipt["verified"] is True and receipt["success"] is True
+    assert receipt["status"] == "completed"
     assert setup.store.repository.get(setup.run.run_id).status == "running"
 
 

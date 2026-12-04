@@ -107,6 +107,12 @@ def create_grant(
     root_path: str,
     device_id: str = "",
 ) -> dict[str, Any]:
+    from app.utils.deployment import is_desktop_mode
+    from app.utils.device_system.device_identity import get_stable_device_id
+
+    bound_device = get_stable_device_id() if is_desktop_mode() else str(device_id or "")
+    if device_id and str(device_id) != bound_device:
+        raise LocalFileAccessError("local_file_device_mismatch", "目录授权必须绑定当前桌面设备")
     normalized_mode = str(mode or "folder").strip()
     if normalized_mode not in {"folder", "full_disk"}:
         raise LocalFileAccessError("local_file_mode_invalid", "授权模式只能是 folder 或 full_disk")
@@ -129,8 +135,13 @@ def create_grant(
             .first()
         )
         if existing is not None:
+            if existing.device_id and existing.device_id != bound_device:
+                raise LocalFileAccessError("local_file_device_mismatch", "已有目录授权属于其它设备")
             existing.is_active = True
             existing.mode = normalized_mode
+            # This API is an explicit grant/regrant. Historical empty bindings
+            # are never adopted by a background discovery job.
+            existing.device_id = bound_device[:128]
             existing.display_name = existing.display_name or root.name or str(root)
             db.commit()
             db.refresh(existing)
@@ -138,7 +149,7 @@ def create_grant(
         else:
             grant = LocalFileGrant(
                 owner_user_id=int(owner_id),
-                device_id=str(device_id or "")[:128],
+                device_id=bound_device[:128],
                 mode=normalized_mode,
                 root_path=str(root),
                 display_name=root.name or str(root),

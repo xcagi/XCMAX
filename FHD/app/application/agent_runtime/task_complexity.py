@@ -348,15 +348,17 @@ def _persist_assessment(run: Any, assessed: dict[str, Any], *, source: str) -> N
     run.metadata[KEY] = assessed
     # Append directly: only the original SQL commit publishes this event.
     from app.application.agent_orchestrator.run_events import RunEvent
+    from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.application.agent_orchestrator.trace_observation import stamp_event
 
-    run.events.append(
-        RunEvent(
-            run_id=run.run_id,
-            event_type=EVENT,
-            message="原任务复杂度和执行策略已评估",
-            data={"assessment": copy.deepcopy(assessed)},
-        )
+    event = RunEvent(
+        run_id=run.run_id,
+        event_type=EVENT,
+        message="原任务复杂度和执行策略已评估",
+        data={**ensure_run_trace(run), "assessment": copy.deepcopy(assessed)},
     )
+    stamp_event(run, event)
+    run.events.append(event)
 
 
 def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[str, Any]:

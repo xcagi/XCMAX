@@ -159,8 +159,33 @@ def test_native_paging_fields_are_discoverable_on_original_read_contract():
     )
 
     properties = workbook_input_schemas()[("excel_analysis", "read")]["properties"]
-    assert properties["view"]["enum"] == ["table", "sheets", "cells"]
+    assert properties["view"]["enum"] == ["table", "sheets", "cells", "pages", "regions", "tables"]
     assert {"expected_sha256", "cell_range", "offset", "max_rows"} <= properties.keys()
+
+
+def test_batch_read_opens_each_file_once_and_merges_previews(owned_workbooks):
+    opened, context = owned_workbooks
+    result = _registered_router_excel_analysis(
+        "read",
+        {"file_paths": ["left.xlsx", "right.xlsx"], "max_rows": 1},
+        context,
+        "shared",
+        "",
+    )
+    assert result["success"] is True and result["batch"] is True
+    assert result["file_count"] == 2 and result["total_rows"] == 4
+    assert [item["file_path"] for item in result["files"]] == ["left.xlsx", "right.xlsx"]
+    assert all(len(item["records"]) == 1 for item in result["files"])
+    assert result["data"]["file_count"] == 2
+    assert opened == ["left.xlsx", "right.xlsx"]
+
+
+def test_read_contract_accepts_batch_file_paths_without_single_file():
+    from app.application.agent_orchestrator.tool_spec import validate_tool_call
+
+    assert validate_tool_call("excel_analysis", "read", {"file_paths": ["a.xlsx"]}).ok
+    assert validate_tool_call("excel_analysis", "read", {"file_path": "a.xlsx"}).ok
+    assert not validate_tool_call("excel_analysis", "read", {}).ok
 
 
 def test_reader_contract_declares_source_and_accepts_explicit_headerless_read():

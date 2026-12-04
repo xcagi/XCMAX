@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -492,6 +493,98 @@ def _local_usage_by_provider(hours: int = 24) -> dict[str, dict[str, Any]]:
     }
 
 
+def _model_feedback(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Read platform billing observations; no prompt, tenant or credential leaves SQL."""
+    from modstore_server.models import LlmCallLog, get_session_factory
+
+    candidates = list(
+        dict.fromkeys(
+            (str(block.get("provider") or ""), str(model))
+            for block in catalog.get("providers") or []
+            if isinstance(block, dict) and block.get("configured")
+            for model in block.get("runtime_models") or []
+            if str(model)
+        )
+    )
+    feedback: dict[str, Any] = {
+        "source": "platform_billed_call_logs",
+        "window_hours": 24,
+        "pending_request_coverage": "not_measured",
+        "semantic_quality": None,
+        "semantic_quality_reason": "independent_task_outcomes_not_in_call_log",
+        "models": [],
+        "truncated": len(candidates) > 500,
+    }
+    if not candidates:
+        return {**feedback, "ok": True}
+    try:
+        with get_session_factory()() as session:
+            # Recovery may append another observation for the same wallet hold.
+            # Count each account's physical call once; conflicting terminal logs
+            # remain unclassified rather than inflating either score.
+            calls = (
+                session.query(
+                    LlmCallLog.provider,
+                    LlmCallLog.model,
+                    func.max(case((LlmCallLog.status == "success", 1), else_=0)).label("success"),
+                    func.max(case((LlmCallLog.status == "failed", 1), else_=0)).label("failed"),
+                    func.max(LlmCallLog.created_at).label("last_at"),
+                )
+                .filter(
+                    LlmCallLog.created_at >= datetime.now(UTC) - timedelta(hours=24),
+                    LlmCallLog.provider.in_({provider for provider, _model in candidates}),
+                    LlmCallLog.hold_no != "",
+                    ~LlmCallLog.hold_no.like("byok-%"),
+                )
+                .group_by(
+                    LlmCallLog.provider, LlmCallLog.model, LlmCallLog.user_id, LlmCallLog.hold_no
+                )
+                .subquery()
+            )
+            rows = (
+                session.query(
+                    calls.c.provider,
+                    calls.c.model,
+                    func.count(),
+                    func.sum(case(((calls.c.success == 1) & (calls.c.failed == 0), 1), else_=0)),
+                    func.sum(case(((calls.c.failed == 1) & (calls.c.success == 0), 1), else_=0)),
+                    func.max(calls.c.last_at),
+                )
+                .group_by(calls.c.provider, calls.c.model)
+                .order_by(calls.c.provider, calls.c.model)
+                .limit(501)
+                .all()
+            )
+    except BOUNDARY_ERRORS as exc:
+        return {**feedback, "ok": False, "reason": type(exc).__name__}
+    truncated = bool(feedback["truncated"] or len(rows) > 500)
+    observed = {(str(row[0]), str(row[1])): row[2:] for row in rows[:500]}
+    for provider, model in candidates[:500]:
+        calls, successes, failures, last = observed.get((provider, model), (0, 0, 0, None))
+        successes, failures = int(successes or 0), int(failures or 0)
+        settled = successes + failures
+        missing = (provider, model) not in observed
+        feedback["models"].append(
+            {
+                "provider": provider,
+                "model": model,
+                "calls": int(calls or 0) if not (missing and truncated) else None,
+                "settled_calls": settled,
+                "unresolved_calls": int(calls or 0) - settled,
+                "response_reliability_score": (
+                    round(successes * 100 / settled, 2) if settled else None
+                ),
+                "activity": (
+                    "observed"
+                    if not missing
+                    else "unknown" if truncated else "no_billed_calls_in_window"
+                ),
+                "last_observed_at": last.isoformat() if last else None,
+            }
+        )
+    return {**feedback, "ok": True, "truncated": truncated}
+
+
 async def platform_quota_snapshot(
     *,
     live_probe: bool = False,
@@ -589,10 +682,12 @@ async def platform_quota_snapshot(
             }
         )
 
+    feedback = await asyncio.to_thread(_model_feedback, model_catalog)
     return {
         "ok": True,
         "checked_at": _now_iso(),
         "live_probe": bool(live_probe),
+        "model_feedback": feedback,
         "providers": providers,
         "healthy_providers": [
             row["provider"] for row in providers if row.get("state") == "healthy"

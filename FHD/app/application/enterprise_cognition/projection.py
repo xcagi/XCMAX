@@ -382,10 +382,17 @@ def get_projection_service() -> ProjectionService:
 
 
 @lru_cache(maxsize=1)
-def subscription_catalog() -> tuple[dict, ...]:
+def _subscription_catalog(version: tuple[int, int]) -> tuple[dict, ...]:
     path = Path(__file__).resolve().parents[3] / "config" / "neuro_bus_events.yaml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
     return tuple(document["enterprise_subscriptions"]["subscriptions"])
+
+
+def subscription_catalog() -> tuple[dict, ...]:
+    """Refresh registered source definitions after an installed catalog upgrade."""
+    path = Path(__file__).resolve().parents[3] / "config" / "neuro_bus_events.yaml"
+    stat = path.stat()
+    return _subscription_catalog((stat.st_mtime_ns, stat.st_size))
 
 
 def consume_entity_event(event, *, service=None) -> bool:
@@ -435,12 +442,20 @@ def consume_entity_event(event, *, service=None) -> bool:
 
 
 def register_enterprise_subscriptions(bus) -> int:
-    if getattr(bus, "_enterprise_projection_subscriptions", None) is not None:
-        return len(bus._enterprise_projection_subscriptions)
-    handles = [
-        bus.subscribe(item["event_type"], consume_entity_event, is_async=False)
-        for item in subscription_catalog()
-    ]
+    desired = {item["event_type"] for item in subscription_catalog()}
+    handles = []
+    for handle in getattr(bus, "_enterprise_projection_subscriptions", ()):
+        if (
+            handle.event_type in desired
+            and handle.handler is consume_entity_event
+            and bus.has_subscription(handle)
+        ):
+            handles.append(handle)
+        else:
+            bus.unsubscribe(handle)
+    registered = {handle.event_type for handle in handles}
+    for event_type in sorted(desired - registered):
+        handles.append(bus.subscribe(event_type, consume_entity_event, is_async=False))
     bus._enterprise_projection_subscriptions = handles
     from app.infrastructure.enterprise_cognition_events import install_source_observer
 

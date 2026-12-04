@@ -71,6 +71,7 @@ from app.application.auth_app_service import get_auth_app_service
 
 auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
 
+
 @auth_router.post("/login")
 async def login(payload: dict):
     username = str(payload.get("username", "")).strip()
@@ -88,6 +89,7 @@ from fastapi.responses import JSONResponse
 from app.application.shipment_app_service import get_shipment_application_service
 
 shipment_router = APIRouter(prefix="/api/shipment", tags=["shipment"])
+
 
 @shipment_router.post("/create")
 async def create_shipment(payload: dict):
@@ -184,9 +186,11 @@ async def create_shipment(payload: dict):
 class AuthAppService:
     pass
 
+
 # 获取函数：get_xxx_app_service
 def get_auth_app_service() -> AuthAppService:
     pass
+
 
 # 方法名：动词 + 名词
 auth_app_service.login(username, password)
@@ -199,15 +203,16 @@ auth_app_service.change_password(user_id, old, new)
 ```python
 from app.application.auth_app_service import get_auth_app_service
 
+
 @auth_bp.route("/login", methods=["POST"])
 def login():
     auth_app_service = get_auth_app_service()
     result = auth_app_service.login(username, password)
-    
+
     # 应用服务已经处理了错误，直接返回结果
     if not result["success"]:
         return jsonify(result), 401
-    
+
     return jsonify(result)
 ```
 
@@ -218,12 +223,9 @@ def login():
 def test_auth_app_service():
     mock_auth = MockAuthService()
     mock_session = MockSessionService()
-    
-    app_service = AuthAppService(
-        auth_service=mock_auth,
-        session_service=mock_session
-    )
-    
+
+    app_service = AuthAppService(auth_service=mock_auth, session_service=mock_session)
+
     # 运行测试
 ```
 
@@ -238,26 +240,24 @@ import pytest
 from unittest.mock import Mock
 from app.application.auth_app_service import AuthAppService
 
+
 def test_login_success():
     # 准备 mock 对象
     mock_auth = Mock()
     mock_auth.authenticate.return_value = {
         "success": True,
         "user": {"id": 1, "username": "test"},
-        "session_id": "abc123"
+        "session_id": "abc123",
     }
-    
+
     mock_session = Mock()
-    
+
     # 创建应用服务
-    app_service = AuthAppService(
-        auth_service=mock_auth,
-        session_service=mock_session
-    )
-    
+    app_service = AuthAppService(auth_service=mock_auth, session_service=mock_session)
+
     # 执行测试
     result = app_service.login("test", "password")
-    
+
     # 验证结果
     assert result["success"] is True
     assert result["data"]["user"]["username"] == "test"
@@ -267,11 +267,10 @@ def test_login_success():
 
 ```python
 def test_login_integration(client):
-    response = client.post("/api/auth/login", json={
-        "username": "admin",
-        "password": "admin123"
-    })
-    
+    response = client.post(
+        "/api/auth/login", json={"username": "admin", "password": "<test-password>"}
+    )  # credential-guard: allow
+
     assert response.status_code == 200
     data = response.get_json()
     assert data["success"] is True
@@ -290,10 +289,11 @@ def test_login_integration(client):
 # application/auth_app_service.py
 from app.services.auth_service import AuthService
 
+
 class AuthAppService:
     def __init__(self, auth_service: AuthService = None):
         self._auth_service = auth_service or AuthService()
-    
+
     def login(self, username: str, password: str):
         # 用例编排
         result = self._auth_service.authenticate(username, password)
@@ -349,6 +349,7 @@ def login(self, username, password):
     session = self._session.create(user)  # 创建会话
     self._logger.log_login(user)  # 记录日志
     return {"user": user, "session": session}
+
 
 # services 层：具体认证逻辑
 def authenticate(self, username, password):

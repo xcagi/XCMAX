@@ -9,11 +9,11 @@ import threading
 import time
 from concurrent.futures import Future, wait
 from dataclasses import asdict, replace
-from typing import Any, Callable, Generic, TypeVar, cast
+from typing import Any, Callable, Generic, Literal, TypeVar, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.application.agent_orchestrator import AgentOrchestrator, get_agent_run_repository
 from app.application.agent_orchestrator.cross_module_chain import (
@@ -25,7 +25,14 @@ from app.application.agent_orchestrator.cross_module_chain import (
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.application.agent_orchestrator.run_state_dimensions import (
+    STATE_DIMENSION_FIELDS,
+    run_requires_input,
+    run_state_dimensions,
+)
+from app.application.agent_orchestrator.task_context import task_context_of
 from app.application.agent_orchestrator.task_dispatcher import get_agent_task_dispatcher
+from app.application.agent_orchestrator.task_execution_models import TaskExecutionRepository
 from app.application.agent_orchestrator.task_execution_repository import (
     get_task_execution_repository,
 )
@@ -40,6 +47,7 @@ from app.application.agent_orchestrator.unified_task import (
     UnifiedTaskError,
     task_capabilities,
 )
+from app.application.agent_orchestrator.worker_repository import task_state_snapshot
 from app.application.enterprise_cognition.service import (
     cognition_result_verified,
     get_cognition_service,
@@ -50,6 +58,7 @@ from app.fastapi_routes.domains.agent.route_support import (
     internal_error_response,
     project_execution_failure,
     public_run_dict,
+    run_owned_by,
     run_response,
     scoped_tasks,
     success,
@@ -68,7 +77,7 @@ router = APIRouter(tags=["agent"])
 # 前端每秒轮询列表，若每次都扫描近期载荷会持续占用整核。
 _BACKFILL_TTL_SECONDS = 60.0
 _STREAM_INTERVAL_SECONDS = 1.0
-_SNAPSHOT_TTL_SECONDS = 1.0
+_SNAPSHOT_TTL_SECONDS = 3.0
 _TaskCacheKey = tuple[object, object, str]
 _Value = TypeVar("_Value")
 # The builder owns a shared Future: even cancellation/termination must release
@@ -167,12 +176,54 @@ def _backfill_task_records(repository: AgentRunRepository, principal: AgentPrinc
         pass
 
 
+def _matches_current_task_run(task: Any, run: Any, viewer: AgentPrincipal | None) -> bool:
+    if run is None:
+        return False
+    context = task_context_of(run)
+    try:
+        attempt = max(1, int(context.get("attempt") or 1))
+    except (TypeError, ValueError):
+        return False
+    return (
+        run.run_id,
+        run.user_id,
+        tenant_id_of_run(run),
+        str(context.get("task_id") or run.run_id),
+        attempt,
+    ) == (task.active_run_id, task.user_id, task.tenant_id, task.task_id, task.attempt) and (
+        viewer is None or run_owned_by(run, viewer)
+    )
+
+
+def _project_legacy_task_dimensions(
+    task: Any, read_run: Callable[[str], Any], viewer: AgentPrincipal | None
+) -> Any:
+    snapshot = task.metadata.get("state_dimensions")
+    if isinstance(snapshot, dict) and all(
+        isinstance(snapshot.get(key), str) and snapshot[key] for key in STATE_DIMENSION_FIELDS
+    ):
+        return task
+    # Old rows remain unchanged in storage. Only their exact current run can
+    # supply phase facts; historical attention is never approval evidence.
+    run = read_run(task.active_run_id) if task.active_run_id else None
+    matched = _matches_current_task_run(task, run, viewer)
+    return replace(
+        task,
+        metadata={
+            **task.metadata,
+            "state_dimensions": run_state_dimensions(run) if matched else {},
+            "input_required": run_requires_input(run) if matched else False,
+        },
+    )
+
+
 def _task_envelope(
     orchestrator: AgentOrchestrator,
     task: Any,
     *,
     include_runs: bool = True,
     executions: dict[str, Any] | None = None,
+    execution_repository: TaskExecutionRepository | None = None,
     viewer: AgentPrincipal | None = None,
 ) -> dict[str, Any]:
     if include_runs:
@@ -182,19 +233,22 @@ def _task_envelope(
             if tenant_id_of_run(run) == task.tenant_id
         ]
         active = next((run for run in runs if run.run_id == task.active_run_id), None)
-        active = active or (runs[-1] if runs else None)
+        if active is None and task.active_run_id:
+            # Older saved task keys may predate the history index. Resolve only
+            # the linked ID; the same identity / attempt / viewer guard follows.
+            active = orchestrator.get_run(task.active_run_id)
     else:
         active = orchestrator.get_run(task.active_run_id) if task.active_run_id else None
-        if (
-            active is None
-            or active.user_id != task.user_id
-            or tenant_id_of_run(active) != task.tenant_id
-        ):
-            active = None
         runs = []
+    if not _matches_current_task_run(task, active, viewer):
+        active = None
+    task = _project_legacy_task_dimensions(task, lambda _: active, viewer)
     if executions is None:
-        executions = get_task_execution_repository().list_for_run_ids(
-            [run.run_id for run in runs] or ([active.run_id] if active is not None else [])
+        run_ids = [run.run_id for run in runs]
+        if active is not None and active.run_id not in run_ids:
+            run_ids.append(active.run_id)
+        executions = (execution_repository or get_task_execution_repository()).list_for_run_ids(
+            run_ids
         )
     execution = None
     if active is not None:
@@ -218,6 +272,8 @@ def _task_envelope(
     payload["active_run"] = (
         public_run_dict(active, read_run=orchestrator.get_run) if active is not None else None
     )
+    if include_runs and active is not None:
+        payload["active_run"] = _with_related_artifacts(orchestrator, active, payload["active_run"])
     payload["capabilities"] = task_capabilities(active) if active is not None else {}
     command = orchestrator.latest_task_control(active.run_id) if active is not None else None
     payload["control_command"] = command.to_dict() if command is not None else None
@@ -225,12 +281,94 @@ def _task_envelope(
     return cast("dict[str, Any]", payload)
 
 
-def _execution_map(tasks: list[Any]) -> dict[str, Any]:
+def _with_related_artifacts(
+    orchestrator: AgentOrchestrator, run: Any, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge parent and authorized child outputs with authoritative producer identity."""
+    artifacts: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def append_from(producer_run_id: str, values: Any) -> None:
+        if not isinstance(values, list):
+            return
+        for raw in values:
+            if not isinstance(raw, dict):
+                continue
+            artifact = dict(raw)
+            artifact["run_id"] = producer_run_id
+            artifact_id = str(artifact.get("artifact_id") or "")
+            uri = str(artifact.get("uri") or "")
+            identity = artifact_id or uri
+            if not identity:
+                continue
+            key = (producer_run_id, identity)
+            if key in seen:
+                continue
+            seen.add(key)
+            artifacts.append(artifact)
+
+    append_from(str(run.run_id), payload.get("artifacts"))
+    calls = (getattr(run, "metadata", {}) or {}).get("xiaox_runtime") or {}
+    calls = calls.get("calls") if isinstance(calls, dict) else {}
+    if isinstance(calls, dict):
+        for call in calls.values():
+            child_id = str(call.get("child_run_id") or "") if isinstance(call, dict) else ""
+            if not child_id:
+                continue
+            child = orchestrator.get_run(child_id)
+            if (
+                child is None
+                or child.user_id != run.user_id
+                or tenant_id_of_run(child) != tenant_id_of_run(run)
+            ):
+                continue
+            append_from(str(child.run_id), public_run_dict(child).get("artifacts"))
+    if artifacts:
+        payload["artifacts"] = artifacts
+    return payload
+
+
+def _execution_map(
+    tasks: list[Any], *, queue: TaskExecutionRepository | None = None
+) -> dict[str, Any]:
     run_ids = [str(task.active_run_id or "") for task in tasks if task.active_run_id]
-    return get_task_execution_repository().list_for_run_ids(run_ids)
+    return (queue or get_task_execution_repository()).list_for_run_ids(run_ids)
 
 
-def _task_stream_envelope(task: Any, executions: dict[str, Any]) -> dict[str, Any]:
+def _read_task_envelope(
+    repository: AgentRunRepository,
+    task_id: str,
+    principal: AgentPrincipal,
+    *,
+    include_runs: bool = True,
+) -> dict[str, Any] | JSONResponse:
+    with task_state_snapshot(repository, get_task_execution_repository()) as (runs, queue):
+        orchestrator = AgentOrchestrator(repository=runs)
+        task = orchestrator.get_task(
+            user_id=principal.user_id, task_id=task_id, tenant_id=principal.tenant_id
+        )
+        if task is None or not task_scope_matches(orchestrator, task, principal):
+            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+        return success(
+            _task_envelope(
+                orchestrator,
+                task,
+                include_runs=include_runs,
+                execution_repository=queue,
+                viewer=principal,
+            )
+        )
+
+
+def _task_stream_envelope(
+    task: Any,
+    executions: dict[str, Any],
+    *,
+    read_run: Callable[[str], Any] | None = None,
+    viewer: AgentPrincipal | None = None,
+) -> dict[str, Any]:
+    if read_run is not None:
+        task = _project_legacy_task_dimensions(task, read_run, viewer)
     execution = executions.get(str(task.active_run_id or ""))
     payload = project_execution_failure(task, execution).to_dict()
     payload.update(
@@ -245,8 +383,10 @@ def _task_stream_envelope(task: Any, executions: dict[str, Any]) -> dict[str, An
     return cast("dict[str, Any]", payload)
 
 
-def _task_progress_overview(tasks: list[Any]) -> dict[str, int]:
-    executions = _execution_map(tasks)
+def _task_progress_overview(
+    tasks: list[Any], *, queue: TaskExecutionRepository | None = None
+) -> dict[str, int]:
+    executions = _execution_map(tasks, queue=queue)
     snapshots = [_task_stream_envelope(task, executions) for task in tasks]
     percents: list[int] = []
     for item in snapshots:
@@ -278,28 +418,29 @@ def list_agent_tasks(
 ) -> dict[str, Any] | JSONResponse:
     try:
         repository = get_agent_run_repository()
-        orchestrator = AgentOrchestrator(repository=repository)
         _backfill_task_records(repository, principal)
-        tasks = scoped_tasks(
-            orchestrator,
-            principal=principal,
-            limit=limit,
-            include_archived=include_archived,
-        )
-        executions = _execution_map(tasks)
-        return success(
-            [
-                _task_envelope(
-                    orchestrator,
-                    task,
-                    include_runs=False,
-                    executions=executions,
-                    viewer=principal,
-                )
-                for task in tasks
-            ],
-            count=len(tasks),
-        )
+        with task_state_snapshot(repository, get_task_execution_repository()) as (runs, queue):
+            orchestrator = AgentOrchestrator(repository=runs)
+            tasks = scoped_tasks(
+                orchestrator,
+                principal=principal,
+                limit=limit,
+                include_archived=include_archived,
+            )
+            executions = _execution_map(tasks, queue=queue)
+            return success(
+                [
+                    _task_envelope(
+                        orchestrator,
+                        task,
+                        include_runs=False,
+                        executions=executions,
+                        viewer=principal,
+                    )
+                    for task in tasks
+                ],
+                count=len(tasks),
+            )
     except RECOVERABLE_ERRORS:
         return internal_error_response("list agent tasks")
 
@@ -342,12 +483,17 @@ def get_agent_task_runtime(
                 == str((principal.mod_authorization or {}).get("mod_id") or "")
             ):
                 active_count += 1
-        tasks = scoped_tasks(
-            AgentOrchestrator(),
-            principal=principal,
-            limit=200,
-            include_archived=False,
-        )
+        with task_state_snapshot(get_agent_run_repository(), get_task_execution_repository()) as (
+            runs,
+            queue,
+        ):
+            tasks = scoped_tasks(
+                AgentOrchestrator(repository=runs),
+                principal=principal,
+                limit=200,
+                include_archived=False,
+            )
+            progress = _task_progress_overview(tasks, queue=queue)
         executor = {}
         if principal.is_admin:
             import socket
@@ -366,7 +512,7 @@ def get_agent_task_runtime(
                 "running": bool(snapshot["running"]),
                 "max_workers": int(cast(Any, snapshot["max_workers"])),
                 "active_count": active_count,
-                "progress": _task_progress_overview(tasks),
+                "progress": progress,
                 **executor,
             }
         )
@@ -466,21 +612,30 @@ async def stream_agent_tasks(
     authorize: StreamAuthorizer = Depends(require_stream_authorizer),
 ) -> StreamingResponse:
     repository = get_agent_run_repository()
-    orchestrator = AgentOrchestrator(repository=repository)
 
-    def encode_snapshot() -> str:
-        tasks = scoped_tasks(
-            orchestrator,
-            principal=principal,
-            limit=200,
-            include_archived=False,
-        )
-        executions = _execution_map(tasks)
-        snapshot = [_task_stream_envelope(task, executions) for task in tasks]
-        return json.dumps(json_safe(snapshot), ensure_ascii=False, sort_keys=True)
+    def encode_snapshot(storage: object) -> str:
+        with task_state_snapshot(
+            repository, get_task_execution_repository(), expected_storage=storage
+        ) as (runs, queue):
+            orchestrator = AgentOrchestrator(repository=runs)
+            tasks = scoped_tasks(
+                orchestrator,
+                principal=principal,
+                limit=200,
+                include_archived=False,
+            )
+            executions = _execution_map(tasks, queue=queue)
+            snapshot = [
+                _task_stream_envelope(
+                    task, executions, read_run=orchestrator.get_run, viewer=principal
+                )
+                for task in tasks
+            ]
+            return json.dumps(json_safe(snapshot), ensure_ascii=False, sort_keys=True)
 
     def cached_snapshot() -> str:
-        return _cached_task_snapshot(_task_view_key(repository, principal), encode_snapshot)
+        key = _task_view_key(repository, principal)
+        return _cached_task_snapshot(key, lambda: encode_snapshot(key[1]))
 
     async def event_stream():
         previous = ""
@@ -524,21 +679,13 @@ def get_agent_task(
         if task is None or not task_scope_matches(orchestrator, task, principal):
             return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
         active = orchestrator.get_run(str(task.active_run_id or ""))
-        if active is not None:
+        if active is not None and _matches_current_task_run(task, active, principal):
             from app.application.agent_orchestrator.cross_module_chain import (
                 project_rejected_approval,
             )
 
             project_rejected_approval(active)
-            task = (
-                orchestrator.get_task(
-                    user_id=principal.user_id,
-                    task_id=task_id,
-                    tenant_id=principal.tenant_id,
-                )
-                or task
-            )
-        return success(_task_envelope(orchestrator, task, viewer=principal))
+        return _read_task_envelope(get_agent_run_repository(), task_id, principal)
     except RECOVERABLE_ERRORS:
         return internal_error_response("get agent task")
 
@@ -562,9 +709,89 @@ def mark_agent_task_read(
             task.attention_state = ""
             task.metadata = {**dict(task.metadata or {}), "read_at": utc_now_iso()}
             task = orchestrator.save_task(task)
-        return success(_task_envelope(orchestrator, task, include_runs=False, viewer=principal))
+        return _read_task_envelope(
+            get_agent_run_repository(), task_id, principal, include_runs=False
+        )
     except RECOVERABLE_ERRORS:
         return internal_error_response("mark agent task read")
+
+
+class DeliveryDecisionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["accept", "reject"]
+    request_id: str = Field(min_length=1, max_length=160)
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    notes: str = Field(default="", max_length=4000)
+
+
+def _task_delivery(
+    task_id: str, principal: AgentPrincipal, body: DeliveryDecisionBody | None = None
+):
+    from app.application.ai_chat.queued_chat_delivery import decide_delivery, delivery_acceptance
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    try:
+        orchestrator = AgentOrchestrator()
+        task = orchestrator.get_task(
+            user_id=principal.user_id, task_id=task_id, tenant_id=principal.tenant_id
+        )
+        if task is None or not task_scope_matches(orchestrator, task, principal):
+            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+        run = orchestrator.get_run(str(task.active_run_id or ""))
+        if run is None or not _matches_current_task_run(task, run, principal):
+            return JSONResponse(
+                {"success": False, "code": "delivery_changed", "message": "任务成果版本已变化"},
+                status_code=409,
+            )
+        repository = get_agent_run_repository()
+        data = (
+            delivery_acceptance(repository, run)
+            if body is None
+            else decide_delivery(
+                repository,
+                run,
+                context=authenticated_runtime_context({}, principal),
+                **body.model_dump(),
+            )
+        )
+        return success(data)
+    except XiaoxBindingError as exc:
+        message = {
+            "owner_changed": "原任务权限已失效",
+            "delivery_changed": "任务成果版本已变化，请重新核对",
+            "delivery_not_ready": "原任务尚未完成独立验收",
+            "delivery_decision_invalid": "签收参数无效；拒收须填写具体问题",
+            "delivery_decided": "此交付版本已有签收决定",
+            "request_conflict": "同一签收请求已绑定不同内容",
+        }.get(exc.code, "原任务交付状态需要重新核对")
+        return JSONResponse(
+            {"success": False, "code": exc.code, "message": message},
+            status_code=403 if exc.code == "owner_changed" else 409,
+        )
+    except AgentModAuthorizationError:
+        return JSONResponse(
+            {"success": False, "code": "owner_changed", "message": "原任务权限已失效"},
+            status_code=403,
+        )
+    except RECOVERABLE_ERRORS:
+        return internal_error_response("agent task delivery")
+
+
+@router.get("/api/agent/tasks/{task_id}/delivery", response_model=None)
+def get_agent_task_delivery(
+    task_id: str, principal: AgentPrincipal = Depends(require_agent_principal)
+):
+    return _task_delivery(task_id, principal)
+
+
+@router.post("/api/agent/tasks/{task_id}/delivery", response_model=None)
+def decide_agent_task_delivery(
+    task_id: str,
+    body: DeliveryDecisionBody,
+    principal: AgentPrincipal = Depends(require_agent_principal),
+):
+    return _task_delivery(task_id, principal, body)
 
 
 @router.post("/api/agent/tasks/{task_id}/archive", response_model=None)

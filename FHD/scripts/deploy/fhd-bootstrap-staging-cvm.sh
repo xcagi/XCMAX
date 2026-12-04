@@ -150,7 +150,7 @@ fi
 python3 "$TMP/scripts/deploy/lib/mod_tree_guard.py" apply \
   --source "$TMP/mods" --target "$DEPLOY_ROOT/mods" --state "$TMP/mods-state" \
   --previous-archive "$DEPLOY_ROOT/.deploy-last.tar.gz" --deploy-root "$DEPLOY_ROOT"
-for item in .build-identity.json app XCAGI alembic alembic.ini config xcagi_common resources packages templates requirements-langgraph-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common resources packages templates requirements-langgraph-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
   if [[ -e "$TMP/$item" ]]; then
     rsync -a --delete "$TMP/$item" "$DEPLOY_ROOT/"
   fi
@@ -307,6 +307,13 @@ with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as s
 os.replace(stream.name, target)
 PY
 chmod 644 "$STAGING_DIR/$ARTIFACT" "$STAGING_DIR/fhd-manifest.json"
+# Retire only this deployment's previously managed learning cron after commit.
+# Failure here must not retry or roll back an already verified release.
+if ! FHD_INSTALL_VIA_SSH=0 FHD_DEPLOY_ROOT="$DEPLOY_ROOT" \
+    FHD_ONLINE_UPDATE_SCRIPT="$DEPLOY_ROOT/scripts/deploy/online_update_daemon.py" \
+    bash "$DEPLOY_ROOT/scripts/deploy/fhd-install-online-update-cron.sh"; then
+  echo "[warn] 旧学习 cron 清理失败；staging 已成功，需重试退役维护命令" >&2
+fi
 echo "[ok] staging bootstrap complete"
 echo "     env=$ENV_FILE"
 echo "     root=$DEPLOY_ROOT"

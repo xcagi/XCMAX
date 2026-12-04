@@ -514,6 +514,9 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
             }
         else:
             item = message(index)
+            schema = ((body.get("text") or {}).get("format") or {}).get("schema")
+            if isinstance(schema, dict):
+                item["content"][0]["text"] = json.dumps({"nonce": probe.nonce, "completed": True})
         return StreamingResponse(
             iter(_events(index, item, body["model"])),
             media_type="text/event-stream",
@@ -553,3 +556,68 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
     assert all(body["max_output_tokens"] == min(maximum, 2048) for body in calls)
     assert probe.recovery["first_process_id"] != probe.recovery["second_process_id"]
     assert not settings.qualification_file.exists()
+
+
+def test_failed_cold_vision_keeps_same_route_available_for_text(tmp_path, monkeypatch):
+    from app.application.agent_runtime.configuration import RuntimeSetupError, _qualified_settings
+    from tests.fixtures.xiaox_http_runtime import _observe_capability_probe
+
+    settings = RuntimeSettings(
+        route=route(base_url="http://127.0.0.1:19112/v1"),
+        runtime_root=tmp_path,
+        qualification_file=tmp_path / "qualification.json",
+    )
+    original_probe = qualification._probe_vision
+    probes = []
+
+    async def base(*_args):
+        probes.append("base")
+
+    async def failed_vision(*_args):
+        probes.append("vision")
+        raise qualification._QualificationError("runtime_vision_evidence_missing")
+
+    monkeypatch.setattr(qualification, "verify_installation", lambda: None)
+    monkeypatch.setattr(qualification, "_run_probe", base)
+    monkeypatch.setattr(qualification, "_probe_vision", failed_vision)
+    monkeypatch.setattr(
+        qualification, "_checks", lambda *_args: dict.fromkeys(QUALIFICATION_CHECKS, "PASS")
+    )
+
+    with pytest.raises(RuntimeSetupError) as failure:
+        _qualified_settings(settings, owner_scope="fixture", evidence={"vision": True})
+    assert failure.value.code == "runtime_vision_evidence_missing"
+    qualified, fresh = _qualified_settings(settings, owner_scope="fixture", evidence={})
+    assert qualified.require_qualified() == settings.route and not fresh
+    with pytest.raises(RuntimeSetupError) as failure:
+        _qualified_settings(settings, owner_scope="fixture", evidence={"vision": True})
+    assert failure.value.code == "runtime_vision_evidence_missing"
+    assert qualified.qualification_capabilities()["vision"] == "UNKNOWN"
+    assert probes == ["base", "vision"]
+
+    certificate = settings.qualification_file
+    original = certificate.read_bytes()
+    assert json.loads(certificate.with_name("setup-attempt.json").read_text())["state"] == "passed"
+    vision_certificate = settings.vision_qualification_file()
+    assert (
+        json.loads(vision_certificate.with_name("setup-attempt.json").read_text())["state"]
+        == "failed"
+    )
+    assert not vision_certificate.exists()
+    provider = tmp_path / "vision-provider"
+    provider.mkdir()
+    with monkeypatch.context() as fixture:
+        fixture.setattr(qualification, "_probe_vision", original_probe)
+        observed = _observe_capability_probe(settings.route, provider, None, None, True)
+
+    async def successful_vision(_app, _token, _route, probe):
+        probes.append("vision")
+        probe.models.append(observed)
+
+    monkeypatch.setattr(qualification, "_probe_vision", successful_vision)
+    _, fresh = _qualified_settings(
+        settings, owner_scope="fixture", evidence={"vision": True}, retry=True
+    )
+    assert fresh and certificate.read_bytes() == original
+    settings.require_vision()
+    assert probes == ["base", "vision", "vision"]

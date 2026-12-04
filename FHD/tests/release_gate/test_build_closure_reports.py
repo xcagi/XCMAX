@@ -573,6 +573,52 @@ def test_stability_workflow_executes_original_run_identity_guard(tmp_path, mutat
         assert any("--required-days 90" in row.get("run", "") for row in closure["steps"])
 
 
+def test_scheduled_stability_discovery_preserves_blockers_without_originals(tmp_path):
+    repo = Path(__file__).resolve().parents[3]
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    gh = commands / "gh"
+    gh.write_text(f'#!{sys.executable}\nprint(\'{{"total_count": 0, "artifacts": []}}\')\n')
+    gh.chmod(0o700)
+    for relative in (
+        "FHD/.github/workflows/closure-evidence-report.yml",
+        ".github/workflows/fhd-closure-evidence-report.yml",
+    ):
+        workflow = yaml.safe_load((repo / relative).read_text())
+        triggers = workflow.get("on", workflow.get(True))
+        assert triggers["schedule"]
+        assert workflow["permissions"] == {"actions": "read", "contents": "read"}
+        job = workflow["jobs"]["agent-stability"]
+        assert "github.event_name == 'schedule'" in job["if"]
+        assert "github.ref_protected" in job["if"]
+        step = next(row for row in job["steps"] if row.get("id") == "discovery")
+        result = subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=repo / "FHD",
+            env={
+                **os.environ,
+                "PATH": os.pathsep.join(
+                    [str(commands), str(Path(sys.executable).parent), os.environ["PATH"]]
+                ),
+                "RELEASE_SHA": "a" * 40,
+                "SOURCE_RUN_ID": "",
+                "GITHUB_REPOSITORY": "xcagi/XCMAX",
+                "GITHUB_OUTPUT": str(tmp_path / "output"),
+                "RUNNER_TEMP": str(tmp_path),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0
+        report = json.loads((tmp_path / "agent-stability-report.json").read_text())
+        assert report["status"] == "BLOCKED"
+        assert set(report["checks"].values()) == {"BLOCKED"}
+        assert len(report["checks"]) == 10
+        assert "no independently signed original bundle" in report["blockers"]["K01"]
+        assert not (tmp_path / "output").exists()
+
+
 def test_desktop_workflow_routes_and_aggregates_all_three_native_architectures(tmp_path):
     fhd = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((fhd / ".github/workflows/desktop-soak.yml").read_text())

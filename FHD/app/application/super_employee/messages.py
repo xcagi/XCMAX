@@ -287,7 +287,6 @@ class MessageSynchronizer:
                 continue
             text = str(item.get("body") or "")
             body = self._ports.direct_reply(text)
-            failure = None  # History rebuild is static; never start another CLI call.
             if not body:
                 continue
             rows.append(
@@ -297,11 +296,8 @@ class MessageSynchronizer:
                     body=body,
                     created_at=_utc_now(),
                     request_id=request_id,
-                    status="failed" if failure else "completed",
-                    extra={
-                        "kind": self._p.direct_kind,
-                        **({"cli_execution": failure.receipt} if failure else {}),
-                    },
+                    status="completed",
+                    extra={"kind": self._p.direct_kind},
                 )
             )
             request_ids_with_reply.add(request_id)

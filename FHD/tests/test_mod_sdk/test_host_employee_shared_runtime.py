@@ -26,7 +26,7 @@ OFFICERS = [
 
 
 def load_officer(pack):
-    path = ROOT / "mods" / "_employees" / pack / "backend" / "employees"
+    path = ROOT / "mods_admin" / "_employees" / pack / "backend" / "employees"
     source = path / (pack.replace("-", "_") + ".py")
     spec = importlib.util.spec_from_file_location("runtime_test_" + pack, source)
     module = importlib.util.module_from_spec(spec)
@@ -39,7 +39,7 @@ def load_officer(pack):
 async def test_bundled_handlers_keep_identity_and_results(pack, handler, monkeypatch):
     module = load_officer(pack)
     runtime = module._runtime
-    assert runtime._manifest_path() == ROOT / "mods" / "_employees" / pack / "manifest.json"
+    assert runtime._manifest_path() == ROOT / "mods_admin" / "_employees" / pack / "manifest.json"
     assert runtime.employee_id == module.EMPLOYEE_ID == pack
     assert runtime.system_prompt == module.SYSTEM_PROMPT
     assert runtime.label == module.EMPLOYEE_LABEL

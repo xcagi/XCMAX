@@ -364,53 +364,35 @@ def test_explicit_parent_run_is_reused_and_credentials_are_not_persisted(handoff
 
 
 def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
-    from app.application.employee_runtime.executor import execute_employee_task_local
+    from app.application.employee_runtime.task_continuity import (
+        ledger_path,
+        load_employee_task_ledger,
+    )
 
-    first = execute_employee_task_local(
-        "employee-a",
-        "交给员工乙",
-        {
-            "continuity_action": "handoff",
-            "tenant_id": "999",
-            "user_id": "999",
-            "_actor_authorization": {"proof": "forged"},
-            "task_id": handoff_env.context["task_id"],
-            "target_employee": "employee-b",
-            "permissions": ["business_db.read"],
-            "delegated_tool": "business_db",
-            "delegated_action": "read",
-            "delegated_params": {"entity": "customers", "keyword": "交接客户甲"},
+    # Seed the historical grant before either canonical call. The retired JSON
+    # handoff controller no longer writes permissions or chooses the next parent.
+    historical = load_employee_task_ledger(handoff_env.workspace)
+    task = historical["tasks"][handoff_env.context["task_id"]]
+    task["authorized_employees"].append("employee-b")
+    task["grants"]["employee-b"] = ["business_db.read"]
+    ledger_path(handoff_env.workspace).write_text(json.dumps(historical))
+    original = ledger_path(handoff_env.workspace).read_bytes()
+    first_receipt = _commit(handoff_env)
+    assert first_receipt["success"], first_receipt
+    receipt = _commit(
+        handoff_env,
+        body={**handoff_env.body, "target": "employee-c", "idempotency_key": "second-hop"},
+        context={
+            **handoff_env.context,
+            "employee_id": "employee-b",
+            "run_id": first_receipt["child_run_id"],
         },
-        user_id=11,
-        workspace_root=str(handoff_env.workspace),
-        runtime_context=handoff_env.context,
     )
-    assert "handoff" in first, first
-    first_receipt = first["handoff"]["result_payload"]
-    assert first_receipt.get("success"), json.dumps(first["handoff"], ensure_ascii=False)
-    second = execute_employee_task_local(
-        "employee-b",
-        "继续交接",
-        {
-            "continuity_action": "handoff",
-            "tenant_id": "11",
-            "user_id": "11",
-            "task_id": handoff_env.context["task_id"],
-            "target_employee": "employee-c",
-            "permissions": ["business_db.read"],
-            "delegated_tool": "business_db",
-            "delegated_action": "read",
-            "delegated_params": {"entity": "customers", "keyword": "交接客户甲"},
-        },
-        user_id=11,
-        workspace_root=str(handoff_env.workspace),
-        runtime_context={**handoff_env.context, "employee_id": "employee-b"},
-    )
-    receipt = second["handoff"]["result_payload"]
-    assert receipt["success"], second
+    assert receipt["success"], receipt
     assert receipt["parent_run_id"] == first_receipt["child_run_id"]
     child = handoff_env.repository().get(receipt["child_run_id"])
     assert child.metadata["runtime_context"]["root_run_id"] == first_receipt["parent_run_id"]
+    assert ledger_path(handoff_env.workspace).read_bytes() == original
 
 
 def test_known_failed_child_remains_failed_without_another_dispatch(handoff_env, monkeypatch):
@@ -516,11 +498,14 @@ def test_handoff_readback_cannot_clear_an_unknown_parent_snapshot(handoff_env, s
 
 
 @pytest.mark.parametrize("outcome", ["running", "waiting_approval", "unknown"])
-def test_continuity_preserves_original_handoff_receipt_and_waiting_state(
+def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state(
     handoff_env, monkeypatch, outcome
 ):
-    from app.application.employee_runtime.executor import execute_employee_task_local
-    from app.application.employee_runtime.task_continuity import load_employee_task_ledger
+    from app.application.employee_runtime.task_continuity import (
+        TaskContinuityRuntime,
+        ledger_path,
+        load_employee_task_ledger,
+    )
 
     receipt = {
         "success": False,
@@ -537,13 +522,20 @@ def test_continuity_preserves_original_handoff_receipt_and_waiting_state(
     }
     monkeypatch.setattr(
         "app.application.employee_runtime.handoff_commit.commit_registered_handoff",
-        lambda *_args, **_kwargs: copy.deepcopy(receipt),
+        lambda *_args, **_kwargs: pytest.fail("legacy request dispatched another handoff"),
     )
-    result = execute_employee_task_local(
+    path = ledger_path(handoff_env.workspace)
+    ledger = load_employee_task_ledger(handoff_env.workspace)
+    ledger["handoffs"]["original-handoff"] = {"result_payload": receipt, "status": outcome}
+    path.write_text(json.dumps(ledger))
+    original = path.read_bytes()
+    result = TaskContinuityRuntime(
+        path, workspace=handoff_env.workspace, runtime_context=handoff_env.context
+    ).dispatch(
         "employee-a",
         "交给员工乙",
         {
-            "continuity_action": "handoff",
+            "op": "handoff",
             "task_id": handoff_env.context["task_id"],
             "target_employee": "employee-b",
             "permissions": handoff_env.body["permissions"],
@@ -552,26 +544,24 @@ def test_continuity_preserves_original_handoff_receipt_and_waiting_state(
             "delegated_params": handoff_env.body["delegated_params"],
         },
         user_id=11,
-        workspace_root=str(handoff_env.workspace),
-        runtime_context=handoff_env.context,
     )
-    ledger = load_employee_task_ledger(handoff_env.workspace)
-    handoff = ledger["handoffs"][result["handoff"]["handoff_id"]]
-    assert handoff["result_payload"] == {
-        **receipt,
-        "ok": False,
-        **({"outcome_unknown": True} if outcome == "unknown" else {}),
+    assert result["error_code"] == "legacy_continuity_reconciliation_required"
+    assert path.read_bytes() == original
+    assert load_employee_task_ledger(handoff_env.workspace)["handoffs"]["original-handoff"] == {
+        "result_payload": receipt,
+        "status": outcome,
     }
-    assert handoff["status"] == outcome
-    assert result["task"]["status"] == ("recovering" if outcome == "unknown" else outcome)
     assert result["business_success"] is False
     assert not ledger["side_effects"]
 
 
 @pytest.mark.parametrize("unknown", [{"outcome": "unknown"}, {"reconciliation_required": True}])
-def test_generic_handoff_step_preserves_unknown_and_cannot_retry(handoff_env, monkeypatch, unknown):
-    from app.application.employee_runtime.executor import execute_employee_task_local
-    from app.application.employee_runtime.task_continuity import load_employee_task_ledger
+def test_legacy_handoff_step_preserves_unknown_and_cannot_retry(handoff_env, monkeypatch, unknown):
+    from app.application.employee_runtime.task_continuity import (
+        TaskContinuityRuntime,
+        ledger_path,
+        load_employee_task_ledger,
+    )
 
     calls = []
 
@@ -588,28 +578,31 @@ def test_generic_handoff_step_preserves_unknown_and_cannot_retry(handoff_env, mo
         "app.application.employee_runtime.handoff_commit.commit_registered_handoff", unknown_handoff
     )
 
-    def dispatch(action, **payload):
-        return execute_employee_task_local(
+    path = ledger_path(handoff_env.workspace)
+    ledger = load_employee_task_ledger(handoff_env.workspace)
+    task_id = handoff_env.context["task_id"]
+    step = ledger["tasks"][task_id]["steps"][0]
+    step.update(status="recovering", result_payload={"child_run_id": "original-child", **unknown})
+    ledger["tasks"][task_id]["status"] = "recovering"
+    path.write_text(json.dumps(ledger))
+    original = path.read_bytes()
+
+    def dispatch(action):
+        return TaskContinuityRuntime(
+            path, workspace=handoff_env.workspace, runtime_context=handoff_env.context
+        ).dispatch(
             "employee-a",
             "原交接",
-            {"continuity_action": action, **payload},
+            {"op": action, "task_id": task_id, "step_id": step["step_id"]},
             user_id=11,
-            workspace_root=str(handoff_env.workspace),
-            runtime_context=handoff_env.context,
         )
 
-    first = dispatch("start", steps=[{"tool": "handoff_commit", "params": {}}], execute_limit=1)
-    task_id = first["task_id"]
-    assert first["task"]["status"] == "recovering"
-    ledger = load_employee_task_ledger(handoff_env.workspace)
-    step = ledger["tasks"][task_id]["steps"][0]
-    assert step["status"] == "recovering"
-    assert step["result_payload"]["child_run_id"] == "original-child"
-    assert step["result_payload"]["outcome_unknown"] is True
-    retried = dispatch("retry_step", task_id=task_id, step_id=step["step_id"])
-    assert retried["error_code"] == "retry_not_failed"
-    dispatch("run_tools", task_id=task_id)
-    assert calls == [True]
+    for action in ("retry_step", "run_tools"):
+        result = dispatch(action)
+        assert result["error_code"] == "legacy_continuity_reconciliation_required"
+        assert result["requires_reconciliation"] is True
+        assert path.read_bytes() == original
+    assert calls == []
 
 
 def test_inflight_duplicate_never_dispatches_a_second_child(handoff_env, monkeypatch):
@@ -727,36 +720,19 @@ def test_sealed_actor_mod_scope_is_preserved_and_revocation_rechecked(
     assert len(fresh.list_task_runs(user_id="11", task_id=handoff_env.context["task_id"])) == 2
 
 
-_CRASH_HANDOFF = r"""
-import json, os, sys
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-from app.application.agent_orchestrator import tool_permission
-from app.application import customer_app_service
-from app.application.employee_runtime import handoff_commit
-
-factory = sessionmaker(bind=create_engine(sys.argv[1]), expire_on_commit=False)
-customer_app_service.get_customers_session = factory
-handoff_commit.get_agent_run_repository = lambda: SQLAlchemyAgentRunRepository(session_factory=factory)
-AgentToolExecutor.execute_with_deadline = lambda self, step, *, runtime_context, deadline_monotonic: self.execute(step, runtime_context=runtime_context)
-def crash(*args, **kwargs):
-    os._exit(91)
-if sys.argv[5] == "before_parent_receipt":
-    tool_permission.attach_child_result = crash
-else:
-    handoff_commit.finish_idempotent_replay = crash
-handoff_commit.commit_registered_handoff(json.loads(sys.argv[3]), sys.argv[2], json.loads(sys.argv[4]))
-raise AssertionError("handoff did not reach crash boundary")
-"""
-
-
 @pytest.mark.parametrize(
-    "phase,verified", [("before_parent_receipt", False), ("before_claim_receipt", True)]
+    "phase,damage",
+    [
+        ("before_parent_receipt", None),
+        ("before_claim_receipt", None),
+        ("before_parent_receipt", "missing_call"),
+        ("before_parent_receipt", "call_digest"),
+        ("before_parent_receipt", "invalid_schema"),
+        ("before_parent_receipt", "unbound_summary"),
+    ],
 )
 def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
-    handoff_env, monkeypatch, phase, verified
+    handoff_env, monkeypatch, phase, damage
 ):
     import json
     import os
@@ -765,6 +741,7 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
     from pathlib import Path
 
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+    from tests.fixtures.employee_execution_faults import HANDOFF_CRASH_PROGRAM
 
     env = {
         **os.environ,
@@ -776,7 +753,7 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
         [
             sys.executable,
             "-c",
-            _CRASH_HANDOFF,
+            HANDOFF_CRASH_PROGRAM,
             str(handoff_env.factory.kw["bind"].url),
             str(handoff_env.workspace),
             json.dumps(handoff_env.body),
@@ -795,16 +772,41 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
     assert len(before) == 2
     child = next(run for run in before if run.metadata.get("plan"))
     assert child.status == "completed", (child.error, crashed.stderr[-2500:])
+    assert child.metadata["subtask_contract"]["relation"] == "handoff"
+    if phase == "before_parent_receipt":
+        parent = fresh.get(child.metadata["runtime_context"]["parent_run_id"])
+        # The original SQL admission persists this link before the worker runs.
+        assert parent.metadata["child_results"][child.run_id]["status"] == "queued"
+    if damage:
+        from app.db.models.agent import AgentRunRecord
+
+        # Simulate damaged original storage, without using a whole-run save to
+        # bypass the production contract and receipt immutability checks.
+        with handoff_env.factory.begin() as db:
+            record = db.get(AgentRunRecord, child.run_id)
+            payload = json.loads(record.payload_json)
+            if damage == "missing_call":
+                payload["tool_calls"] = []
+            elif damage == "call_digest":
+                payload["tool_calls"][0]["metadata"]["verification_output_sha256"] = "0" * 64
+            elif damage == "invalid_schema":
+                payload["final_output"]["node_outputs"] = {}
+            else:
+                payload["final_output"]["node_outputs"]["handoff-work"]["data"] = [
+                    {"id": 99999, "unit_name": "unverified customer"}
+                ]
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("replayed an interrupted handoff")
 
     monkeypatch.setattr(AgentOrchestrator, "start_employee_handoff", forbidden)
+    monkeypatch.setattr(AgentToolExecutor, "execute", forbidden)
     drop_process_idempotency_memory()
     result = _commit(handoff_env)
-    assert result["success"] is verified, result
+    assert result["success"] is (damage is None), result
     assert result["child_run_id"] == child.run_id
-    if not verified:
+    if damage:
         assert result["outcome"] == "unknown" and result["reconciliation_required"] is True
     assert _commit(handoff_env) == result
     assert {

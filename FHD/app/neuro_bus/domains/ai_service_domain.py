@@ -9,7 +9,7 @@ from typing import Any
 
 from app.neuro_bus.domains.ai_service_domain_handlers import register_ai_service_domain_handlers
 from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
-from app.neuro_bus.events.events_base import EventPriority
+from app.neuro_bus.events.events_base import EventMetadata, EventPriority
 
 logger = logging.getLogger(__name__)
 
@@ -66,14 +66,30 @@ class AIServiceNeuroDomain(NeuroDomain):
         self,
         request_id: str,
         model: str,
-        latency_ms: float,
+        latency_ms: float | None,
         token_count: int,
+        *,
+        run_id: str = "",
+        user_id: str = "",
+        provider_id: str = "",
     ) -> bool:
+        import hashlib
+
+        identity = hashlib.sha256(f"{run_id}:{request_id}".encode()).hexdigest()
         return self.emit(
             "ai.completed",
             priority=EventPriority.NORMAL,
+            metadata=EventMetadata(
+                event_id="ai.completed:" + identity,
+                correlation_id=request_id,
+                dedup_key="ai.completed:" + identity,
+            ),
+            preserve_queue_identity=True,
             payload={
                 "request_id": request_id,
+                "run_id": run_id,
+                "user_id": user_id,
+                "provider_id": provider_id,
                 "model": model,
                 "latency_ms": latency_ms,
                 "token_count": token_count,

@@ -16,7 +16,11 @@ from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_goal_review import goal, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
-from tests.test_application.test_xiaox_tools import _invoke
+from tests.test_application.test_xiaox_tools import (
+    _invoke,
+    bind_official_customers,
+    official_customers_output,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 
 
@@ -33,7 +37,7 @@ def _failed_native_child(setup, monkeypatch):
                 "message": "source unavailable",
                 "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
             }
-        return {"success": True, "data": [{"unit_name": keyword}]}
+        return official_customers_output(setup.actor, keyword)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -164,7 +168,7 @@ def test_recursive_replacement_reuses_settled_prefix_and_original_parent(bridge_
                 "error_code": "business_rule",
                 "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
             }
-        return {"success": True, "data": [{"unit_name": keyword}]}
+        return official_customers_output(setup.actor, keyword)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -177,10 +181,13 @@ def test_recursive_replacement_reuses_settled_prefix_and_original_parent(bridge_
         setup.grant.mcp_token, "task_recovery_context", {"call_id": "original"}
     )
     assert context["recovery"]["base_version"] == 1
-    # This fixture's read result has a checked output contract, not independent
-    # business readback. It is retained without claiming stronger evidence.
-    assert frozen["metadata"]["verification"]["status"] == "not_required"
-    assert context["recovery"]["verified_results"] == []
+    # Official independent customers readback settles the retained prefix.
+    # This does not claim a business write effect on the parent goal.
+    assert frozen["metadata"]["verification"]["status"] == "verified"
+    assert frozen["metadata"]["verification"]["accepted"] is True
+    assert frozen["metadata"]["verification"]["code"] == "result_verified"
+    assert context["recovery"]["verified_results"]
+    assert all(row.get("node_id") == "lookup" for row in context["recovery"]["verified_results"])
     next_args = copy.deepcopy(args)
     next_args["attempt_id"] = "alternative-2"
     proposal = next_args["revision"]
@@ -233,14 +240,20 @@ def test_original_goal_review_still_decides_after_revised_graph_completes(
     independent.run.__dict__.update(copy.deepcopy(original.__dict__))
     independent.rows = rows
     independent.output = "已按原目标读取替代来源，等待独立目标验收。"
+    official_goals = original.metadata["runtime_goal_contract"]["obligations"]["goals"]
     independent.replies = [
         response(
             review(
-                goal(
-                    original.message,
-                    kind="read",
-                    status=goal_status,
-                    evidence_ids=[child.run_id] if goal_status == "satisfied" else [],
+                *(
+                    goal(
+                        item["source"],
+                        goal_id=item["goal_id"],
+                        source_id=item["source_id"],
+                        kind=item["kind"],
+                        status=goal_status,
+                        evidence_ids=[child.run_id] if goal_status == "satisfied" else [],
+                    )
+                    for item in official_goals
                 )
             )
         )
@@ -323,6 +336,7 @@ def _time_budget_bridge(
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "time-budget-usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     actor = trusted_actor(permissions=["customer.edit", "customer.view", "business_db.read"])
+    bind_official_customers(actor, monkeypatch, ("lookup", "refine", "finish", "later", "overlap"))
     ledger_actor = SimpleNamespace(
         user_id=actor.user_id,
         context=actor.context,
@@ -371,13 +385,13 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
 ):
     from datetime import datetime
 
-    from app.application.agent_orchestrator.budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-    )
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_runtime.verification_budget import (
+        record_runtime_time,
+        runtime_time_remaining,
     )
 
     clock = _controlled_runtime_clock(monkeypatch)
@@ -401,7 +415,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
                 "error_code": "business_rule",
                 "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
             }
-        return {"success": True, "data": [{"unit_name": keyword}]}
+        return official_customers_output(setup.actor, keyword)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -508,7 +522,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
 
 
 def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import (
         record_runtime_time,
         runtime_time_remaining,
     )
@@ -530,7 +544,7 @@ def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch,
     def dispatch(tool, action, params):
         dispatched.append(params["keyword"])
         clock[0] += 5.0
-        return {"success": True, "data": [{"unit_name": params["keyword"]}]}
+        return official_customers_output(setup.actor, params["keyword"])
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -563,7 +577,7 @@ def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch,
 def test_unstarted_approval_wait_does_not_consume_original_active_time(
     trusted_actor, monkeypatch, tmp_path
 ):
-    from app.application.agent_orchestrator.budget import runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import runtime_time_remaining
 
     clock = _controlled_runtime_clock(monkeypatch)
     setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)

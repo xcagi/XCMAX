@@ -119,7 +119,15 @@ def test_seeded_first_order_from_chat_runs_real_tools_and_persists_after_confirm
             },
         ],
     }
-    prompt = f"查询客户{customer}和商品{product}，创建数量为1的演示出货单；涉及写入先让我确认。"
+    read_goal = f"查询客户{customer}和商品{product}"
+    write_goal = "创建数量为1的演示出货单"
+    approval_goal = "涉及写入先让我确认"
+    prompt = f"{read_goal}，{write_goal}；{approval_goal}。"
+    state.inventory_requirements = [
+        {"source": read_goal, "kind": "read"},
+        {"source": write_goal, "kind": "write"},
+        {"source": approval_goal, "kind": "constraint"},
+    ]
 
     state.actions = [
         {
@@ -130,7 +138,19 @@ def test_seeded_first_order_from_chat_runs_real_tools_and_persists_after_confirm
         }
         for node in plan["nodes"]
     ]
-    state.review = lambda prompt: fixture_goal_review(prompt, kind="write")
+
+    def review_onboarding(prompt):
+        review = fixture_goal_review(prompt, kind="write")
+        reads, writes = [], []
+        for row in prompt["evidence"]:
+            if row["receipt"].get("verified") is True:
+                target = writes if row["tool_id"] == "shipment_records" else reads
+                target.append(row["evidence_id"])
+        for goal in review["goals"]:
+            goal["evidence_ids"] = reads if goal["kind"] == "read" else writes
+        return review
+
+    state.review = review_onboarding
     state.reply = "已核对客户和产品，并按原审批创建演示出货单。"
     chat = AIChatApplicationService()
     for method in ("_persist_chat_turn", "_persist_recallable_chat_turn"):

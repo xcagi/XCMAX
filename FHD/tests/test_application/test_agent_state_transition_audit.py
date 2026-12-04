@@ -58,8 +58,11 @@ def test_cancelled_state_fences_late_writer_and_failed_cas_adds_no_audit(reposit
     from app.application.agent_orchestrator.run_lifecycle import RunLifecycleMixin
 
     initial = repository.save(AgentRun(user_id="u", message="task", status="running"))
+    command = repository.request_task_control(initial.run_id, "cancel", requested_by="u")
     cancelled = copy.deepcopy(initial)
-    RunLifecycleMixin._mark_controlled(cancelled, "cancel", requested_by="u")
+    RunLifecycleMixin._mark_controlled(
+        cancelled, "cancel", requested_by="u", command_id=command.command_id
+    )
     cancelled.add_event("run.cancelled")
     assert repository.save_control_if_unchanged(cancelled, initial)
     late = copy.deepcopy(initial)
@@ -130,8 +133,11 @@ def test_cancel_after_rollback_accepts_same_candidate(tmp_path):
     repo = SQLAlchemyAgentRunRepository(session_factory=factory)
     try:
         previous = repo.save(AgentRun(user_id="u", message="cancel test", status="running"))
+        command = repo.request_task_control(previous.run_id, "cancel", requested_by="u")
         candidate = copy.deepcopy(previous)
-        RunLifecycleMixin._mark_controlled(candidate, "cancel", requested_by="u")
+        RunLifecycleMixin._mark_controlled(
+            candidate, "cancel", requested_by="u", command_id=command.command_id
+        )
         candidate.add_event("run.cancelled")
         with factory() as db:
             assert repo.save_if_unchanged_in_session(db, candidate, previous)

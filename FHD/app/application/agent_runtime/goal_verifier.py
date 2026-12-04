@@ -17,14 +17,46 @@ from typing import TYPE_CHECKING, Any, cast
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from app.application.agent_runtime.goal_admission import (
+    attribute_segment_review,
+    merge_review_segments,
+    restore_review_segments,
+    review_input_identity,
+    review_segment_payload,
+    review_segment_plan,
+    review_segment_progress,
+    validate_review_segment,
+)
+from app.application.agent_runtime.goal_verification_batches import (
+    verify_runtime_goal as verify_runtime_goal,
+)
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
 from app.application.agent_runtime.goal_verification_task import (
+    file_citation_catalogue as _file_citation_catalogue,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    goal_review_client as _goal_client,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    invoke_goal_inventory as invoke_goal_inventory,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    language_continuity_feedback,
     restore_review_repair,
     review_repair_checkpoint,
 )
+from app.application.agent_runtime.goal_verification_task import (
+    resolve_file_citations as _resolve_file_citations,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    verbatim_blocks as _verbatim_blocks,
+)
 from app.application.agent_runtime.instructions import GOAL_REVIEW_RULES as _RULES
+from app.application.agent_runtime.plan_delivery import (
+    verify_plan_capabilities as _verify_plan_capabilities,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     REPAIRABLE_GOAL_REVIEW_ERRORS,
@@ -41,8 +73,21 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_goal_review,
     validate_runtime_goal,
 )
-from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_state
-from app.domain.task_lifecycle.goal_review_models import language_continuity_feedback
+from app.domain.task_lifecycle.agent_runtime_results import (
+    hierarchy_incomplete_update,
+    hierarchy_review_payload,
+    hierarchy_review_state,
+    model_unsettled,
+    receipt_state,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    GoalReview,
+    readonly_goal_response_text,
+    review_obligations,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _review_result_manifest as _review_result_manifest,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
@@ -50,7 +95,13 @@ from app.domain.task_lifecycle.goal_review_models import (
     preserves_source_bindings as _preserves_source_bindings,
 )
 from app.domain.task_lifecycle.goal_review_models import (
+    review_evidence_view as _review_evidence_view,
+)
+from app.domain.task_lifecycle.goal_review_models import (
     review_judgments as _review_judgments,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    unique_goal_json as _unique_json_object,
 )
 
 if TYPE_CHECKING:
@@ -59,77 +110,6 @@ if TYPE_CHECKING:
 
 def _finish_report(report: dict[str, Any]) -> dict[str, Any]:
     return {**report, "report_digest": canonical_digest(report)}
-
-
-def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Send outcome facts once; keep full receipts for host-side verification."""
-    view = []
-    for row in rows:
-        receipt = row["receipt"]
-        verification = receipt.get("verification") or {}
-        calls = []
-        for call in receipt.get("tool_calls") or []:
-            item = {
-                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
-            }
-            if call.get("params") != row.get("params"):
-                item["params"] = call.get("params")
-            calls.append(item)
-        view.append(
-            {
-                "evidence_id": row["evidence_id"],
-                "tool_id": row["tool_id"],
-                "action": row["action"],
-                "params": row["params"],
-                "read_only": row["read_only"],
-                "state": row["state"],
-                "receipt": {
-                    key: receipt.get(key)
-                    for key in (
-                        "success",
-                        "verified",
-                        "status",
-                        "message",
-                        "pending_approval",
-                        "needs_user_input",
-                        "reconciliation_required",
-                    )
-                }
-                | {
-                    "verification": {
-                        "status": verification.get("status"),
-                        "accepted": verification.get("accepted"),
-                        "steps": [
-                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
-                            for step in verification.get("steps") or []
-                        ],
-                    },
-                    "tool_calls": calls,
-                    "artifacts": [
-                        {
-                            key: artifact.get(key)
-                            for key in (
-                                "artifact_id",
-                                "artifact_type",
-                                "name",
-                                "uri",
-                                "mime_type",
-                            )
-                        }
-                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
-                        for artifact in receipt.get("artifacts") or []
-                    ],
-                },
-            }
-        )
-    return view
-
-
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in goal review JSON")
-    return result
 
 
 def _review_json_text(value: str) -> str:
@@ -141,134 +121,7 @@ def _review_json_text(value: str) -> str:
     return text
 
 
-def _verbatim_blocks(text: str) -> list[str]:
-    lines = text.splitlines(keepends=True)
-    stride = max(1, math.ceil(len(lines) / 128))
-    blocks = []
-    for start in range(0, len(lines), stride):
-        block = "".join(lines[start : start + stride]).strip()
-        for offset in range(0, len(block), 4000):
-            if bounded := block[offset : offset + 4000].strip():
-                blocks.append(bounded)
-    return blocks
-
-
-def _file_citation_catalogue(
-    file_evidence: dict[str, dict[str, Any]],
-) -> tuple[
-    dict[str, dict[str, Any]],
-    dict[str, tuple[str, str]],
-]:
-    documents = {}
-    sources: dict[str, tuple[str, str]] = {}
-    for identity, source in file_evidence.items():
-        blocks = {}
-        for block in _verbatim_blocks(source["text"]):
-            block_id = f"s{len(sources) + 1}"
-            sources[block_id] = (identity, block)
-            blocks[block_id] = block
-        documents[identity] = {key: value for key, value in source.items() if key != "text"}
-        documents[identity]["blocks"] = blocks
-    return documents, sources
-
-
-def _resolve_file_citations(
-    review: dict[str, Any],
-    sources: dict[str, tuple[str, str]],
-    responses: dict[str, str],
-) -> None:
-    for goal in review["goals"]:
-        if "file_citations" in goal:
-            for cite in goal["file_citations"]:
-                identity, source = sources[cite.pop("source_block_id")]
-                cite.update(
-                    evidence_id=identity,
-                    source_excerpt=source,
-                    response_excerpt=responses[cite.pop("response_block_id")],
-                )
-
-
-def _verify_plan_capabilities(
-    binding: Any,
-    calls: list[dict[str, Any]],
-    *,
-    require_documented_params: bool = False,
-) -> tuple[list[dict[str, str]], str]:
-    from app.application.agent_orchestrator.param_references import (
-        host_reference_params,
-        unresolved_placeholders,
-        validate_plan_references,
-    )
-    from app.application.agent_orchestrator.tool_spec import validate_tool_call
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, validate_plan_graph
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-    from app.infrastructure.xiaox.tools import XiaoxToolBridge, action_schema_violation
-
-    if len(calls) > 64:
-        return [], "单次方案最多核对 64 项动作，请保留未核对项目"
-    nodes = [
-        WorkflowNode(
-            **{key: call[key] for key in ("node_id", "tool_id", "action", "params", "depends_on")}
-        )
-        for call in calls
-    ]
-    if error := validate_plan_graph(
-        PlanGraph(binding.run.run_id, binding.run.message, nodes=nodes)
-    ):
-        return [], error
-    proofs: list[dict[str, str]] = []
-    for node, call in zip(nodes, calls, strict=True):
-        identity = f"{node.tool_id}.{node.action}"
-        try:
-            params = XiaoxToolBridge.action_parameters(call)
-            spec = XiaoxToolBridge.authorized_action_spec(binding, call)
-        except XiaoxBindingError as exc:
-            return [], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。"
-        if (node.tool_id, node.action) != (spec.tool_id, spec.action):
-            return [], f"方案动作 {identity} 与真实契约标识不一致"
-        schema = spec.input_schema
-        properties = schema.get("properties")
-        if (
-            require_documented_params
-            and isinstance(properties, dict)
-            and schema.keys().isdisjoint(
-                {
-                    "additionalProperties",
-                    "patternProperties",
-                    "unevaluatedProperties",
-                    "allOf",
-                    "anyOf",
-                    "oneOf",
-                    "$ref",
-                }
-            )
-            and params.keys() - properties.keys()
-        ):
-            return [], f"方案动作 {identity} 包含契约中未登记的参数"
-        host_params, _ = host_reference_params(node.tool_id, node.action, params)
-        dependencies = set(node.depends_on)
-        if error := validate_plan_references(host_params, dependencies):
-            return [], f"方案动作 {identity}：{error}"
-        validation = validate_tool_call(
-            node.tool_id,
-            node.action,
-            params,
-            allow_references_from=dependencies,
-            resolved_spec=spec,
-        )
-        if not validation.ok:
-            return [], f"方案动作 {identity}：{validation.message}"
-        if not unresolved_placeholders(host_params) and (
-            violation := action_schema_violation(spec, params)
-        ):
-            return [], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}"
-        if call["approval_required"] != spec.approval_required:
-            return [], f"方案动作 {identity} 的审批说明与当前契约不符"
-        proofs.append({"call_digest": canonical_digest(call), "schema_digest": spec.schema_digest})
-    return proofs, ""
-
-
-def verify_runtime_goal(
+def _verify_runtime_goal_batch(
     binding: Any,
     config: Any,
     *,
@@ -278,9 +131,10 @@ def verify_runtime_goal(
     plan_delivery: PlanVerdict | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     replay_response: dict[str, Any] | None = None,
+    source_batch: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Tool-free review; one extra format request requires the original task's budget."""
-    from openai import APIError, APITimeoutError, DefaultHttpxClient, OpenAI
+    from openai import APIError, APITimeoutError
     from openai.types.responses import ResponseInputParam
 
     from app.application.agent_runtime.verification_budget import (
@@ -290,6 +144,7 @@ def verify_runtime_goal(
         phase_deadline,
     )
     from app.application.tool_execution_deadline import remaining_invocation_seconds
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
 
     validate_runtime_goal(binding.run)
     contract = copy.deepcopy(binding.run.metadata["runtime_goal_contract"])
@@ -297,6 +152,7 @@ def verify_runtime_goal(
     if contract["scope"].get("plan_delivery_version") == 1:
         output = plan_delivery.output if plan_delivery else ""
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
+    hierarchy = hierarchy_review_state(binding.run.metadata, rows)
     report: dict[str, Any] = {
         "protocol": GOAL_PROTOCOL,
         "verifier_version": VERIFIER_VERSION,
@@ -311,9 +167,17 @@ def verify_runtime_goal(
         "error_code": "goal_verification_unavailable",
         "attempts": [],
     }
-    input_identity = {
-        key: report[key] for key in ("goal_digest", "evidence_digest", "response_digest")
-    }
+    if hierarchy is not None:
+        report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+
+    try:
+        require_goal_inventory(binding.run)
+    except AgentRuntimeContractError as exc:
+        report.update(error_code=exc.code, feedback=str(exc))
+        return _finish_report(report)
+    input_identity = review_input_identity(report)
     if replay_response is not None and (
         replay_response.get("state") != "response_received"
         or replay_response.get("verifier_version") != VERIFIER_VERSION
@@ -328,7 +192,11 @@ def verify_runtime_goal(
         )
         return _finish_report(report)
     try:
-        repair_context = restore_review_repair(binding.run, replay_response, input_identity)
+        repair_context = (
+            restore_review_repair(binding.run, replay_response, input_identity)
+            if source_batch is None
+            else None
+        )
     except ValueError:
         report.update(
             error_code="goal_verification_evidence_changed",
@@ -378,6 +246,9 @@ def verify_runtime_goal(
             feedback="选优前冻结的原始义务无法核对，不能确认原任务完成。",
         )
         return _finish_report(report)
+    if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
+        report.update(hierarchy_incomplete_update(hierarchy))
+        return _finish_report(report)
     if repair_context and replay_response is None:
         return _finish_report(report)
     if contract["scope"].get("plan_delivery_version") == 1:
@@ -409,11 +280,14 @@ def verify_runtime_goal(
         file_evidence = {
             key: source for key, source in file_evidence.items() if key not in stale_files
         }
-    previous = binding.run.metadata.get("runtime_goal_verification")
+    previous = (
+        binding.run.metadata.get("runtime_goal_verification") if source_batch is None else None
+    )
     if (
         isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
         and previous.get("status") in {"verified", "needs_work"}
+        and previous.get("hierarchy_digest") == report.get("hierarchy_digest")
     ):
         coverage = goal_report_coverage(contract, rows, output, answers, previous)
         # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
@@ -520,11 +394,12 @@ def verify_runtime_goal(
         source_block_ids=tuple(source_blocks),
         response_block_ids=tuple(response_blocks),
     )
-    # Source policy belongs to deterministic host validation, not format retry.
+    # Source/goal identity policy belongs to host validation, not format retry.
     # Keep the full policy in the advertised schema; validate wire citations here.
     wire_schema = copy.deepcopy(schema)
     assessment = wire_schema["$defs"]["GoalAssessment"]
-    assessment["properties"]["source_id"].pop("enum")
+    for identity in ("source_id", "goal_id"):
+        assessment["properties"][identity].pop("enum", None)
     assessment["allOf"] = [
         rule for rule in assessment["allOf"] if "source_id" not in rule["if"]["properties"]
     ]
@@ -534,6 +409,7 @@ def verify_runtime_goal(
         "rules": list(_RULES),
         "original_request": request_view,
         "source_catalogue": goal_source_catalogue(contract, answers),
+        "original_obligations": review_obligations(contract, answers, source_batch=source_batch),
         "host_constraints": contract["scope"].get("constraints") or {},
         **(
             {"requested_deliverable": contract["scope"]["requested_deliverable"]}
@@ -547,6 +423,23 @@ def verify_runtime_goal(
         "frozen_plan_obligations": frozen_obligations,
         "frozen_obligation_rule": "逐项核对选优前独立冻结的原始义务，保持来源与类型。每项使用独立goals条目，source包含冻结引文；outside_child仍属于父目标，不能省略或改为not_applicable。",
     }
+    if source_batch is not None:
+        payload["source_batch"] = source_batch
+        payload["rules"].append(
+            "这是宿主固定原文段的一个核验批次。只报告 source_batch 中的来源段，"
+            "每段至少一个目标，每个目标以 source_span_ids 中唯一精确 span_id 绑定原文段。"
+            "同一段中的不同原子目标仍逐项列出，不能把不同效果合并。全部原始请求仍用于"
+            "核对共同条件与跨段约束；本批之外的段由其它批核验，不列为遗漏。"
+            "一批最多64目标；超过容量时明确保留缺口，禁止静默省略。"
+        )
+        span_schema = schema["$defs"]["GoalAssessment"]["properties"]["source_span_ids"]
+        span_schema.update(minItems=1, maxItems=1)
+        span_schema["items"]["enum"] = [row["span_id"] for row in source_batch]
+        schema["$defs"]["GoalAssessment"]["required"].append("source_span_ids")
+    if hierarchy is not None:
+        task_hierarchy, hierarchy_rule = hierarchy_review_payload(hierarchy, rows)
+        payload["task_hierarchy"] = task_hierarchy
+        payload["rules"].append(hierarchy_rule)
     if repair_context:
         payload["review_repair"] = repair_context["wire"]
     if file_evidence is not None:
@@ -578,12 +471,36 @@ def verify_runtime_goal(
             feedback="模型路由可用输出容量不足以提交核验报告，原任务保持未完成。",
         )
         return _finish_report(report)
+    # Source batches already bind every reviewed judgment to an exact source span.
+    segment_plan = (
+        review_segment_plan(contract, capacity)
+        if repair_context is None and source_batch is None
+        else None
+    )
+    segment_raws: list[dict[str, Any]] = []
+    segment_reviews: list[dict[str, Any]] = []
+    segment_index = 0
+    if segment_plan:
+        try:
+            segment_raws, replay_response = restore_review_segments(
+                binding,
+                segment_plan,
+                input_identity,
+                replay_response,
+                on_progress is not None and bool(verification_job),
+            )
+        except XiaoxBindingError as exc:
+            report.update(error_code=exc.code, feedback=str(exc))
+            return _finish_report(report)
+
     error = ""
     format_failure = False
     repair_review = repair_context["review"] if repair_context else None
     with ExitStack() as clients:
         client = None
-        for attempt in range(1 if repair_context else 2):
+        for attempt in range(
+            1 if repair_context else len(segment_plan["groups"]) + 1 if segment_plan else 2
+        ):
             remaining = remaining_invocation_seconds(deadline - time.monotonic())
             if not math.isfinite(remaining) or remaining <= 0:
                 format_failure = False
@@ -592,14 +509,25 @@ def verify_runtime_goal(
                     feedback="目标核验已达时限，原任务未确认完成。",
                 )
                 break
-            if attempt and (consume_format_retry is None or not consume_format_retry()):
+            if error and (consume_format_retry is None or not consume_format_retry()):
                 break
-            if attempt and not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if attempt and not _current_review_inputs(
+                binding,
+                contract,
+                snapshot,
+                rows,
+                output,
+                hierarchy_digest=report.get("hierarchy_digest"),
+            ):
                 report.update(
                     error_code="goal_verification_evidence_changed",
                     feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
                 )
                 return _finish_report(report)
+            if segment_plan:
+                payload["review_segment"] = review_segment_payload(
+                    segment_plan, segment_index, contract["request"]["text"]
+                )
             messages = [
                 {"role": "system", "content": "独立核对原始目标及宿主证据；只读，不执行、不授权。"},
                 {
@@ -618,10 +546,41 @@ def verify_runtime_goal(
                 )
             diagnostic: dict[str, Any] = {"attempt": attempt + 1}
             output_budget = min(capacity, output_estimate * (attempt + 1))
+            if segment_plan:
+                output_budget = min(
+                    capacity,
+                    max(
+                        512,
+                        512
+                        + 384
+                        * (
+                            len(segment_plan["groups"][segment_index])
+                            + int(segment_index == len(segment_plan["groups"]) - 1)
+                        ),
+                    ),
+                )
+                diagnostic["segment"] = segment_index + 1
+            from app.infrastructure.llm.token_estimator import estimate_context_tokens
+
+            input_tokens = estimate_context_tokens(messages)
+            diagnostic["estimated_input_tokens"] = input_tokens
+            available_output = int(config.context_window) - input_tokens - 256
+            replaying_segment = bool(segment_plan and segment_index < len(segment_raws))
+            if available_output < 512 and replay_response is None and not replaying_segment:
+                report.update(
+                    error_code="goal_verification_context_exhausted",
+                    feedback="原目标、证据与输出预留超过当前模型容量，全部原文和已执行回执保留；不能删减目标后宣称核验完成。",
+                )
+                report["attempts"].append(diagnostic)
+                break
+            output_budget = min(output_budget, max(512, available_output))
             diagnostic["max_output_tokens"] = output_budget
             report["attempts"].append(diagnostic)
             try:
-                if replay_response is not None:
+                if segment_plan and segment_index < len(segment_raws):
+                    raw = copy.deepcopy(segment_raws[segment_index]["response"])
+                    diagnostic["replayed_settled_response"] = True
+                elif replay_response is not None:
                     raw = copy.deepcopy(replay_response["response"])
                     replay_response = None
                     diagnostic["replayed_settled_response"] = True
@@ -634,19 +593,14 @@ def verify_runtime_goal(
                                 "verifier_version": VERIFIER_VERSION,
                                 "attempt": attempt + 1,
                                 "review_repair": repair_context,
+                                **review_segment_progress(
+                                    segment_plan, input_identity, segment_raws
+                                ),
                             }
                         )
                     if client is None:
                         client = clients.enter_context(
-                            OpenAI(
-                                api_key=config.provider_token,
-                                base_url=config.provider_url,
-                                max_retries=0,
-                                timeout=min(request_limit, seconds),
-                                http_client=DefaultHttpxClient(
-                                    trust_env=False, follow_redirects=False
-                                ),
-                            )
+                            _goal_client(config, min(request_limit, seconds))
                         )
                     response = client.responses.create(
                         model=config.model,
@@ -680,10 +634,18 @@ def verify_runtime_goal(
                         "response": raw,
                         "response_digest": canonical_digest(raw),
                         "review_repair": repair_context,
+                        **review_segment_progress(segment_plan, input_identity, segment_raws),
                     }
                 )
             diagnostic.update(response_id=raw.get("id"), response_status=raw.get("status"))
-            if not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if not _current_review_inputs(
+                binding,
+                contract,
+                snapshot,
+                rows,
+                output,
+                hierarchy_digest=report.get("hierarchy_digest"),
+            ):
                 diagnostic["state"] = "evidence_changed"
                 report.update(
                     error_code="goal_verification_evidence_changed",
@@ -698,25 +660,9 @@ def verify_runtime_goal(
                     feedback="目标核验已达时限，原任务未确认完成。",
                 )
                 break
-            items = raw.get("output")
-            if not isinstance(items, list) or any(
-                not isinstance(item, dict)
-                or item.get("type") not in {"message", "reasoning"}
-                or item.get("status") not in (None, "completed")
-                or (
-                    item.get("type") == "message"
-                    and (
-                        not isinstance(item.get("content"), list)
-                        or any(
-                            not isinstance(part, dict)
-                            or part.get("type") != "output_text"
-                            or not isinstance(part.get("text"), str)
-                            for part in item["content"]
-                        )
-                    )
-                )
-                for item in items
-            ):
+            try:
+                output_text = readonly_goal_response_text(raw)
+            except ValueError:
                 diagnostic["state"] = "invalid_output"
                 format_failure = False
                 report.update(
@@ -736,13 +682,8 @@ def verify_runtime_goal(
                     feedback="核验输出未完整结束，原任务及全部待核对目标已保留。",
                 )
                 break
+            recorded_segment = False
             try:
-                output_text = "".join(
-                    part["text"]
-                    for item in items
-                    if item["type"] == "message"
-                    for part in item["content"]
-                )
                 decoded = json.loads(
                     _review_json_text(output_text), object_pairs_hook=_unique_json_object
                 )
@@ -761,13 +702,56 @@ def verify_runtime_goal(
                     if not wire_validator.is_valid(decoded):
                         raise ValueError("Invalid goal review references")
                     _resolve_file_citations(decoded, source_blocks, response_blocks)
+                if segment_plan:
+                    part = GoalReview.model_validate(decoded).model_dump()
+                    validate_review_segment(
+                        part, segment_plan, segment_index, contract["request"]["text"]
+                    )
+                    segment_reviews.append(part)
+                    recorded_segment = True
+                    if segment_index == len(segment_raws):
+                        segment_raws.append({"response": raw, "digest": canonical_digest(raw)})
+                    if on_progress is not None:
+                        on_progress(
+                            {
+                                "state": "response_received",
+                                "input": input_identity,
+                                "verifier_version": VERIFIER_VERSION,
+                                "attempt": attempt + 1,
+                                "response": raw,
+                                "response_digest": canonical_digest(raw),
+                                **review_segment_progress(
+                                    segment_plan, input_identity, segment_raws
+                                ),
+                            }
+                        )
+                    report["segments"] = {
+                        "completed": len(segment_reviews),
+                        "total": len(segment_plan["groups"]),
+                        "plan_digest": segment_plan["digest"],
+                    }
+                    if segment_index + 1 < len(segment_plan["groups"]):
+                        segment_index += 1
+                        error = ""
+                        format_failure = False
+                        continue
+                    decoded = attribute_segment_review(
+                        merge_review_segments(segment_reviews), contract, snapshot["answers"]
+                    )
                 review, errors = validate_goal_review(
-                    decoded, contract, snapshot, output, file_evidence=file_evidence
+                    decoded,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                    source_batch=source_batch,
                 )
             except (ValueError, TypeError, ValidationError):
                 diagnostic["state"] = "invalid_format"
                 error = "JSON或字段格式无效，请严格按output_schema完整输出"
                 format_failure = True
+                if recorded_segment:
+                    break
                 continue
             diagnostic["state"] = "reviewed"
             if repair_review is not None and (
@@ -787,9 +771,13 @@ def verify_runtime_goal(
                     output,
                     file_evidence=file_evidence,
                     require_completion=False,
+                    source_batch=source_batch,
                 )
-                if defects and all(
-                    item.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for item in defects
+                if (
+                    not segment_plan
+                    and source_batch is None
+                    and defects
+                    and all(item.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for item in defects)
                 ):
                     diagnostic.update(state="invalid_provenance", validation_errors=defects)
                     report.update(
@@ -860,12 +848,16 @@ def verify_runtime_goal(
                 ),
                 error_code="" if complete else "goal_verification_required",
             )
-            if not complete and not valid_compensation_review(
-                review,
-                contract,
-                snapshot,
-                output,
-                file_evidence=file_evidence,
+            if (
+                source_batch is None
+                and not complete
+                and not valid_compensation_review(
+                    review,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                )
             ):
                 # Invalid provenance or evidence is a review defect, never an
                 # instruction to dispatch an invented "missing" operation.

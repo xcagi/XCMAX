@@ -149,6 +149,63 @@ class HealthCheckMixin:
                 latency_ms=(time.perf_counter() - t0) * 1000,
             )
 
+    def _check_feedback_consumers(self) -> HealthCheckResult:
+        """Detect a stalled observer from successful ticks, not event silence."""
+        started = time.perf_counter()
+        from app.application.agent_orchestrator.task_dispatcher import agent_feedback_status
+
+        snapshot = agent_feedback_status()
+        feedback = snapshot.get("feedback")
+        feedback = feedback if isinstance(feedback, dict) else {}
+        completed = float(feedback.get("completed_at") or 0)
+        age = max(0, time.time() - completed) if completed else None
+        reasons = []
+        if not snapshot.get("running"):
+            reasons.append("dispatcher_stopped")
+        elif age is None:
+            reasons.append("consumer_not_observed")
+        elif age > 90:
+            reasons.append("consumer_stalled")
+        for name in ("observations", "learning", "files", "external"):
+            component = feedback.get(name)
+            if not isinstance(component, dict):
+                continue
+            if (
+                component.get("error")
+                or component.get("errors")
+                or component.get("reason") == "error"
+                or component.get("status") == "error"
+                or component.get("failed")
+            ):
+                reasons.append(f"{name}_error")
+            if component.get("status") in {"stalled", "stopped", "stopping"}:
+                reasons.append(f"{name}_stalled")
+            if int(component.get("pending") or component.get("backlog") or 0) > 100:
+                reasons.append(f"{name}_backlog")
+            if component.get("status") == "device_binding_required":
+                reasons.append("device_binding_required")
+            if component.get("status") == "blocked" or component.get("blocked"):
+                reasons.append(f"{name}_blocked")
+            if component.get("scope_issues"):
+                reasons.append(f"{name}_dependency_unavailable")
+            if any(
+                component.get(key)
+                for key in (
+                    "blocked_missing_routing_decision",
+                    "blocked_independent_result_unavailable",
+                )
+            ):
+                reasons.append(f"{name}_evidence_gap")
+        if feedback.get("source_error"):
+            reasons.append("source_discovery_error")
+        return HealthCheckResult(
+            component="observation_feedback",
+            status=HealthStatus.DEGRADED if reasons else HealthStatus.HEALTHY,
+            message=", ".join(reasons) if reasons else "feedback consumers observed",
+            latency_ms=(time.perf_counter() - started) * 1000,
+            details={"reasons": reasons, "last_completed_age_seconds": age, **feedback},
+        )
+
     def _check_memory(self) -> HealthCheckResult:
         """检查内存使用"""
         t0 = time.perf_counter()

@@ -838,3 +838,41 @@ def test_sql_projection_preserves_existing_scope_for_nonfinite_run_data(tmp_path
         ]
     finally:
         engine.dispose()
+
+
+def test_scope_projection_preserves_immutable_authority_for_nonmaximum_rows(tmp_path, monkeypatch):
+    from sqlalchemy import func
+
+    from app.db.models.agent import AgentRunRecord
+
+    monkeypatch.setattr("app.utils.path_io.path_utils.get_app_data_dir", lambda: str(tmp_path))
+    engine = create_engine(f"sqlite:///{tmp_path / 'scope-authority.db'}")
+    factory = sessionmaker(bind=engine)
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    try:
+        target = AgentRun(user_id="owner", message="target", updated_at="2026-01-01T00:00:00")
+        target.metadata = {
+            "task_context": {"task_id": "original-task"},
+            "runtime_context": {"tenant_id": "tenant", "_mod_authorization": {"mod_id": "a"}},
+        }
+        latest = AgentRun(user_id="owner", message="latest", updated_at="2099-01-01T00:00:00")
+        repository.save(target)
+        repository.save(latest)
+        assert repository.list_run_scopes(user_id="owner")["original-task"] == [
+            ("owner", "tenant", "a")
+        ]
+        with factory() as db:
+            before = db.query(func.max(AgentRunRecord.updated_at), func.count()).one()
+        target.metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "b"
+        target.updated_at = "2026-01-02T00:00:00"
+        with pytest.raises(ValueError, match="run identity cannot change"):
+            repository.save(target)
+        with factory() as db:
+            after = db.query(func.max(AgentRunRecord.updated_at), func.count()).one()
+        assert before == after, "global maximum and count do not identify each authorization row"
+        for reader in (repository, SQLAlchemyAgentRunRepository(session_factory=factory)):
+            assert reader.list_run_scopes(user_id="owner")["original-task"] == [
+                ("owner", "tenant", "a")
+            ]
+    finally:
+        engine.dispose()

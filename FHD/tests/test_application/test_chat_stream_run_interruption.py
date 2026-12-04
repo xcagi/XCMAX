@@ -724,6 +724,24 @@ def test_known_idempotent_repair_keeps_references_but_unknown_result_never_repla
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
     repo, reader = independent_run_stores
+    from app.application.agent_orchestrator import verification_readback
+
+    monkeypatch.setattr(
+        verification_readback,
+        "verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "business_read",
+                    "status": "passed",
+                    "source": "business_db",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
+    )
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)

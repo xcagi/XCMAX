@@ -86,8 +86,25 @@ def verified_plan_admission(step, output: dict, context: dict) -> bool:
 def normalize_tool_execution_result(step, output: dict, context: dict) -> dict:
     """Apply the common result contract after checking this host admission kind."""
     from app.application.agent_orchestrator.result_verification import pending_execution_receipt
-    from app.domain.task_lifecycle.results import normalize_execution_result
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_admission,
+    )
+    from app.domain.task_lifecycle.results import (
+        execution_result_outcome_unknown,
+        execution_result_wait_reason,
+        normalize_execution_result,
+    )
 
+    if execution_result_outcome_unknown(output, include_execution=True):
+        return {
+            **output,
+            "success": False,
+            "outcome": "unknown",
+            "retryable": False,
+            "reconciliation_required": True,
+        }
+    if verified_employee_admission(step, output, context):
+        return output
     # Only scoped readback admits a plan receipt, regardless of its action.
     if (step.tool_id, step.action) == ("enterprise_cognition", "plan") or plan_admission_receipt(
         output
@@ -98,8 +115,12 @@ def normalize_tool_execution_result(step, output: dict, context: dict) -> dict:
         if output.get("success") is True:
             return {**normalized, "success": False, "retryable": False}
         return normalized
-    if pending_execution_receipt(output) or _original_employee_delegation(step, output, context):
-        return output
+    if (
+        pending_execution_receipt(output, include_blocked=True)
+        or execution_result_wait_reason(output)
+        or _original_employee_delegation(step, output, context)
+    ):
+        return {**output, "success": False, "retryable": False}
     return normalize_execution_result(output)
 
 
@@ -389,3 +410,195 @@ def verify_cognition_result(run, step, output: dict, context: dict) -> dict:
         if evidence is None:
             return _report("inconclusive", "enterprise_authority_mismatch", "enterprise_authority")
         return _report("verified", "result_verified", "enterprise_authority", **evidence)
+
+
+def verify_super_employee_completion(run, step, call, output, context):
+    """Read the fixed host profile's contracted SQL child and original outbox proof."""
+    from copy import deepcopy
+
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.result_verification import latest_step_call
+    from app.application.agent_orchestrator.run_audit_scope import (
+        contracted_child_identity,
+        project_child_results,
+    )
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.verification_readback import _report, _scope_matches
+    from app.application.super_employee.canonical import _OPTIONS, execution_denial
+    from app.application.super_employee.profiles import (
+        CLAUDE_PROFILE,
+        CODEX_PROFILE,
+        CURSOR_PROFILE,
+        TRAE_PROFILE,
+    )
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+    employee = step.params.get("employee_id")
+    profile = next(
+        (
+            item
+            for item in (CODEX_PROFILE, CLAUDE_PROFILE, CURSOR_PROFILE, TRAE_PROFILE)
+            if item.employee_id == employee
+        ),
+        None,
+    )
+    if (step.tool_id, step.action) != ("employee", "execute") or profile is None:
+        return None
+    source = "super_employee_run"
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository) or execution_denial(context):
+        return _report("inconclusive", "result_read_permission_unavailable", source)
+    parent = repository.get(run.run_id)
+    if parent is None:
+        return _report("inconclusive", "employee_original_run_unavailable", source)
+    original = next((row for row in parent.steps if row.step_id == step.step_id), None)
+    saved_call = latest_step_call(parent, original) if original is not None else None
+    if (
+        original is None
+        or saved_call is None
+        or not _scope_matches(parent, step, call, context)
+        or any(
+            getattr(original, key) != getattr(step, key)
+            for key in ("step_id", "node_id", "tool_id", "action", "params")
+        )
+        or any(
+            getattr(saved_call, key) != getattr(call, key)
+            for key in (
+                "call_id",
+                "step_id",
+                "node_id",
+                "tool_id",
+                "action",
+                "params",
+                "output",
+                "status",
+            )
+        )
+        or original.output != saved_call.output
+        or saved_call.output != output
+        or not saved_call.metadata.get("verification_contract")
+        or saved_call.metadata.get("verification_contract")
+        != call.metadata.get("verification_contract")
+        or saved_call.metadata.get("verification_output_sha256") != canonical_hash(output)
+        or call.metadata.get("verification_output_sha256") != canonical_hash(output)
+    ):
+        return _report("failed", "employee_original_call_changed", source)
+    children = []
+    for identity in parent.metadata.get("child_results") or {}:
+        child = repository.get(identity)
+        saved = child.metadata.get("runtime_context") or {} if child else {}
+        if (
+            saved.get("parent_run_id") == parent.run_id
+            and saved.get("node_id") == step.node_id
+            and saved.get("step_id") == step.step_id
+            and saved.get("employee_id") == employee
+        ):
+            children.append(child)
+    if len(children) != 1:
+        return _report("inconclusive", "employee_original_run_unavailable", source)
+    child = children[0]
+    try:
+        contract = contracted_child_identity(parent, child)
+    except (ValueError, SubtaskContractError):
+        return _report("failed", "employee_assignment_contract_changed", source)
+    saved = child.metadata.get("runtime_context") or {}
+    data = output.get("data") or {}
+    payload = step.params.get("input") or {}
+    options = {
+        **context,
+        **{
+            key: payload[key]
+            for key in (
+                "group_id",
+                "group_name",
+                "work_order_id",
+                "original_task",
+                "assigned_task",
+                "assignment_focus",
+                "branch",
+                "branch_context",
+            )
+            if key in payload
+        },
+        "mode": "task",
+        "source": "mobile_ai_group" if payload.get("group_id") else "employee_runtime",
+    }
+    options = {key: deepcopy(options[key]) for key in _OPTIONS if options.get(key) is not None}
+    if (
+        not isinstance(data, dict)
+        or data.get("agent_run_id") != child.run_id
+        or data.get("task_id") != contract.task_id
+        or data.get("employee_id") != employee
+        or child.message != step.params.get("task")
+        or saved.get("run_id") != run.run_id
+        or any(
+            saved.get(key) != context.get(key)
+            for key in (
+                "_actor_authorization",
+                "_mod_authorization",
+                "_credential_authorization",
+                "mod_id",
+                "active_mod_id",
+                "session_id",
+                "conversation_id",
+            )
+        )
+        or len(child.steps) != 1
+        or (child.steps[0].tool_id, child.steps[0].action) != ("super_employee", "execute")
+        or child.steps[0].params.get("tool") != profile.tool_name
+        or child.steps[0].params.get("message") != step.params.get("task")
+        or child.steps[0].params.get("request_id")
+        != canonical_digest([run.run_id, step.node_id, employee])
+        or child.steps[0].params.get("options") != options
+        or child.metadata.get("plan_sha256") != canonical_hash(child.metadata.get("plan"))
+    ):
+        return _report("failed", "employee_original_scope_changed", source)
+    assignment = ((parent.metadata.get("plan") or {}).get("metadata") or {}).get(
+        "assignment_contracts"
+    ) or {}
+    identity = {
+        "task_id": contract.task_id,
+        "child_run_id": child.run_id,
+        "parent_run_id": run.run_id,
+        "employee_id": employee,
+        "assignment_task_id": step.node_id if step.node_id in assignment else "",
+    }
+    projected = (
+        project_child_results(parent, repository.get, require_verified_completion=True).get(
+            child.run_id
+        )
+        or {}
+    )
+    if (
+        projected.get("execution_state") == "waiting_approval"
+        and not child.tool_calls
+        and all(row.status in {"pending", "waiting_user"} for row in child.steps)
+    ):
+        return _report(
+            "verified",
+            "result_verified",
+            source,
+            **identity,
+            scope="task_admission",
+            admission_verified=True,
+            business_effect_verified=False,
+            current_child_status="waiting_approval",
+        )
+    if projected.get("execution_receipt_verified") is not True or child.status != "completed":
+        return _report("inconclusive", "employee_original_receipt_unverified", source)
+    # All current canonical CLI/relay/Para readbacks prove only the original
+    # external receipt. They cannot attest the employee's claimed business goal.
+    # Retain the original child for observation; never turn its text into a
+    # verified delivery or permission to execute the business effect again.
+    return _report(
+        "inconclusive",
+        "external_receipt_only",
+        source,
+        **identity,
+        scope="external_tool_receipt",
+        external_receipt_verified=True,
+        business_effect_verified=False,
+        current_child_status="completed",
+    )

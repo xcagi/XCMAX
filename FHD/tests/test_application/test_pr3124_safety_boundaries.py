@@ -183,8 +183,9 @@ def test_poll_only_completed_is_success(tmp_path, monkeypatch, status):
     fake.get_run.side_effect = [ready, receipt]
     fake.execute.return_value = {"status": "executing"}
     clock = iter([0, 0, 0, 31])
-    monkeypatch.setattr(ais.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(ais.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        ais, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None)
+    )
     monkeypatch.setattr("app.application.elt.service.get_elt_service", lambda: fake)
     with tenant_scope(42):
         result = AutoIngestService().run(

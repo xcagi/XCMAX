@@ -46,6 +46,8 @@ def test_registered_capability_atomically_binds_one_run_before_execution(
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.tools.registered_capabilities import execute_registered_capability
     from app.infrastructure.tenant_scope import tenant_scope
 
@@ -65,7 +67,18 @@ def test_registered_capability_atomically_binds_one_run_before_execution(
         "call_id": "call",
         "task_id": "parent-task",
         "run_id": "parent-run",
+        "message": "List available print capabilities",
     }
+
+    parent = AgentRun(
+        str(context["user_id"]),
+        context["message"],
+        run_id=context["run_id"],
+        status="running",
+        metadata={"runtime_context": context},
+    )
+    apply_task_context(parent, context)
+    runner.save_run(parent)
 
     def call():
         with tenant_scope(1):

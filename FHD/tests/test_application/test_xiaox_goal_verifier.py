@@ -104,6 +104,7 @@ def test_planned_actions_are_bound_to_the_requested_deliverable(
     if deliverable:
         verifier.run.metadata["runtime_requested_deliverable"] = deliverable
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.output = "按仓位列清单，逐项记录实点数，比较账面数并复核差异。"
     verifier.rows = []
     verifier.replies = [
@@ -122,6 +123,7 @@ def test_manual_plan_routes_are_bound_to_frozen_display_context(verifier, varian
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
         verifier.run, context_evidence=[{"source": "desktop_navigation", "entries": [entry]}]
     )
+    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
     path = "设置 → 待办" if variant == "different_path" else "工作台 → 待办"
     verifier.output = f"从「{path}」查看当前账号的待办列表。只读，无需审批。"
     verifier.rows = []
@@ -182,6 +184,7 @@ def test_business_plan_validates_current_contract_without_executing(
         verifier.run.metadata["xiaox_runtime"]["allowed_actions"] = ["customers.query"]
         verifier.run.metadata["runtime_allowed_actions"] = ["customers.query"]
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
     verifier.rows = []
     source = {
         **goal(verifier.run.message, kind="planned_action", evidence_ids=["response"]),
@@ -391,6 +394,9 @@ def test_unknown_effect_inside_completed_receipt_blocks_goal_success(verifier):
 def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
     verifier.run.message = "确认first，再确认second"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze(
+        {"source": "确认first", "kind": "write"}, {"source": "再确认second", "kind": "write"}
+    )
     verifier.rows = [receipt("first", read_only=False)]
     verifier.replies = [
         response(
@@ -409,6 +415,7 @@ def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
 def test_query_cannot_be_write_completion_and_extra_write_is_not_ignored(verifier):
     verifier.run.message = "确认first"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "write"})
     verifier.rows = [receipt("first")]
     verifier.replies = [response(review(goal("确认first", kind="write")))]
     assert not verifier.verify()["accepted"]
@@ -429,6 +436,7 @@ def test_known_failed_exploration_can_be_followed_by_verified_success(verifier):
 def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
     verifier.run.message = "解释库存是什么意思"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = "库存是当前持有的货物数量。"
     verifier.replies = [
@@ -447,6 +455,7 @@ def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
 def test_verifier_tells_model_to_merge_alternative_wording_into_one_reply_goal(verifier):
     verifier.run.message = "每句以A开头；若用中文，可改为每句以同一汉字开头并注明。"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = "以中文作答：以开头。"
     verifier.replies = [
@@ -464,6 +473,7 @@ def test_verifier_treats_code_answer_without_file_request_as_reply(verifier):
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
     verifier.rows = []
     verifier.output = "```python\nfrom collections import Counter\n```"
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.replies = [
         response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
     ]
@@ -480,6 +490,24 @@ def test_unmet_goal_is_named_in_verification_feedback(verifier):
     report = verifier.verify()
     assert not report["accepted"]
     assert "first" in report["feedback"]
+
+
+@pytest.mark.parametrize("use_frozen_id", [False, True])
+def test_kind_downgrade_without_an_original_obligation_cannot_request_id_repair(
+    verifier, use_frozen_id
+):
+    first = goal("查询first", kind="reply", evidence_ids=["response"])
+    if use_frozen_id:
+        first["goal_id"] = verifier.run.metadata["runtime_goal_contract"]["obligations"]["goals"][
+            0
+        ]["goal_id"]
+    verifier.replies = [
+        response(review(first, goal("再查询second", evidence_ids=["child-second"])))
+    ]
+    report = verifier.verify()
+    assert not report["accepted"]
+    assert "goal_obligation_kind_changed" in report["feedback"]
+    assert len(verifier.requests) == 1
 
 
 def test_blocked_goal_review_diagnostics_are_not_chat_copy(verifier):
@@ -501,6 +529,9 @@ def test_blocked_goal_review_diagnostics_are_not_chat_copy(verifier):
 def test_verifier_instructs_model_to_treat_text_requirements_as_reply_goals(verifier):
     verifier.run.message = "解释库存。每段以同一个字开头。"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze(
+        {"source": "解释库存", "kind": "reply"}, {"source": "每段以同一个字开头", "kind": "reply"}
+    )
     verifier.rows = []
     verifier.output = "库：库存是当前持有的货物数量。\n\n库：入库会增加库存。"
 
@@ -538,6 +569,11 @@ def test_bound_business_objective_cannot_pass_without_receipt(verifier, kind):
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
     verifier.rows = []
     assessments = [goal("查询first", kind="reply", evidence_ids=["response"])]
+    verifier.freeze(
+        {"source": "查询first", "kind": "read"},
+        {"source": "再查询second", "kind": "read"},
+        {"source_id": "objective", "source": objective, "kind": "read"},
+    )
     if kind is not None:
         assessments.append(
             goal(
@@ -572,6 +608,7 @@ def test_report_revalidation_rejects_tampered_verdict(verifier):
 def test_optional_reply_branches_are_one_goal_not_two_required_operations(verifier):
     verifier.run.message = "用英文解释库存；若用中文作答，可改为给出中文定义"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = "Inventory is the goods held by a business."
     verifier.replies = [

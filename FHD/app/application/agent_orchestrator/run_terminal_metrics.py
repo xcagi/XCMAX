@@ -80,10 +80,19 @@ def record_state_transition(
     run.events = [
         copy.deepcopy(audited[event.event_id]) if event.event_id in audited else event
         for event in run.events
-        if event.event_type != _STATE_EVENT or event.event_id in audited
+        # A state event that already carries a committed sequence is durable
+        # history (for example, from a previous SQL save); it is not a
+        # rolled-back candidate and must not be discarded here.
+        if event.event_type != _STATE_EVENT or event.event_id in audited or bool(event.sequence)
     ]
     retained = {event.event_id for event in run.events}
     run.events[:0] = [copy.deepcopy(event) for key, event in audited.items() if key not in retained]
+    from app.application.agent_orchestrator.trace_observation import (
+        reconcile_appended_events,
+        stamp_event,
+    )
+
+    reconcile_appended_events(run, previous)
     if previous is not None and previous.status == run.status:
         return
     cause = next(
@@ -132,7 +141,12 @@ def record_state_transition(
             else None,
         },
     )
+    stamp_event(run, audit_event)
     run.events.append(audit_event)
+    if run.status in AGENT_TERMINAL_STATES and "decomposition_quality_contract" in run.metadata:
+        from app.application.agent_orchestrator.decomposition_quality import observe_trace_quality
+
+        run.metadata["trace_quality"] = observe_trace_quality(run)
     if session is not None:
         _transaction_observations(session)["audits"].append(
             (run, audit_event.event_id, original_output, copy.deepcopy(run.final_output))

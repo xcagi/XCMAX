@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
+from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
 from app.mod_sdk.host_profile import resolve_fhd_config_dir
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -20,17 +22,23 @@ SUPER_EMPLOYEE_CONTACT_ORDER: tuple[str, ...] = (
 )
 
 
-@lru_cache(maxsize=1)
 def load_employee_manifest_meta() -> dict[str, dict[str, str]]:
-    """从 ``mods/_employees/*/manifest.json`` 派生 ``{emp_id: {name, description}}``。"""
-    out: dict[str, dict[str, str]] = {}
+    """从当前平面可见的员工包 manifest 派生 ``{emp_id: {name, description}}``。"""
     cfg_dir = resolve_fhd_config_dir()
     if cfg_dir is None:
-        return out
-    employees_dir = cfg_dir.parent / "mods" / "_employees"
-    if not employees_dir.is_dir():
-        return out
-    for manifest_path in employees_dir.glob("*/manifest.json"):
+        return {}
+    primary = cfg_dir.parent / "mods"
+    roots = [primary / "_employees"]
+    admin_root = admin_employee_pack_root(primary)
+    if admin_root is not None:
+        roots.append(admin_root)
+    return _load_employee_manifest_meta(tuple(roots))
+
+
+@lru_cache(maxsize=4)
+def _load_employee_manifest_meta(roots: tuple[Path, ...]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for manifest_path in sorted(path for root in roots for path in root.glob("*/manifest.json")):
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):

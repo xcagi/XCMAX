@@ -12,6 +12,7 @@ import sys
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
+from itertools import count
 from threading import Lock
 from typing import Any, cast
 
@@ -20,12 +21,13 @@ from app.utils.deployment import (
     env_flag,
     redis_url_from_env,
 )
-from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.operational_errors import RECOVERABLE_ERRORS, operational_failure_category
 
 logger = logging.getLogger(__name__)
 
 _redis_client: Any | None = None
 _redis_init_attempted = False
+_redis_last_attempt = 0.0
 
 
 class RateLimitBackendError(RuntimeError):
@@ -58,17 +60,25 @@ class ToolCircuitOpenError(RuntimeError):
 
 
 def _get_redis_client():
-    global _redis_client, _redis_init_attempted
-    if _redis_init_attempted:
+    global _redis_client, _redis_init_attempted, _redis_last_attempt
+    now = time.monotonic()
+    if _redis_init_attempted and (_redis_client is not None or now - _redis_last_attempt < 5.0):
         return _redis_client
     _redis_init_attempted = True
+    _redis_last_attempt = now
     url = redis_url_from_env()
     if not url:
         return None
     try:
         import redis
 
-        _redis_client = redis.from_url(url, decode_responses=True)
+        _redis_client = redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+            retry_on_timeout=False,
+        )
         _redis_client.ping()
         logger.info("Rate limiter using Redis backend")
     except RECOVERABLE_ERRORS as exc:
@@ -237,7 +247,8 @@ _tool_gate_lock = Lock()
 _tool_inflight = 0
 _tool_inflight_by_tenant: dict[str, int] = {}
 _tool_inflight_by_action: dict[str, int] = {}
-_tool_breakers: OrderedDict[str, tuple[int, float, bool]] = OrderedDict()
+_tool_breakers: OrderedDict[str, tuple[int, float, bool, int]] = OrderedDict()
+_tool_breaker_generations = count(1)
 
 
 def _tool_gate_limits() -> tuple[int, int, int, float]:
@@ -264,15 +275,7 @@ def _tool_gate_limits() -> tuple[int, int, int, float]:
 
 def _transient_tool_failure(result: Any = None, error: BaseException | None = None) -> bool:
     if error is not None:
-        if isinstance(error, (TimeoutError, ConnectionError, OSError)):
-            return True
-        status = getattr(error, "status_code", None)
-        if isinstance(status, int):
-            return status in {408, 425, 429} or status >= 500
-        response_status = getattr(getattr(error, "response", None), "status_code", None)
-        return isinstance(response_status, int) and (
-            response_status in {408, 425, 429} or response_status >= 500
-        )
+        return operational_failure_category(error) == "transient"
     if not isinstance(result, dict) or result.get("success") is True:
         return False
     code = str(result.get("error_code") or "")
@@ -311,32 +314,48 @@ def tool_execution_slot(action_key: str, *, tenant_id: str = "shared"):
         per_action_limit = min(concurrency, 8)
     now = time.monotonic()
     with _tool_gate_lock:
-        failures, opened_at, probing = _tool_breakers.get(key, (0, 0.0, False))
-        if failures >= threshold:
+        current = _tool_breakers.get(key)
+        failures, opened_at, probing, generation = current or (
+            0,
+            0.0,
+            False,
+            next(_tool_breaker_generations),
+        )
+        probe = failures >= threshold
+        if probe:
             remaining = cooldown - (now - opened_at)
             if remaining > 0 or probing:
                 raise ToolCircuitOpenError(max(1, int(remaining)))
-            _tool_breakers[key] = (failures, opened_at, True)
         if (
             _tool_inflight >= concurrency
             or _tool_inflight_by_tenant.get(tenant, 0) >= tenant_limit
             or _tool_inflight_by_action.get(key, 0) >= per_action_limit
         ):
-            if failures >= threshold:
-                _tool_breakers[key] = (failures, opened_at, False)
             raise ToolConcurrencyLimitError("Tool execution capacity is full")
+        if probe:
+            generation = next(_tool_breaker_generations)
+        _tool_breakers[key] = (failures, opened_at, probe, generation)
         _tool_inflight += 1
         _tool_inflight_by_tenant[tenant] = _tool_inflight_by_tenant.get(tenant, 0) + 1
         _tool_inflight_by_action[key] = _tool_inflight_by_action.get(key, 0) + 1
         _tool_breakers.move_to_end(key) if key in _tool_breakers else None
-    result_seen = False
     result_success = False
     result_failure = False
 
     def report_result(result: Any) -> None:
-        nonlocal result_seen, result_success, result_failure
-        result_seen = True
-        result_success = isinstance(result, dict) and result.get("success") is True
+        from app.domain.task_lifecycle.results import (
+            execution_result_error,
+            execution_result_requires_reconciliation,
+        )
+
+        nonlocal result_success, result_failure
+        result_success = bool(
+            isinstance(result, dict)
+            and result.get("success") is True
+            and not execution_result_error(result)
+            and not execution_result_requires_reconciliation(result)
+        )
+        # Contract or unknown-result receipts are not infra health evidence.
         result_failure = _transient_tool_failure(result=result)
 
     completed = False
@@ -345,9 +364,9 @@ def tool_execution_slot(action_key: str, *, tenant_id: str = "shared"):
         completed = True
     finally:
         if not completed:
+            result_success = False
             exc = sys.exc_info()[1]
             result_failure = exc is not None and _transient_tool_failure(error=exc)
-            result_seen = True
         with _tool_gate_lock:
             _tool_inflight = max(0, _tool_inflight - 1)
             tenant_remaining = _tool_inflight_by_tenant.get(tenant, 0) - 1
@@ -360,24 +379,39 @@ def tool_execution_slot(action_key: str, *, tenant_id: str = "shared"):
                 _tool_inflight_by_action.pop(key, None)
             else:
                 _tool_inflight_by_action[key] = remaining
-            if result_success:
-                _tool_breakers.pop(key, None)
-            elif result_failure:
-                _record_tool_result_locked(key, True, threshold)
-            elif result_seen:
-                # A definitive upstream response proves the service is reachable;
-                # only consecutive transient faults should keep the circuit open.
-                _tool_breakers.pop(key, None)
+            current = _tool_breakers.get(key)
+            if current is not None and current[3] == generation:
+                if result_failure:
+                    _record_tool_result_locked(key, True, threshold)
+                elif result_success:
+                    _tool_breakers[key] = (
+                        0,
+                        0.0,
+                        False,
+                        next(_tool_breaker_generations) if probe else generation,
+                    )
+                elif probe:
+                    # Missing, queued or programmer-error outcomes are not health
+                    # evidence. Release the probe into cooldown, never leave it stuck.
+                    _tool_breakers[key] = (
+                        failures,
+                        time.monotonic(),
+                        False,
+                        next(_tool_breaker_generations),
+                    )
+            while len(_tool_breakers) > 10_000:
+                _tool_breakers.popitem(last=False)
 
 
 def _record_tool_result_locked(action_key: str, failure: bool, threshold: int) -> None:
     if not failure:
         return
-    failures, opened_at, _probing = _tool_breakers.get(action_key, (0, 0.0, False))
+    failures, opened_at, _probing, generation = _tool_breakers[action_key]
     failures += 1
     if failures >= threshold:
         opened_at = time.monotonic()
-    _tool_breakers[action_key] = (failures, opened_at, False)
+        generation = next(_tool_breaker_generations)
+    _tool_breakers[action_key] = (failures, opened_at, False, generation)
     _tool_breakers.move_to_end(action_key)
     while len(_tool_breakers) > 10_000:
         _tool_breakers.popitem(last=False)

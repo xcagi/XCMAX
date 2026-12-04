@@ -40,6 +40,29 @@ def _batch_write_row(child: str, phase_count: int) -> dict:
             "verified": True,
             "run_id": child,
             "task_id": f"task-{child}",
+            "verification": {
+                "status": "verified",
+                "accepted": True,
+                "steps": [
+                    {
+                        "status": "verified",
+                        "accepted": True,
+                        "checks": [
+                            {
+                                "source": "workbook_qc",
+                                "status": "passed",
+                                "evidence": {
+                                    "sections": {"conformance": "pass"},
+                                    "cell_changes": {
+                                        "scan_complete": True,
+                                        "groups": [{"count": 1}],
+                                    },
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
         },
     }
 
@@ -56,6 +79,45 @@ def _write_goal(goal_id: str, source: str, evidence_id: str) -> dict:
     }
 
 
+def test_derived_failure_view_keeps_original_success_evidence_digest():
+    run = AgentRun(user_id="71", message="写入日期", run_id="run-existing-success")
+    contract = build_goal_contract(run)
+    row = _batch_write_row("child-existing-success", 1)
+    original = goal_evidence_snapshot(contract, [row], "已完成")
+    row["receipt"]["definitive_failure"] = False
+    assert goal_evidence_snapshot(contract, [row], "已完成") == original
+    # A contradictory classification or changed original evidence remains bound.
+    row["receipt"]["definitive_failure"] = True
+    assert goal_evidence_snapshot(contract, [row], "已完成")["digest"] != original["digest"]
+    row["receipt"]["definitive_failure"] = False
+    row["receipt"]["verification"]["steps"][0]["checks"][0]["evidence"]["sections"][
+        "conformance"
+    ] = "fail"
+    assert goal_evidence_snapshot(contract, [row], "已完成")["digest"] != original["digest"]
+
+
+def test_derived_failure_view_never_drops_original_no_effect_proof():
+    run = AgentRun(user_id="71", message="写入日期", run_id="run-original-rejection")
+    contract = build_goal_contract(run)
+    row = _batch_write_row("child-original-rejection", 1)
+    row["state"] = "failed"
+    row["receipt"].update(
+        status="failed",
+        success=False,
+        verified=False,
+        verification={"status": "failed", "accepted": False, "steps": []},
+        execution={"outcome": "not_executed", "committed": False, "effect": "none"},
+    )
+    original = goal_evidence_snapshot(contract, [row], "原写入未执行")
+    row["receipt"]["definitive_failure"] = True
+    assert goal_evidence_snapshot(contract, [row], "原写入未执行") == original
+    row["receipt"]["execution"]["committed"] = True
+    changed = goal_evidence_snapshot(contract, [row], "原写入未执行")
+    assert changed["digest"] != original["digest"]
+    assert changed["evidence"][0]["receipt"]["definitive_failure"] is True
+    assert changed["evidence"][0]["receipt"]["execution"]["committed"] is True
+
+
 def test_batch_write_receipt_backs_as_many_atomic_goals_as_verified_changes():
     message = "写入日期，写入金额，设置金额公式"
     run = AgentRun(user_id="71", message=message, run_id="run-batch")
@@ -66,6 +128,8 @@ def test_batch_write_receipt_backs_as_many_atomic_goals_as_verified_changes():
         "accepted": True,
         "steps": [
             {
+                "status": "verified",
+                "accepted": True,
                 "checks": [
                     {
                         "source": "workbook_qc",
@@ -75,7 +139,7 @@ def test_batch_write_receipt_backs_as_many_atomic_goals_as_verified_changes():
                             "cell_changes": {"scan_complete": True, "groups": [{"count": 3}]},
                         },
                     }
-                ]
+                ],
             }
         ],
     }

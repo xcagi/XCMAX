@@ -149,16 +149,8 @@ def test_identity_override_and_mod_scope_do_not_change_principal(
 
 
 @pytest.mark.parametrize("mod_id", ["", "inventory-mod"], ids=["host", "signed-mod"])
-def test_inventory_query_uses_bound_database_despite_ambient_mod(
-    trusted_actor, monkeypatch, tmp_path, mod_id
-):
-    import json
-
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
+def test_inventory_query_uses_bound_tenant_despite_ambient_mod(trusted_actor, monkeypatch, mod_id):
     from app import db as db_module
-    from app.db.db_base import Base
     from app.db.models import InventoryTransaction, Product, Warehouse
     from app.request_active_mod_ctx import (
         get_request_active_mod_id,
@@ -169,42 +161,37 @@ def test_inventory_query_uses_bound_database_despite_ambient_mod(
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(mod_id=mod_id, permissions=["tool.inventory.query_transactions"])
-    mod_engine = create_engine(f"sqlite:///{tmp_path / 'inventory-mod.sqlite'}")
-    Base.metadata.create_all(mod_engine)
-    mod_sessions = sessionmaker(bind=mod_engine)
-    monkeypatch.setenv(
-        "XCAGI_MOD_DATABASE_URLS", json.dumps({"inventory-mod": str(mod_engine.url)})
-    )
+    ambient = trusted_actor(tenant_id=99)
     monkeypatch.setattr(db_module, "_get_test_db_manager", lambda: None)
     monkeypatch.setattr("app.db.session.SessionLocal", db_module.SessionLocal)
-    try:
-        for factory, label in ((actor.factory, "HOST"), (mod_sessions, "MOD")):
-            with tenant_scope(actor.tenant_id), factory.begin() as db:
-                product = Product(name=label, model_number=label)
-                warehouse = Warehouse(code=label, name=label, status="active")
-                db.add_all([product, warehouse])
-                db.flush()
-                db.add(
-                    InventoryTransaction(
-                        transaction_type="in",
-                        product_id=product.id,
-                        warehouse_id=warehouse.id,
-                        quantity=1,
-                        transaction_date=utc_now_naive(),
-                    )
+    for owner, label in ((actor, "SIGNED"), (ambient, "AMBIENT")):
+        with tenant_scope(owner.tenant_id), owner.factory.begin() as db:
+            product = Product(name=label, model_number=label, tenant_id=owner.tenant_id)
+            warehouse = Warehouse(
+                code=label, name=label, status="active", tenant_id=owner.tenant_id
+            )
+            db.add_all([product, warehouse])
+            db.flush()
+            db.add(
+                InventoryTransaction(
+                    transaction_type="in",
+                    product_id=product.id,
+                    warehouse_id=warehouse.id,
+                    quantity=1,
+                    transaction_date=utc_now_naive(),
+                    tenant_id=owner.tenant_id,
                 )
-        token = set_request_active_mod_id("inventory-mod")
-        try:
-            with tenant_scope(99):
-                result = execute(actor, tool="inventory", action="query_transactions")
-                assert get_request_active_mod_id() == "inventory-mod"
-                assert current_tenant_id() == 99
-            assert result["success"] is True, result
-            assert [row["product_name"] for row in result["data"]] == ["MOD" if mod_id else "HOST"]
-        finally:
-            reset_request_active_mod_id(token)
+            )
+    token = set_request_active_mod_id("ambient-mod")
+    try:
+        with tenant_scope(ambient.tenant_id):
+            result = execute(actor, tool="inventory", action="query_transactions")
+            assert get_request_active_mod_id() == "ambient-mod"
+            assert current_tenant_id() == ambient.tenant_id
+        assert result["success"] is True, result
+        assert [row["product_name"] for row in result["data"]] == ["SIGNED"]
     finally:
-        mod_engine.dispose()
+        reset_request_active_mod_id(token)
 
 
 @pytest.mark.parametrize("sku", ["enterprise", "personal"])

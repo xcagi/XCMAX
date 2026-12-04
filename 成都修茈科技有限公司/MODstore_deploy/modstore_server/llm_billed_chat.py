@@ -20,6 +20,9 @@ from modstore_server.llm_billed_once import (
     failed_chat_route_detail,
 )
 from modstore_server.llm_billed_once import run_billed_llm_chat_once as _run_billed_llm_chat_once
+from modstore_server.llm_billed_once import (
+    validate_response_format,
+)
 from modstore_server.llm_billing import (
     JavaWalletClient,
     WalletHold,
@@ -157,17 +160,22 @@ async def run_billed_llm_chat(
     model: str,
     messages: list[dict[str, Any]],
     max_tokens: Optional[int] = None,
+    response_format: dict[str, Any] | None = None,
     conversation_id: Optional[int] = None,
     allow_failover: bool = True,
     route_snapshot: ChatRouteSnapshot | None = None,
     client_request_id: str | None = None,
     client_request_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    try:
+        validate_response_format(response_format)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     row = None
     if client_request_id:
         if not ledger.KEY_PATTERN.fullmatch(client_request_id):
             raise HTTPException(422, "模型请求键无效")
-        digest = ledger.request_digest(
+        identity = (
             client_request_payload
             if client_request_payload is not None
             else {
@@ -180,6 +188,9 @@ async def run_billed_llm_chat(
                 "allow_failover": allow_failover,
             }
         )
+        if response_format is not None:
+            identity = {**identity, "response_format": response_format}
+        digest = ledger.request_digest(identity)
         outcome, value = ledger.begin(
             db, int(user.id), client_request_id, digest, _chat_total_deadline_s()
         )
@@ -208,6 +219,7 @@ async def run_billed_llm_chat(
             model=model,
             messages=messages,
             max_tokens=max_tokens,
+            response_format=response_format,
             conversation_id=conversation_id,
             allow_failover=allow_failover,
             route_snapshot=route_snapshot,
@@ -230,6 +242,7 @@ async def _run_sync_attempts(
     model: str,
     messages: list[dict[str, Any]],
     max_tokens: Optional[int] = None,
+    response_format: dict[str, Any] | None = None,
     conversation_id: Optional[int] = None,
     allow_failover: bool = True,
     route_snapshot: ChatRouteSnapshot | None = None,
@@ -238,7 +251,7 @@ async def _run_sync_attempts(
     """执行一轮 LLM 对话并完成钱包预授权/结算；配额/限流时可自动切换备用模型。"""
     primary = route_snapshot or resolve_chat_route_snapshot(db, user.id, provider, model)
     primary_provider, primary_model = primary.provider, primary.model
-    if allow_failover and route_snapshot is None:
+    if allow_failover and route_snapshot is None and response_format is None:
         candidates = await list_chat_failover_candidates(
             db,
             int(user.id),
@@ -275,6 +288,7 @@ async def _run_sync_attempts(
                 model=mdl,
                 messages=messages,
                 max_tokens=max_tokens,
+                response_format=response_format,
                 conversation_id=conversation_id,
                 route_snapshot=snapshots[prov, mdl],
                 upstream_timeout_s=max(5.0, min(remaining, 90.0)),

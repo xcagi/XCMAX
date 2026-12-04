@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.infrastructure.document_parsing.errors import DocumentSourceError
+from app.infrastructure.document_parsing.request_budget import request_timeout
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 MAX_BYTES = 5 * 1024 * 1024
@@ -74,7 +75,7 @@ def fetch_document(ref: str, *, getter=None) -> FetchedYuqueDoc:
         getter = requests.get
     url = f"{base}/api/v2/repos/{namespace}/docs/{slug}"
     try:
-        response = getter(url, headers=headers, timeout=TIMEOUT_S)
+        response = getter(url, headers=headers, timeout=request_timeout(TIMEOUT_S))
     except BOUNDARY_ERRORS as exc:
         _LOGGER.exception("Yuque request failed")
         raise DocumentSourceError("语雀请求失败") from exc

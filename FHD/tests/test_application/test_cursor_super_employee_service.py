@@ -41,7 +41,7 @@ def test_cursor_super_employee_invoke_writes_outbox_when_dispatch_not_configured
     # here so this test verifies the intended "dispatch not configured -> outbox -> queued"
     # contract deterministically on any machine (CI without a CLI, or a dev box with one).
     monkeypatch.setattr(svc, "_cli_reply_body", lambda text, context: "")
-    result = svc.invoke(user_id=1, message="修复登录问题", context={"source": "test"})
+    result = svc._invoke_native(user_id=1, message="修复登录问题", context={"source": "test"})
 
     dispatch = result["dispatch"]
     assert dispatch["status"] == "queued"
@@ -65,7 +65,7 @@ def test_cursor_super_employee_answers_identity_without_dispatch(tmp_path: Path,
         storage_root=tmp_path,
         cursor_cli_runner=fake_cursor_runner("我是 Cursor，一个真实接入的编程助手。", seen),
     )
-    result = svc.invoke(user_id=1, message="你是谁")
+    result = svc._invoke_native(user_id=1, message="你是谁")
 
     assert result["dispatch"]["status"] == "completed"
     assert result["dispatch"]["dispatcher"] == "cursor_agent_direct"
@@ -159,7 +159,7 @@ def test_cursor_super_employee_dispatches_to_para_cursor_device(tmp_path: Path, 
         http_client_factory=lambda: httpx.Client(transport=transport),
     )
 
-    result = svc.invoke(user_id=1, message="修复管理端登录问题", context={"source": "test"})
+    result = svc._invoke_native(user_id=1, message="修复管理端登录问题", context={"source": "test"})
 
     dispatch = result["dispatch"]
     assert dispatch["status"] == "accepted"

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.infrastructure.document_parsing.errors import DocumentSourceError
+from app.infrastructure.document_parsing.request_budget import request_timeout
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 MAX_BYTES = 5 * 1024 * 1024
@@ -68,7 +69,7 @@ def _tenant_token(base: str, poster) -> str:
         response = poster(
             f"{base}/open-apis/auth/v3/tenant_access_token/internal",
             json={"app_id": app_id, "app_secret": secret},
-            timeout=TIMEOUT_S,
+            timeout=request_timeout(TIMEOUT_S),
         )
     except BOUNDARY_ERRORS as exc:
         _LOGGER.exception("Feishu authentication request failed")
@@ -116,7 +117,7 @@ def fetch_document(document_id: str, *, getter=None, poster=None) -> FetchedFeis
         response = getter(
             url,
             headers={"Authorization": f"Bearer {token}"},
-            timeout=TIMEOUT_S,
+            timeout=request_timeout(TIMEOUT_S),
         )
     except BOUNDARY_ERRORS as exc:
         _LOGGER.exception("Feishu document request failed")

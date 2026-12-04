@@ -203,3 +203,164 @@ def test_indexer_does_not_classify_programming_error_as_ingest_failure(
             indexer._sync_grant(grant["id"], 7, 1)
         assert caught.value is error
         assert indexer._existing_document(grant["id"], 7, 1, str(path)) is None
+
+
+def test_automatic_file_sources_require_current_device_and_active_owner(tmp_path, monkeypatch):
+    from app.db.models.local_file import LocalFileGrant
+    from app.db.models.user import User
+    from app.db.session import get_db
+
+    monkeypatch.setattr("app.utils.deployment.is_desktop_mode", lambda: True)
+    monkeypatch.setattr(
+        "app.utils.device_system.device_identity.get_stable_device_id", lambda: "local-device"
+    )
+    monkeypatch.setattr(
+        "app.infrastructure.enterprise_cognition_events.install_source_observer", lambda: None
+    )
+    scheduled = []
+    monkeypatch.setattr(indexer, "request_sync", lambda *args: scheduled.append(args) or True)
+    with tenant_scope(1), get_db() as db:
+        db.add(User(id=807, username="file-owner", password="hash", tenant_id=1, is_active=True))
+        for device, active in (
+            ("local-device", True),
+            ("remote-device", True),
+            ("", True),
+            ("local-device", False),
+        ):
+            db.add(
+                LocalFileGrant(
+                    owner_user_id=807,
+                    device_id=device,
+                    root_path=str(tmp_path / str(len(db.new))),
+                    is_active=active,
+                )
+            )
+        db.commit()
+        local = (
+            db.query(LocalFileGrant)
+            .filter(LocalFileGrant.device_id == "local-device", LocalFileGrant.is_active.is_(True))
+            .one()
+        )
+        expected = (local.id, 807, 1)
+    status = indexer.schedule_local_file_observations()
+    assert scheduled == [expected]
+    assert status["unbound_grants"] == 1
+    assert status["status"] == "device_binding_required"
+    monkeypatch.setattr("app.utils.deployment.is_desktop_mode", lambda: False)
+    scheduled.clear()
+    assert indexer.schedule_local_file_observations()["status"] == "not_desktop"
+    assert scheduled == []
+
+
+def test_new_grants_bind_host_without_adopting_foreign_grant(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.utils.deployment.is_desktop_mode", lambda: True)
+    monkeypatch.setattr(
+        "app.utils.device_system.device_identity.get_stable_device_id", lambda: "local-device"
+    )
+    with tenant_scope(1):
+        grant = service.create_grant(owner_id=7, tenant=1, mode="folder", root_path=str(tmp_path))
+        assert grant["device_id"] == "local-device"
+        monkeypatch.setattr(
+            "app.utils.device_system.device_identity.get_stable_device_id", lambda: "other-device"
+        )
+        with pytest.raises(service.LocalFileAccessError) as exc:
+            service.create_grant(owner_id=7, tenant=1, mode="folder", root_path=str(tmp_path))
+        assert exc.value.code == "local_file_device_mismatch"
+        assert (
+            service.get_grant(owner_id=7, tenant=1, grant_id=grant["id"]).device_id
+            == "local-device"
+        )
+        assert not indexer._still_active(grant["id"], 7, 1)
+
+
+def test_file_change_evidence_survives_bus_outage_and_duplicate_signals(tmp_path, monkeypatch):
+    import json
+
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from app.application.local_file_access import indexer as observation
+    from app.db.models.neuro_event_log import NeuroEventLog
+    from app.db.session import get_host_db
+    from app.infrastructure import enterprise_cognition_events as sources
+    from app.neuro_bus.events.events_base import NeuroEvent
+
+    class Dataset:
+        def ingest_document(self, **kwargs):
+            return {"success": True, "document": {"document_id": kwargs["document_id"]}}
+
+        def delete_document(self, *args, **kwargs):
+            return {"success": True}
+
+    monkeypatch.setattr(
+        "app.application.dataset_rag_app_service.get_dataset_rag_app_service", Dataset
+    )
+    monkeypatch.setattr(
+        "app.neuro_bus.application_neuro_bridge.publish_neuro_event", lambda *args: False
+    )
+    sources.install_source_observer()
+    try:
+        with tenant_scope(1):
+            grant = service.create_grant(
+                owner_id=7, tenant=1, mode="folder", root_path=str(tmp_path)
+            )
+            path = _write(tmp_path / "observed.txt", "first")
+            indexer._sync_grant(grant["id"], 7, 1)
+            path.write_text("second", encoding="utf-8")
+            indexer._sync_grant(grant["id"], 7, 1)
+            path.unlink()
+            indexer._sync_grant(grant["id"], 7, 1)
+        with get_host_db() as db:
+            rows = (
+                db.query(NeuroEventLog)
+                .filter(NeuroEventLog.event_type == observation.FILE_EVENT)
+                .order_by(NeuroEventLog.id)
+                .all()
+            )
+            assert len(rows) == 3
+            assert all(row.side_effect == "observation_pending" for row in rows)
+            bodies = [json.loads(row.payload) for row in rows]
+            for row, body in zip(rows, bodies, strict=True):
+                envelope = body["observation"]
+                assert envelope["protocol"] == "xcagi.observation.v1"
+                assert envelope["sequence"] == row.id
+                assert envelope["run_id"] == envelope["task_id"] == ""
+                assert envelope["payload"]["evidence_scope"] == "local_file_index_row"
+                assert envelope["owner_id"] == "7" and envelope["tenant_id"] == "1"
+                assert envelope["evidence_refs"][0]["id"] == row.id
+            assert bodies[0]["sha256"] != bodies[1]["sha256"]
+            assert bodies[2]["status"] == "deleted"
+            assert str(tmp_path) not in "".join(row.payload for row in rows)
+            first = {**bodies[0], "event_log_id": rows[0].id}
+        tampered = {**first, "tenant_id": 999}
+        assert not observation.consume_file_observation(
+            NeuroEvent(observation.FILE_EVENT, tampered)
+        )
+        assert observation.consume_file_observation(NeuroEvent(observation.FILE_EVENT, first))
+        assert not observation.consume_file_observation(NeuroEvent(observation.FILE_EVENT, first))
+        assert observation.reconcile_file_observations() == 2
+        assert observation.reconcile_file_observations() == 0
+        from app.db.models.local_file import LocalFileDocument
+
+        with tenant_scope(1), get_host_db() as db:
+            original = (
+                db.query(LocalFileDocument).filter(LocalFileDocument.grant_id == grant["id"]).one()
+            )
+            original.status = "error"
+            db.flush()
+            db.rollback()
+        with get_host_db() as db:
+            assert (
+                db.query(NeuroEventLog)
+                .filter(NeuroEventLog.event_type == observation.FILE_EVENT)
+                .count()
+                == 3
+            )
+    finally:
+        for name, handler in (
+            ("after_flush", sources._capture),
+            ("after_flush_postexec", sources._finalize_file_observations),
+            ("after_commit", sources._committed),
+            ("after_soft_rollback", sources._rolled_back),
+        ):
+            event.remove(Session, name, handler)

@@ -40,6 +40,7 @@ from app.application.shipment_excel_elt_security import (
 from app.application.workflow.approval_policy import WorkflowApprovalPolicy
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from app.db.models.elt import EltRun, EltRunRow, EltUpload
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.infrastructure.tenant_scope import current_tenant_id, tenant_scope
 from app.utils.logging.audit_logger import audit_log
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -301,7 +302,13 @@ def _audit(
 
 
 def _run_employee(
-    employee_id: str, task: str, payload: dict[str, Any], workspace: Path, *, user_id: int
+    employee_id: str,
+    task: str,
+    payload: dict[str, Any],
+    workspace: Path,
+    *,
+    user_id: int,
+    runtime_context: dict[str, Any],
 ) -> dict[str, Any]:
     pack = load_employee_pack_from_disk(employee_id)
     result = execute_employee_task_local(
@@ -310,7 +317,7 @@ def _run_employee(
         {**payload, "skip_collaboration": True, "workspace_root": str(workspace)},
         user_id=user_id,
         workspace_root=str(workspace),
-        runtime_context={"employee_collaboration_skip": True},
+        runtime_context={**runtime_context, "employee_collaboration_skip": True},
     )
     return {"pack": {"id": pack["pack_id"], "version": pack["version"]}, "result": result}
 
@@ -408,20 +415,14 @@ def reject_cross_module_task(run_id: str, reason: str) -> AgentRun | None:
     run = orchestrator.get_run(str(run_id or ""))
     if run is None:
         return None
-    if run.status not in {"completed", "failed", "cancelled", "rejected"}:
+    if run.status not in AGENT_TERMINAL_STATES:
         run.status = "rejected"
         run.error = str(reason or "审批已拒绝")[:500]
         run.add_event("approval.rejected", run.error, {"run_id": run.run_id})
         orchestrator.save_run(run)
     queue = get_task_execution_repository()
     current = queue.get(run.run_id)
-    if current is not None and current.state not in {
-        "succeeded",
-        "failed",
-        "rejected",
-        "cancelled",
-        "timed_out",
-    }:
+    if current is not None and current.state not in AGENT_TERMINAL_STATES:
         queue.transition(run.run_id, "rejected", error_code="approval_rejected")
     return orchestrator.get_run(run.run_id) or run
 

@@ -3,7 +3,7 @@
 
 SSOT（单一真相源）:
   - FHD/config/duty_roster.json        编制结构（areas + departments）
-  - FHD/mods/_employees/*/manifest.json 员工元数据（name / description / area）
+  - FHD/{mods,mods_admin}/_employees/*/manifest.json 员工元数据（name / description / area）
 
 派生文件（由本脚本生成，禁止人手修改）:
   1. 成都修茈科技有限公司/MODstore_deploy/modstore_server/duty_roster.py (marker 区块)
@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FHD = ROOT / "FHD"
 MODSTORE_DEPLOY = ROOT / "成都修茈科技有限公司" / "MODstore_deploy"
 SSOT_JSON = FHD / "config" / "duty_roster.json"
-MANIFESTS_DIR = FHD / "mods" / "_employees"
+MANIFESTS_DIRS = tuple(FHD / name / "_employees" for name in ("mods", "mods_admin"))
 
 TARGETS = {
     "modstore": MODSTORE_DEPLOY / "modstore_server" / "duty_roster.py",
@@ -61,8 +61,8 @@ TARGETS = {
 }
 
 # CI SSOT 标识
-SSOT_HEADER_PY = "# CI SSOT: generated from FHD/config/duty_roster.json + mods/_employees/*/manifest.json — DO NOT EDIT BY HAND"
-SSOT_HEADER_TS = "// CI SSOT: generated from FHD/config/duty_roster.json + mods/_employees/*/manifest.json — DO NOT EDIT BY HAND"
+SSOT_HEADER_PY = "# CI SSOT: generated from FHD/config/duty_roster.json + FHD/{mods,mods_admin}/_employees/*/manifest.json — DO NOT EDIT BY HAND"
+SSOT_HEADER_TS = "// CI SSOT: generated from FHD/config/duty_roster.json + FHD/{mods,mods_admin}/_employees/*/manifest.json — DO NOT EDIT BY HAND"
 
 # marker 区块标记
 MARKER_BEGIN = "# CI SSOT BEGIN"
@@ -101,17 +101,12 @@ def load_duty_roster() -> dict[str, Any]:
 def scan_employee_manifests() -> dict[str, dict[str, str]]:
     """扫描员工包 manifest，返回 {id: {name, description, area}}。"""
     result: dict[str, dict[str, str]] = {}
-    if not MANIFESTS_DIR.is_dir():
-        return result
-    for child in sorted(MANIFESTS_DIR.iterdir()):
-        mp = child / "manifest.json"
-        if not mp.is_file():
-            continue
+    for mp in sorted(path for root in MANIFESTS_DIRS for path in root.glob("*/manifest.json")):
         try:
             m = json.loads(mp.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
-        mid = str(m.get("id") or child.name).strip()
+        mid = str(m.get("id") or mp.parent.name).strip()
         if not mid:
             continue
         ev2 = m.get("employee_config_v2") or {}
@@ -354,7 +349,7 @@ def gen_ts_role_labels(
     """生成 YUANGON_PKG_ROLE_LABELS（只含编制内员工）。"""
     lines = [
         "/**",
-        " * 编制员工中文名（来源于 mods/_employees 下各 manifest.json 的 name 字段）。",
+        " * 编制员工中文名（来源于 mods 与 mods_admin 的 _employees 下各 manifest.json 的 name 字段）。",
         " */",
         "export const YUANGON_PKG_ROLE_LABELS: Record<string, string> = {",
     ]
@@ -371,7 +366,7 @@ def gen_ts_descriptions(
     """生成 YUANGON_PKG_DESCRIPTIONS（只含编制内员工）。"""
     lines = [
         "/**",
-        " * 编制员工说明（来源于 mods/_employees 下各 manifest.json 的 description 字段）。",
+        " * 编制员工说明（来源于 mods 与 mods_admin 的 _employees 下各 manifest.json 的 description 字段）。",
         " */",
         "export const YUANGON_PKG_DESCRIPTIONS: Record<string, string> = {",
     ]
@@ -453,7 +448,7 @@ def generate_frontend_yuangon_duty_roster_ts(
     return f"""{SSOT_HEADER_TS}
 /**
  * 编制矩阵（CI SSOT 生成，禁止人手修改）。
- * 来源：FHD/config/duty_roster.json + mods/_employees 下各 manifest.json
+ * 来源：FHD/config/duty_roster.json + mods 与 mods_admin 的 _employees 下各 manifest.json
  * 生成命令：python scripts/dev/sync_duty_roster.py --generate --target frontend
  */
 

@@ -20,7 +20,6 @@ from app.application.agent_orchestrator import tool_permission as permissions
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator, _runtime_dependencies
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-from app.application.employee_runtime.executor import execute_employee_task_local
 from app.db.models.purchase_unit import PurchaseUnit
 from app.domain.task_lifecycle.adapters import canonicalize
 from tests.fixtures.employee_closed_loop import (
@@ -30,7 +29,6 @@ from tests.fixtures.employee_closed_loop import (
     ClosedLoopRun,
     _customer_row,
     _grade,
-    _note_runtime,
     _now,
     _orders,
     _retest_evidence_path,
@@ -430,10 +428,14 @@ def _execute_closed_loop(loop: Acceptance) -> None:
 
     from app.application.agent_orchestrator.task_execution_repository import (
         InMemoryTaskExecutionRepository,
+        get_task_execution_repository,
+        set_task_execution_repository_for_tests,
     )
     from app.domain.task_lifecycle.control import TaskLifecycleError
 
+    original_queue = get_task_execution_repository()
     queue = InMemoryTaskExecutionRepository(approval_timeout_seconds=1)
+    set_task_execution_repository_for_tests(queue)
     rejected = AgentRun(user_id="11", message="reject me", status="queued")
     rejected.metadata["runtime_context"] = {"tenant_id": "11"}
     queue.enqueue(rejected)
@@ -496,6 +498,7 @@ def _execute_closed_loop(loop: Acceptance) -> None:
         f"task {stranger.run_id} server_rejected={denied} state={queue.get(stranger.run_id).state}",
         task_id=stranger.run_id,
     )
+    set_task_execution_repository_for_tests(original_queue)
 
     from app.application.agent_orchestrator.approval_grant import (
         ApprovalGrantError,
@@ -574,118 +577,64 @@ def _execute_closed_loop(loop: Acceptance) -> None:
 
     verify_customer_authorization_and_recovery(loop)
 
-    workspace = loop.tmp / "handoff"
-    workspace.mkdir()
-    for employee_id in ("employee-a", "employee-b"):
-        folder = workspace / "employees"
-        folder.mkdir(exist_ok=True)
-        (folder / f"{employee_id}.json").write_text(
-            json.dumps(
-                {"employee_id": employee_id, "tenant_id": "11", "available": True},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-    started = execute_employee_task_local(
-        "employee-a",
-        "查询本月客户订单，分析销售，生成 Excel，并给出业务摘要",
-        {
-            "continuity_action": "start",
-            "workspace_root": str(workspace),
-            "tenant_id": "11",
-            "user_id": "11",
-            "goal": "查询本月客户订单，分析销售，生成 Excel，并给出业务摘要",
-            "steps": [
-                {"tool": "list_customers", "params": {"filters": {"keyword": "闭环指定客户甲"}}}
-            ],
-        },
-        user_id=11,
-        workspace_root=str(workspace),
-        runtime_context=loop.context("e25-start"),
+    from tests.fixtures.employee_business_chain import (
+        run_business_chain,
+        run_customer_handoff,
     )
-    parent_id = str(started.get("task_id") or "")
-    _note_runtime(loop, started, task_id=parent_id, action="start")
-    handed = execute_employee_task_local(
-        "employee-a",
-        "交给员工乙",
-        {
-            "continuity_action": "handoff",
-            "workspace_root": str(workspace),
-            "tenant_id": "11",
-            "user_id": "11",
-            "task_id": parent_id,
-            "target_employee": "employee-b",
-            "permissions": ["sales.query", "customers.query"],
-            "delegated_tool": "customers",
-            "delegated_action": "query",
-            "delegated_params": {"keyword": "闭环指定客户甲"},
-            "effect": {"goal": started.get("task", {}).get("goal")},
-        },
-        user_id=11,
-        workspace_root=str(workspace),
-        runtime_context=loop.context(parent_id),
-    )
-    handoff = handed.get("handoff") or {}
-    _note_runtime(loop, handed, task_id=parent_id, action="handoff")
-    e25_ok = (
-        handoff.get("status") == "succeeded"
-        and handoff.get("goal")
-        and handoff.get("target_employee") == "employee-b"
-    )
-    loop.settle(
-        "E25",
-        "PASS" if e25_ok else "FAIL",
-        f"parent {parent_id} handoff_status={handoff.get('status')} error={handoff.get('error_code') or handed.get('error_code')}",
-        task_id=parent_id,
-    )
-    from tests.fixtures.employee_business_chain import run_business_chain
 
-    for item, fail_last in (("E26", False), ("E27", True)):
-        proof = run_business_chain(loop.tmp / item.lower(), fail_last_hop=fail_last)
+    handoff = run_customer_handoff(
+        factory, loop.context("e25"), keyword="闭环指定客户甲", plan_id="e25-customer-handoff"
+    )
+    handoff["complete"] = handoff["complete"] and all(
+        any(row.get("id") == customer_id for row in receipt["output"].get("data", []))
+        for receipt in handoff["receipts"]
+    )
+    proofs = [
+        ("E25", handoff),
+        ("E26", run_business_chain(loop.tmp / "e26")),
+        ("E27", run_business_chain(loop.tmp / "e27", fail_last_hop=True)),
+    ]
+    for item, proof in proofs:
         task_id = proof["task_id"]
-        if fail_last:
-            _note_runtime(loop, proof["first_result"], task_id=task_id, action="chain_failed_hop")
-        _note_runtime(
-            loop, proof["result"], task_id=task_id, action="retry_handoff" if fail_last else "chain"
-        )
         for receipt in proof["receipts"]:
-            result = receipt["result"]
-            output = result["final_output"]["node_outputs"]["handoff-work"]
-            calls = result["final_output"].get("tool_calls") or []
-            loop.chain.append(
-                {
-                    "at": _now(),
-                    "task_id": task_id,
-                    "parent_task_id": task_id,
-                    "child_task_id": receipt["child_task_id"],
-                    "tool_call_id": str(calls[0].get("call_id") or "") if calls else "",
-                    "employee_id": receipt["employee_id"],
-                    "tool_id": result["tool_id"],
-                    "tool_version": "2",
-                    "action": result["action"],
-                    "tenant_id": receipt["tenant_id"],
-                    "idempotency_key": "",
-                    "approval_id": "",
-                    "request": result["params"],
-                    "response": output,
-                    "execution_status": receipt["execution_status"],
-                    "database_before": {},
-                    "database_after": {},
-                    "artifact_hash": proof["artifacts"][0]["sha256"]
-                    if result["action"] == "export" and proof["artifacts"]
-                    else "",
-                    "audit_log": output.get("audit"),
-                }
-            )
-        passed = proof["complete"] and (not fail_last or proof["recovered"])
+            for call in receipt["tool_calls"]:
+                loop.chain.append(
+                    {
+                        "at": _now(),
+                        "task_id": task_id,
+                        "parent_task_id": receipt["parent_task_id"],
+                        "child_task_id": receipt["run_id"] if receipt["parent_run_id"] else "",
+                        "tool_call_id": call["call_id"],
+                        "employee_id": receipt["employee_id"],
+                        "tool_id": call["tool_id"],
+                        "tool_version": "2",
+                        "action": call["action"],
+                        "tenant_id": receipt["tenant_id"],
+                        "idempotency_key": str(
+                            call.get("metadata", {}).get("idempotency_key") or ""
+                        ),
+                        "approval_id": receipt["approval_id"],
+                        "request": call["params"],
+                        "response": call["output"],
+                        "execution_status": call["status"],
+                        "database_before": {},
+                        "database_after": {},
+                        "artifact_hash": proof["artifacts"][0]["sha256"]
+                        if call["action"] == "export" and proof.get("artifacts")
+                        else "",
+                        "audit_log": call["output"].get("audit"),
+                        "receipt_source": "canonical_sql_run",
+                    }
+                )
+        passed = proof["complete"] and (item != "E27" or proof["recovered"])
         loop.settle(
             item,
             "PASS" if passed else "FAIL",
-            f"task {task_id} workers={len(proof['receipts'])} xlsx={len(proof['artifacts'])} recovered={proof['recovered']} error={proof['error'] or 'none'}",
+            f"canonical task {task_id} employees={len(proof['receipts'])} recovered={proof.get('recovered', False)} error={proof.get('error') or 'none'}",
             task_id=task_id,
-            child_task_ids=[row["child_task_id"] for row in proof["receipts"]],
-            artifacts=proof["artifacts"],
-            sales_summary=proof["summary"],
+            child_task_ids=[row["run_id"] for row in proof["receipts"] if row["parent_run_id"]],
+            artifacts=proof.get("artifacts", []),
+            sales_summary=proof.get("summary", {}),
         )
 
     from tests.fixtures.employee_execution_faults import (
@@ -695,10 +644,12 @@ def _execute_closed_loop(loop: Acceptance) -> None:
 
     timeout = observe_tool_timeout(loop.tmp, loop.context("e28"))
     e28_verdict = judge_tool_timeout(
+        receipt=timeout["output"],
+        replay_blocked=timeout["replay_blocked"],
         **{
             key: timeout[key]
             for key in ("process_started", "process_exited", "resources_released", "task_state")
-        }
+        },
     )
     if timeout["output"].get("retryable") is not False:
         e28_verdict = "FAIL"
@@ -940,6 +891,31 @@ def test_e28_timeout_before_start_is_not_success() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "change",
+    [None, "error_code", "success", "outcome", "retryable", "reconciliation_required", "fence"],
+)
+def test_e28_unknown_requires_deadline_receipt_and_replay_fence(change) -> None:
+    receipt = {
+        "error_code": "tool_timeout_unknown",
+        "success": False,
+        "outcome": "unknown",
+        "retryable": False,
+        "reconciliation_required": True,
+    }
+    if change is not None:
+        receipt.pop(change, None)
+    verdict = judge_tool_timeout(
+        process_started=True,
+        process_exited=True,
+        resources_released=True,
+        task_state="unknown",
+        receipt=receipt,
+        replay_blocked=change != "fence",
+    )
+    assert verdict == ("PASS" if change is None else "FAIL")
+
+
 def test_e29_json_name_search_is_not_verification() -> None:
     name = "闭环已提交不可当取消"
     blob = json.dumps(
@@ -1051,12 +1027,14 @@ def test_live_run_keeps_spawn_worker_importable(monkeypatch, tmp_path) -> None:
         run.close()
 
 
-def test_failed_live_run_does_not_leave_a_deleted_database_registered() -> None:
-    from app.application.agent_orchestrator.task_execution_repository import locate_task_execution
+def test_failed_live_run_restores_the_callers_queue_authority(monkeypatch) -> None:
+    from app.application.agent_orchestrator import task_execution_repository as queues
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
 
+    original = queues.InMemoryTaskExecutionRepository()
+    monkeypatch.setattr(queues, "_task_execution_repository", original)
     run = ClosedLoopRun()
     try:
         book = run.open_resources()
@@ -1067,4 +1045,5 @@ def test_failed_live_run_does_not_leave_a_deleted_database_registered() -> None:
     finally:
         run.close()
     assert retained is not None
-    assert locate_task_execution("after-failed-closed-loop") == (None, None)
+    assert queues.get_task_execution_repository() is original
+    assert queues.locate_task_execution("after-failed-closed-loop") == (None, None)

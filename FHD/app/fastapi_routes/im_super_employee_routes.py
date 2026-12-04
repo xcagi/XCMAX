@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 from starlette.concurrency import run_in_threadpool
 
+from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from app.infrastructure.auth.dependencies import CurrentUser, require_identified_user
 
 logger = logging.getLogger("app.fastapi_routes.im_routes")
@@ -74,6 +75,7 @@ async def codex_super_employee_invoke(
             (body or {}).get("workspace_id") or context.get("workspace_id") or "xcmax"
         )
         context = _facade().factory_context(workspace_id=workspace_id, base=context)
+        context = request_runtime_context(request, context)
         result = await run_in_threadpool(
             _facade().CodexSuperEmployeeService().invoke,
             user_id=uid,
@@ -134,6 +136,7 @@ def claude_super_employee_invoke(
             (body or {}).get("workspace_id") or context.get("workspace_id") or "xcmax"
         )
         context = _facade().factory_context(workspace_id=workspace_id, base=context)
+        context = request_runtime_context(request, context)
         result = (
             _facade()
             .ClaudeSuperEmployeeService()
@@ -257,6 +260,7 @@ def cursor_super_employee_invoke(
         text = str(body.get("message") or body.get("body") or "").strip()
         raw_context = body.get("context")
         context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
+        context = request_runtime_context(request, context)
         result = (
             _facade()
             .CursorSuperEmployeeService()
@@ -316,6 +320,7 @@ def trae_super_employee_invoke(
             (body or {}).get("workspace_id") or context.get("workspace_id") or "xcmax"
         )
         context = _facade().factory_context(workspace_id=workspace_id, base=context)
+        context = request_runtime_context(request, context)
         result = (
             _facade().TraeSuperEmployeeService().invoke(user_id=uid, message=text, context=context)
         )

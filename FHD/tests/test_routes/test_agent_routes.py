@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import copy
 import json
+import sqlite3
 import uuid
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 from app.application.agent_orchestrator import (
     AgentOrchestrator,
@@ -362,6 +364,173 @@ def _client(
     return TestClient(app, raise_server_exceptions=False)
 
 
+@pytest.fixture
+def delivery_route_boundary(monkeypatch):
+    from app.application.ai_chat import queued_chat_delivery
+
+    repository = get_agent_run_repository()
+    run = repository.save(
+        AgentRun(
+            user_id="u1",
+            message="private delivery boundary",
+            metadata={
+                "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+                "task_context": {"task_id": "delivery-route-task", "attempt": 2},
+            },
+        )
+    )
+    task = repository.get_task(user_id="u1", tenant_id="7", task_id="delivery-route-task")
+    original_run, original_task = run.to_dict(), task.to_dict()
+    # Positive session-authenticated SQL decisions are covered by
+    # test_xiaox_chat_delivery; these boundaries must reject before that service.
+    service = MagicMock(side_effect=AssertionError("delivery service must not be reached"))
+    monkeypatch.setattr(queued_chat_delivery, "delivery_acceptance", service)
+    monkeypatch.setattr(queued_chat_delivery, "decide_delivery", service)
+    yield run, task
+    service.assert_not_called()
+    assert repository.get(run.run_id).to_dict() == original_run
+    assert repository.get_task(user_id="u1", tenant_id="7", task_id=task.task_id).to_dict() == (
+        original_task
+    )
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("scope", ["anonymous", "user", "tenant", "mod"])
+def test_delivery_route_rejects_anonymous_and_foreign_scope(delivery_route_boundary, method, scope):
+    _run, task = delivery_route_boundary
+    client = _client(
+        user_id=None if scope == "anonymous" else "other" if scope == "user" else "u1",
+        tenant_id="8" if scope == "tenant" else "7",
+        mod_authorization={"mod_id": "mod-b" if scope == "mod" else "mod-a"},
+    )
+    response = client.request(
+        method,
+        f"/api/agent/tasks/{task.task_id}/delivery",
+        **(
+            {"json": {"decision": "accept", "request_id": "request", "manifest_sha256": "a" * 64}}
+            if method == "POST"
+            else {}
+        ),
+    )
+    assert response.status_code == (401 if scope == "anonymous" else 404), response.text
+    assert "private delivery boundary" not in response.text
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"decision": "deliver"},
+        {"request_id": ""},
+        {"request_id": "r" * 161},
+        {"manifest_sha256": "unverified"},
+        {"notes": "n" * 4001},
+        {"active_run_id": "different-run"},
+    ],
+)
+def test_delivery_route_rejects_invalid_body_before_service(delivery_route_boundary, invalid):
+    _run, task = delivery_route_boundary
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = client.post(
+        f"/api/agent/tasks/{task.task_id}/delivery",
+        json={
+            "decision": "accept",
+            "request_id": "request",
+            "manifest_sha256": "a" * 64,
+            **invalid,
+        },
+    )
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("change", ["missing", "run", "task", "attempt"])
+def test_delivery_route_rejects_stale_task_run_mapping(
+    delivery_route_boundary, monkeypatch, method, change
+):
+    run, task = delivery_route_boundary
+    stale = copy.deepcopy(run)
+    if change == "run":
+        stale.run_id = "historical-run"
+    elif change == "task":
+        stale.metadata["task_context"]["task_id"] = "another-task"
+    elif change == "attempt":
+        stale.metadata["task_context"]["attempt"] = 1
+    monkeypatch.setattr(
+        AgentOrchestrator, "get_run", lambda *_args: None if change == "missing" else stale
+    )
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = client.request(
+        method,
+        f"/api/agent/tasks/{task.task_id}/delivery",
+        **(
+            {"json": {"decision": "accept", "request_id": "request", "manifest_sha256": "a" * 64}}
+            if method == "POST"
+            else {}
+        ),
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "delivery_changed"
+
+
+@pytest.mark.parametrize(("code", "status"), [("owner_changed", 403), ("delivery_changed", 409)])
+def test_delivery_route_does_not_serialize_internal_exception(
+    delivery_route_boundary, monkeypatch, code, status
+):
+    from app.application.ai_chat import queued_chat_delivery
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    def reject(*_args):
+        raise XiaoxBindingError(code, "internal stack details at /private/test/task.py")
+
+    monkeypatch.setattr(queued_chat_delivery, "delivery_acceptance", reject)
+    _run, task = delivery_route_boundary
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = client.get(f"/api/agent/tasks/{task.task_id}/delivery")
+    assert response.status_code == status
+    assert response.json()["code"] == code
+    assert "internal stack details" not in response.text
+
+
+def test_original_call_receipts_share_authorized_run_readback():
+    from app.application.agent_orchestrator.run_models import LLMCall
+
+    repository = get_agent_run_repository()
+    run = AgentRun(
+        user_id="u1",
+        message="read original pending calls",
+        metadata={
+            "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+            "xiaox_runtime": {
+                "model_requests": {
+                    "original-model-request": {"state": "unknown", "model": "m", "attempt": 1}
+                }
+            },
+        },
+    )
+    run.llm_calls = [LLMCall(call_id="original-model-request", model="m", status="unknown")]
+    run.tool_calls = [
+        ToolCall("step", "node", "test", "write", output={"success": False, "outcome": "unknown"})
+    ]
+    repository.save(run)
+    original = repository.get(run.run_id).to_dict()
+    owner = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = owner.get(f"/api/agent/runs/{run.run_id}")
+    assert response.status_code == 200
+    receipts = response.json()["data"]["call_receipts"]
+    assert {row["kind"] for row in receipts} == {"model", "tool"}
+    assert all(row["execution"]["status"] == "unknown" for row in receipts)
+    assert len([row for row in receipts if row["request_id"] == "original-model-request"]) == 1
+    for client in (
+        _client(user_id="other", tenant_id="7", mod_authorization={"mod_id": "mod-a"}),
+        _client(tenant_id="8", mod_authorization={"mod_id": "mod-a"}),
+        _client(tenant_id="7", mod_authorization={"mod_id": "mod-b"}),
+    ):
+        denied = client.get(f"/api/agent/runs/{run.run_id}")
+        assert denied.status_code == 403
+        assert "original-model-request" not in denied.text
+    assert repository.get(run.run_id).to_dict() == original
+
+
 def test_retry_rejects_recovery_state_without_legacy_non_retryable_flag():
     repository = get_agent_run_repository()
     run = AgentRun(
@@ -432,14 +601,71 @@ def _seed_legacy_run(*, user_id="u1", runtime_context=None, write=False, enqueue
     return run
 
 
-def test_get_and_list_historical_agent_run(local_tools, trusted_actor, monkeypatch) -> None:
+@pytest.fixture
+def route_read_source(tmp_path, monkeypatch):
+    """Keep lifecycle fixtures backed by a separate tenant-scoped read connection."""
+    from app.domain.shared_services.tools_workflow_erp import _registered_router_customers
+    from app.domain.shared_services.tools_workflow_erp_master import _registered_router_products
+    from app.infrastructure.tenant_scope import current_tenant_id, tenant_scope
+
+    def prepare(actor, entity, rows, keyword):
+        source = tmp_path / "original-read.sqlite3"
+        with sqlite3.connect(source) as db:
+            db.execute("CREATE TABLE records (tenant_id INTEGER, payload TEXT)")
+            db.executemany(
+                "INSERT INTO records VALUES (?, ?)",
+                [(actor.tenant_id, json.dumps(row, ensure_ascii=False)) for row in rows]
+                + [(actor.tenant_id + 1, json.dumps({"private": keyword}, ensure_ascii=False))],
+            )
+        queries = []
+
+        def read(*, keyword, page, per_page, **_filters):
+            tenant = current_tenant_id()
+            assert tenant == actor.tenant_id
+            queries.append((tenant, keyword, page, per_page))
+            with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as db:
+                data = [
+                    json.loads(row[0])
+                    for row in db.execute(
+                        "SELECT payload FROM records WHERE tenant_id = ? AND payload LIKE ? "
+                        "ORDER BY rowid LIMIT ? OFFSET ?",
+                        (tenant, f"%{keyword}%", per_page, (page - 1) * per_page),
+                    )
+                ]
+            return {"success": True, "data": data, "total": len(data)}
+
+        service = SimpleNamespace(get_products=read, get_all=read)
+        monkeypatch.setattr(
+            "app.services.get_products_service"
+            if entity == "products"
+            else "app.application.get_customer_app_service",
+            lambda: service,
+        )
+        router = (
+            _registered_router_products if entity == "products" else _registered_router_customers
+        )
+        with tenant_scope(actor.tenant_id):
+            output = router("query", {"keyword": keyword}, actor.context, "admin", "")
+        assert output["data"] == rows
+        queries.clear()
+        return output, queries
+
+    return prepare
+
+
+def test_get_and_list_historical_agent_run(
+    local_tools, trusted_actor, monkeypatch, route_read_source
+) -> None:
     get_agent_run_repository().clear()
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(user_id=17, role="admin")
     client = _client(actor=actor)
+    source_output, source_reads = route_read_source(
+        actor, "products", [{"model_number": "XG-5003"}], "XG-5003"
+    )
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": [{"model_number": "XG-5003"}]},
+        return_value=source_output,
     ) as mock_execute:
         queued = _seed_legacy_run(
             user_id=str(actor.user_id),
@@ -458,6 +684,8 @@ def test_get_and_list_historical_agent_run(local_tools, trusted_actor, monkeypat
     assert mock_execute.call_args.args[:2] == ("business_db", "read")
     assert mock_execute.call_args.args[2]["_runtime_context"]["run_id"] == run["run_id"]
     assert run["tool_calls"][0]["output"]["data"] == [{"model_number": "XG-5003"}]
+    assert run["tool_calls"][0]["metadata"]["verification"]["status"] == "verified"
+    assert source_reads == [(actor.tenant_id, "XG-5003", 1, 20)]
 
     get_response = client.get(f"/api/agent/runs/{run['run_id']}")
     assert get_response.status_code == 200
@@ -574,9 +802,15 @@ def test_record_observed_tool_rejects_write_or_unknown_tools() -> None:
 )
 def test_observed_receipt_classification_survives_sql_storage_and_bounded_view(trusted_actor, case):
     from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
 
     actor = trusted_actor(role="admin")
     set_agent_run_repository_for_tests(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    set_task_execution_repository_for_tests(
+        SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    )
     output = {"success": True}
     if case == "deep_unknown":
         child = {"outcome_unknown": True}
@@ -1145,15 +1379,18 @@ def test_agent_route_internal_failure_returns_stable_public_message() -> None:
     }
 
 
-def test_pause_resume_and_cancel_historical_run(local_tools, trusted_actor, monkeypatch) -> None:
+def test_pause_resume_and_cancel_historical_run(
+    local_tools, trusted_actor, monkeypatch, route_read_source
+) -> None:
     get_agent_run_repository().clear()
     clear_run_controls_for_tests()
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(user_id=17, role="admin")
     client = _client(actor=actor)
+    source_output, source_reads = route_read_source(actor, "products", [], "XG-5003")
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": []},
+        return_value=source_output,
     ) as execute:
         created = _seed_legacy_run(
             user_id=str(actor.user_id), runtime_context=actor.context, enqueue=False
@@ -1170,6 +1407,8 @@ def test_pause_resume_and_cancel_historical_run(local_tools, trusted_actor, monk
         assert resumed_response.json()["data"]["status"] == "queued"
         resumed = _drain_background_run(created["run_id"]).to_dict()
         assert resumed["status"] == "completed"
+        assert resumed["tool_calls"][0]["metadata"]["verification"]["status"] == "verified"
+        assert source_reads == [(actor.tenant_id, "XG-5003", 1, 20)]
         execute.assert_called_once()
 
         second = _seed_legacy_run(
@@ -1504,13 +1743,16 @@ def test_task_ssot_lists_details_and_archives_per_tenant() -> None:
 
 
 def test_completed_workspace_result_is_durably_marked_read_per_tenant(
-    local_tools, trusted_actor, monkeypatch
+    local_tools, trusted_actor, monkeypatch, route_read_source
 ) -> None:
     repository = get_agent_run_repository()
     repository.clear()
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(user_id=17, tenant_id=7, role="admin")
     client = _client(actor=actor)
+    source_output, source_reads = route_read_source(
+        actor, "customers", [{"name": "客户B"}], "客户B"
+    )
     body = {
         "task_id": "workspace-result-001",
         "title": "客户B销售结果",
@@ -1527,11 +1769,14 @@ def test_completed_workspace_result_is_durably_marked_read_per_tenant(
     assert approved.json()["data"]["status"] == "queued"
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": [{"name": "客户B"}]},
+        return_value=source_output,
     ) as execute:
         run = _drain_background_run(created["run_id"])
     assert run.status == "completed", run.error
     assert run.steps[0].status == run.tool_calls[0].status == "completed"
+    assert run.tool_calls[0].metadata["verification"]["status"] == "verified"
+    assert run.tool_calls[0].output["data"] == [{"name": "客户B"}]
+    assert source_reads == [(actor.tenant_id, "客户B", 1, 20)]
     execute.assert_called_once()
 
     unread = client.get("/api/agent/tasks").json()["data"][0]
@@ -1605,6 +1850,179 @@ def test_task_center_stream_emits_tenant_scoped_snapshot() -> None:
         "completed_count": 0,
         "overall_percent": 0,
     }
+
+
+@pytest.mark.parametrize(
+    "case,approval,attention",
+    [
+        ("pending", "pending", "approval_required"),
+        ("partial_dimensions", "pending", "approval_required"),
+        ("current_dimensions", "pending", "approval_required"),
+        ("clarification", "not_required", "input_required"),
+        ("generic_wait", "not_required", ""),
+        ("read", "not_required", ""),
+        ("cancelled", "not_required", ""),
+        ("missing", "unknown", ""),
+        ("foreign_tenant", "unknown", ""),
+        ("foreign_user", "unknown", ""),
+        ("foreign_task", "unknown", ""),
+        ("foreign_mod", "unknown", ""),
+        ("old_attempt", "unknown", ""),
+    ],
+    ids=lambda value: value if value not in {"pending", "unknown", "not_required", ""} else None,
+)
+def test_legacy_sql_task_read_projection(tmp_path, case, approval, attention):
+    from dataclasses import asdict
+
+    from sqlalchemy import create_engine, event, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.task_models import AgentTask
+    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+    from app.domain.task_lifecycle.results import STATE_DIMENSION_FIELDS
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy-task.db'}")
+    factory = sessionmaker(bind=engine)
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    set_agent_run_repository_for_tests(runs)
+    set_task_execution_repository_for_tests(queue)
+    runs.list_tasks(user_id="u1")
+    queue.list_for_run_ids(["legacy-run"])
+    status = {"read": "completed", "cancelled": "cancelled"}.get(case, "waiting_user")
+    run = AgentRun(user_id="u1", message="原审批步骤", status=status)
+    run.metadata = {
+        "task_context": {"task_id": "legacy-task", "attempt": 1},
+        "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+    }
+    step = AgentStep(node_id="original", tool_id="customers", action="create", risk="high")
+    step.status = {"read": "completed", "cancelled": "skipped"}.get(case, "waiting_user")
+    if case == "clarification":
+        step.tool_id, step.action = "clarify", "ask"
+    elif case == "generic_wait":
+        step.risk = "low"
+    run.steps = [step]
+    task = AgentTask(
+        task_id="legacy-task",
+        user_id="u1",
+        tenant_id="7",
+        title="升级前已有任务",
+        status=status,
+        attention_state="" if case in {"read", "cancelled"} else "approval_required",
+        active_run_id=run.run_id,
+        root_run_id=run.run_id,
+        conversation_id="original-conversation",
+        metadata={"read_at": "2026-01-01T01:02:03Z"} if case == "read" else {},
+    )
+    if case == "partial_dimensions":
+        task.metadata["state_dimensions"] = {"execution_status": "waiting"}
+    elif case == "current_dimensions":
+        task.metadata["state_dimensions"] = run_state_dimensions(run)
+    elif case == "missing":
+        task.active_run_id = "missing-current-run"
+    elif case == "foreign_tenant":
+        run.metadata["runtime_context"]["tenant_id"] = "other-tenant"
+    elif case == "foreign_user":
+        run.user_id = "other-user"
+    elif case in {"foreign_task", "foreign_mod"}:
+        run.metadata["task_context"]["task_id"] = "other-task"
+        if case == "foreign_mod":
+            run.metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "other-mod"
+    elif case == "old_attempt":
+        task.attempt = 2
+    payload = run.to_dict()
+    for key in (*STATE_DIMENSION_FIELDS, "state_protocol"):
+        payload.pop(key, None)
+    with factory.begin() as db:
+        db.add(
+            AgentRunRecord(
+                run_id=run.run_id,
+                user_id=run.user_id,
+                status=run.status,
+                message=run.message,
+                payload_json=json.dumps(payload),
+                created_at=run.created_at,
+                updated_at=run.updated_at,
+            )
+        )
+        # Seed the pre-upgrade SQL row directly; save(run)/task_from_run would
+        # already persist the new dimensions and hide this compatibility seam.
+        records = [task]
+        if case in {"foreign_task", "foreign_mod"}:
+            records.append(
+                AgentTask(task_id="other-task", user_id="u1", tenant_id="7", title="other")
+            )
+        for record in records:
+            values = asdict(record)
+            values["metadata_json"] = json.dumps(values.pop("metadata"))
+            db.add(AgentTaskRecord(**values))
+
+    def stored_rows():
+        with engine.connect() as connection:
+            return tuple(
+                connection.execute(select(model.__table__)).all()
+                for model in (AgentRunRecord, AgentTaskRecord)
+            )
+
+    before = stored_rows()
+    writes = []
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cursor, statement, *args: (
+            writes.append(statement)
+            if statement.lstrip().split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}
+            else None
+        ),
+    )
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    with patch.object(AgentOrchestrator, "execute_dispatched_run") as execute:
+        detail = client.get("/api/agent/tasks/legacy-task")
+        listing = client.get("/api/agent/tasks")
+        if case == "current_dimensions":
+            with patch.object(
+                SQLAlchemyAgentRunRepository,
+                "get",
+                side_effect=AssertionError("modern SSE must not refetch runs"),
+            ):
+                streamed = client.get("/api/agent/tasks/events/stream?once=true")
+        else:
+            streamed = client.get("/api/agent/tasks/events/stream?once=true")
+        execute.assert_not_called()
+    assert detail.status_code == listing.status_code == streamed.status_code == 200
+    snapshot = json.loads(
+        next(line[6:] for line in streamed.text.splitlines() if line.startswith("data: ["))
+    )
+    views = [
+        detail.json()["data"],
+        *(
+            next(item for item in rows if item["task_id"] == task.task_id)
+            for rows in (listing.json()["data"], snapshot)
+        ),
+    ]
+    for view in views:
+        assert view["approval_status"] == approval
+        assert view["approval_required"] is (approval == "pending")
+        assert view["attention_state"] == attention
+        assert view["status"] == task.status
+        assert view["active_run_id"] == task.active_run_id
+        assert view["attempt"] == task.attempt
+        assert view["unread_count"] == 0
+        assert view["metadata"].get("read_at") == task.metadata.get("read_at")
+    if approval == "unknown":
+        for view in views[:2]:
+            assert view["active_run"] is None
+            assert view["capabilities"] == {}
+    else:
+        assert views[0]["capabilities"]["approve"] is (approval == "pending")
+    assert stored_rows() == before
+    assert writes == []
+    engine.dispose()
 
 
 @pytest.mark.parametrize(

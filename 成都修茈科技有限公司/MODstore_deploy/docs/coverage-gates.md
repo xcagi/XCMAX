@@ -28,6 +28,8 @@
 
 ## 合并前检查
 
+PR 使用实际 merge 第一父提交中的 `FHD/config/ci_test_scopes.json`，运行关联 Python 文件及其原 `release_gate` 子集。原 collector 校验每个选中测试、原提交和 full/behavior 报告；未映射路径、缺失报告、被筛掉的测试或零成功用例均阻断。改动的 `modman` / `modstore_server` 源码按 base/source 配置较高地板校验行与分支合计覆盖率（当前 40%），报告明确为范围数据，不上传为全局覆盖率。Java 及共享员工测试按原关联路径触发；非 PR 保留表中全量门禁。
+
 - 改支付 / webhook / 履约路径：本地 `pytest tests/test_coverage_gates.py` + 相关模块 `pytest --cov=... --cov-fail-under=80`
 - PR 描述附 CI `ci-backend-python` 与 `ci-payment-java` 链接或覆盖率截图
 

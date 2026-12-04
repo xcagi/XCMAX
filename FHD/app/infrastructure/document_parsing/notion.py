@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.infrastructure.document_parsing.errors import DocumentSourceError
+from app.infrastructure.document_parsing.request_budget import request_timeout
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 MAX_BYTES = 5 * 1024 * 1024
@@ -122,7 +123,7 @@ def _page_title(page: dict) -> str:
 
 def _get_json(getter, url: str, headers: dict[str, str]) -> dict:
     try:
-        response = getter(url, headers=headers, timeout=TIMEOUT_S)
+        response = getter(url, headers=headers, timeout=request_timeout(TIMEOUT_S))
     except BOUNDARY_ERRORS as exc:
         _LOGGER.exception("Notion request failed")
         raise DocumentSourceError("Notion 请求失败") from exc

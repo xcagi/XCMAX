@@ -300,6 +300,7 @@ def test_image_markdown_targets_are_encoded_by_the_active_adapter():
 
 def _image_receipt(name, **output):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from tests.fixtures.xiaox_goal_review import receipt
 
     row = {
         "call_id": name,
@@ -314,6 +315,7 @@ def _image_receipt(name, **output):
             "status": "completed",
             "success": True,
             "verified": True,
+            "verification": receipt(name, read_only=False)["receipt"]["verification"],
             "result": {
                 "success": True,
                 "images": [f"https://example.test/{name}.png"],
@@ -346,6 +348,12 @@ def _image_runtime_response(rows, *, reviewed=False):
 
     run = AgentRun(user_id="1", message="生成图片", run_id="image-run")
     contract = build_goal_contract(run)
+    if reviewed:
+        from tests.fixtures.xiaox_goal_review import freeze_inventory
+
+        run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+        inventory = freeze_inventory(run, [{"source": "生成图片", "kind": "write"}])
+        contract = run.metadata["runtime_goal_contract"]
     result = base_runtime_result(run.run_id)
     result["output"] = "已核对图片生成回执。"
     result["artifacts"] = [{"artifact_type": "image", "uri": "https://example.test/saved.png"}]
@@ -356,7 +364,7 @@ def _image_runtime_response(rows, *, reviewed=False):
             {
                 "goals": [
                     {
-                        "goal_id": "images",
+                        "goal_id": inventory["goals"][0]["goal_id"],
                         "source_id": "request",
                         "source": "生成图片",
                         "kind": "write",

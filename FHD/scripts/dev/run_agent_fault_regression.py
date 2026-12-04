@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import math
 import os
 import subprocess
 import sys
@@ -104,6 +105,29 @@ CONTRACT_CASES = {
         APP
         + "test_xiaox_chat_delivery.py::test_delivery_cannot_publish_snapshot_cancelled_after_scan",
     ),
+    "C04": (
+        "tests/test_replanning_local_outcomes.py",
+        "tests/test_neuro_bus/test_replanning_experience.py"
+        "::test_original_local_outcome_writer_reaches_sql_feedback_without_routing_credit",
+        "tests/test_neuro_bus/test_replanning_experience.py"
+        "::test_original_local_outcome_loses_training_authority_when_original_source_is_removed",
+        "tests/test_neuro_bus/test_replanning_consumer.py",
+    ),
+}
+MEASURED_CASES = {
+    "lease_takeover": (
+        WORKERS + "::test_random_checkpoint_kill_preserves_progress_and_has_one_takeover",
+        "eligible lease (injected expiry clock) to verified SQL takeover",
+    ),
+    "queue_reconciliation": (
+        WORKERS + "::test_sqlite_write_lock_retries_in_dispatcher_without_losing_task",
+        "SQLite unlock to verified original cancelled queue state",
+    ),
+    "side_effect_protection": (
+        "tests/stability/test_continuity_fault_injection.py"
+        "::test_committed_effect_with_lost_receipt_is_never_replayed",
+        "toxic removal to SQL readback and verified replay protection; outcome remains unknown",
+    ),
 }
 _DESELECTED = 0
 
@@ -139,8 +163,8 @@ def _matches(case, selector: str) -> bool:
     return actual == prefix or actual.startswith(prefix + ".")
 
 
-def summarize_faults(path: Path, collection: Path, matrix: dict | None = None) -> dict:
-    """Reject omissions, skips, xfails and failures using native pytest JUnit."""
+def _native_cases(path: Path, collection: Path) -> list:
+    """Require exactly the native collection, including every parameter and no deselection."""
     cases = list(ElementTree.parse(path).getroot().iter("testcase"))
     collected = json.loads(collection.read_text())
     expected_ids = {
@@ -160,6 +184,12 @@ def summarize_faults(path: Path, collection: Path, matrix: dict | None = None) -
         or set(actual_ids) != expected_ids
     ):
         raise ValueError("fault matrix was deselected, duplicated or not completely executed")
+    return cases
+
+
+def summarize_faults(path: Path, collection: Path, matrix: dict | None = None) -> dict:
+    """Reject omissions, skips, xfails and failures using native pytest JUnit."""
+    cases = _native_cases(path, collection)
     groups = {}
     for key, expected in (CASES if matrix is None else matrix).items():
         selected = [case for case in cases if any(_matches(case, item) for item in expected)]
@@ -176,6 +206,154 @@ def summarize_faults(path: Path, collection: Path, matrix: dict | None = None) -
             "missing": missing,
         }
     return groups
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate measurement field")
+    return result
+
+
+def _measurement(case, scope):
+    values = case.findall("./properties/property[@name='xcagi.recovery_006']")
+    if len(values) != 1:
+        raise ValueError("requires exactly one automatic SQL measurement")
+    sample = json.loads(values[0].attrib["value"], object_pairs_hook=_unique_fields)
+    if not isinstance(sample, dict) or set(sample) != {
+        "evidence_kind",
+        "scope",
+        "outcome",
+        "duration_seconds",
+        "identity_before",
+        "identity_after",
+        "completed_step_ids_before_fault",
+        "completed_step_ids_after_recovery",
+        "effect_counts",
+    }:
+        raise ValueError("incomplete or unexpected measurement fields")
+    protection = scope == "side_effect_protection"
+    duration = sample["duration_seconds"]
+    if (
+        sample["evidence_kind"] != "measured_engineering_fixture"
+        or sample["scope"] != scope
+        or sample["outcome"] != ("protected_unknown" if protection else "recovered")
+        or type(duration) not in (int, float)
+        or not math.isfinite(duration)
+        or duration < 0
+    ):
+        raise ValueError("invalid measurement scope, outcome or monotonic duration")
+    identity_keys = (
+        {"ledger_scope_key", "fingerprint"}
+        if protection
+        else {"run_id", "task_id", "user_id", "tenant_id"}
+    )
+    for name in ("identity_before", "identity_after"):
+        identity = sample[name]
+        if (
+            not isinstance(identity, dict)
+            or set(identity) != identity_keys
+            or any(
+                not isinstance(value, str) or (not value and key != "tenant_id")
+                for key, value in identity.items()
+            )
+        ):
+            raise ValueError("invalid original SQL identity")
+    for name in ("completed_step_ids_before_fault", "completed_step_ids_after_recovery"):
+        steps = sample[name]
+        if protection:
+            if steps is not None:
+                raise ValueError("external-effect fixture does not measure task checkpoints")
+        elif (
+            not isinstance(steps, list)
+            or any(not isinstance(step, str) or not step for step in steps)
+            or len(steps) != len(set(steps))
+        ):
+            raise ValueError("invalid SQL checkpoint step identities")
+    effects = sample["effect_counts"]
+    if protection:
+        if (
+            not isinstance(effects, dict)
+            or not effects
+            or any(not key or type(count) is not int or count < 1 for key, count in effects.items())
+        ):
+            raise ValueError("invalid committed external SQL effect counts")
+    elif effects is not None:
+        raise ValueError("queue fixture does not measure business effects")
+    return sample
+
+
+def summarize_recovery(path: Path, collection: Path) -> dict:
+    """Collect actual fixture observations, never synthesize production recovery evidence."""
+    cases = _native_cases(path, collection)
+    groups = {}
+    for scope, (selector, timing_scope) in MEASURED_CASES.items():
+        selected = [case for case in cases if _matches(case, selector)]
+        samples, unknown = [], []
+        failed = any(
+            case.find("failure") is not None or case.find("error") is not None for case in selected
+        )
+        for case in selected:
+            node = case.attrib["classname"] + "." + case.attrib["name"]
+            try:
+                if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+                    raise ValueError("fixture failed, skipped or xfailed")
+                samples.append({"nodeid": node, **_measurement(case, scope)})
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                unknown.append({"nodeid": node, "reason": str(error)})
+        complete = bool(selected) and not unknown
+        identities = [s["identity_before"] == s["identity_after"] for s in samples]
+        retained = sum(identities)
+        progress = [
+            len(
+                set(s["completed_step_ids_before_fault"])
+                - set(s["completed_step_ids_after_recovery"])
+            )
+            for s in samples
+            if s["completed_step_ids_before_fault"] is not None
+        ]
+        duplicates = [
+            sum(count - 1 for count in s["effect_counts"].values())
+            for s in samples
+            if s["effect_counts"] is not None
+        ]
+        failed = failed or retained < len(samples) or any(progress) or any(duplicates)
+        durations = [s["duration_seconds"] for s in samples]
+        groups[scope] = {
+            "status": "FAIL" if failed else "MEASURED" if complete else "BLOCKED",
+            "timing_scope": timing_scope,
+            "collected_cases": len(selected),
+            "measured_cases": len(samples),
+            "missing": [] if selected else [selector],
+            "unknown": unknown,
+            "metrics": {
+                "recovery_success_percent": (
+                    100
+                    * sum(kept and not lost for kept, lost in zip(identities, progress))
+                    / len(selected)
+                    if complete and scope != "side_effect_protection"
+                    else None
+                ),
+                "identity_retained_percent": 100 * retained / len(selected) if complete else None,
+                "confirmed_progress_lost": sum(progress) if complete and progress else None,
+                "duplicate_business_effects": sum(duplicates) if complete and duplicates else None,
+                "mean_duration_seconds": sum(durations) / len(durations) if complete else None,
+                "max_duration_seconds": max(durations) if complete else None,
+            },
+            "samples": samples,
+        }
+    return {
+        "evidence_kind": "measured_engineering_fixture",
+        "production_acceptance": False,
+        "status": (
+            "FAIL"
+            if any(g["status"] == "FAIL" for g in groups.values())
+            else "MEASURED"
+            if all(g["status"] == "MEASURED" for g in groups.values())
+            else "BLOCKED"
+        ),
+        "groups": groups,
+    }
 
 
 def verify_real_model(directory: Path, source_sha: str) -> dict:
@@ -210,7 +388,10 @@ def run_pytest(command: list[str], environment: dict[str, str]) -> int:
     with subprocess.Popen(command, cwd=ROOT, env=environment) as process:
         owned = psutil.Process(process.pid)
         try:
-            return process.wait(timeout=1200)
+            # Contracts-only measured 1182s on the last green SHA, 18s under the
+            # previous 1200s cap, so a slightly slower runner killed pytest mid
+            # test and left no junit. 1800s fits the 35-minute contract job.
+            return process.wait(timeout=1800)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             # Only this invocation's Process identities; never a machine-wide
             # worker name/PID search. Leave enough room inside the CI job limit.
@@ -259,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             "sqlalchemy",
             "httpx",
             "langgraph",
+            "torch",
             *(() if args.contracts_only else ("hypothesis",)),
         )
     }
@@ -288,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
             "addopts=-p no:xdist --import-mode=importlib",
             "-o",
             "xfail_strict=true",
+            "-o",
+            "junit_family=xunit1",
             *selectors(matrix),
             "-q",
             "--no-cov",
@@ -296,10 +480,25 @@ def main(argv: list[str] | None = None) -> int:
         ],
         environment,
     )
+    recovery = {
+        "status": "NOT_REQUESTED",
+        "evidence_kind": "measured_engineering_fixture",
+        "production_acceptance": False,
+        "reason": "contracts_only_excludes_recovery_measurements",
+    }
     try:
         groups = summarize_faults(junit, collection, matrix)
+        if not args.contracts_only:
+            recovery = summarize_recovery(junit, collection)
     except (OSError, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
         groups = {key: {"status": "BLOCKED", "reason": str(error)} for key in matrix}
+        if not args.contracts_only:
+            recovery = {
+                "status": "BLOCKED",
+                "evidence_kind": "measured_engineering_fixture",
+                "production_acceptance": False,
+                "reason": str(error),
+            }
     after = evidence_identity(Path(__file__), execution_mode=execution_mode)
     unchanged = all(identity[key] == after[key] for key in ("source_sha", "dataset_sha256"))
     matrix_passed = bool(groups) and all(g["status"] == "PASS" for g in groups.values())
@@ -322,7 +521,8 @@ def main(argv: list[str] | None = None) -> int:
         and bool(CONTRACT_CASES)
         and all(groups[key]["status"] == "PASS" for key in CONTRACT_CASES)
     )
-    faults_passed = matrix_passed and not args.contracts_only
+    faults_passed = matrix_passed and not args.contracts_only and recovery["status"] == "MEASURED"
+    selected_passed = contracts_passed if args.contracts_only else faults_passed
     accepted = faults_passed and clean and groups["J10"]["status"] == "PASS"
     report = {
         **identity,
@@ -339,9 +539,16 @@ def main(argv: list[str] | None = None) -> int:
         "collection": trial_artifact(collection) if collection.is_file() else None,
         "groups": groups,
         "contracts_passed": contracts_passed,
+        "recovery_006": recovery,
         "faults_passed": faults_passed,
         "wg10_accepted": accepted,
-        "status": "PASS" if accepted else "FAIL" if not matrix_passed else "BLOCKED",
+        "status": (
+            "PASS"
+            if accepted
+            else "BLOCKED"
+            if selected_passed or (matrix_passed and recovery["status"] == "BLOCKED")
+            else "FAIL"
+        ),
     }
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -356,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
     )
-    return 0 if accepted or ((args.faults_only or args.contracts_only) and matrix_passed) else 1
+    return 0 if accepted or ((args.faults_only or args.contracts_only) and selected_passed) else 1
 
 
 if __name__ == "__main__":

@@ -257,3 +257,36 @@ def task_context_of(run: AgentRun) -> dict[str, Any]:
 
 
 __all__ = ["apply_task_context", "build_task_context", "task_context_of"]
+
+
+class SourceTaskIdentityError(ValueError):
+    pass
+
+
+def source_task_context(run: AgentRun) -> dict[str, Any]:
+    """Learning may use only the task identity frozen on its exact SQL source."""
+    task = run.metadata.get("task_context")
+    if (
+        not isinstance(task, dict)
+        or not isinstance(task.get("task_id"), str)
+        or not task["task_id"].strip()
+    ):
+        raise SourceTaskIdentityError("source_task_identity_unavailable")
+    root = task.get("root_run_id")
+    if isinstance(root, str) and root.strip():
+        return dict(task)
+    context = run.metadata.get("runtime_context") or {}
+    if (
+        "root_run_id" not in task
+        and isinstance(context, dict)
+        and run.intent != "xiaox.runtime"
+        and run.metadata.get("runtime_type") not in {"xiaox", "codex"}
+        and not any(
+            source.get(key)
+            for source in (task, context)
+            for key in ("parent_run_id", "parent_task_id", "root_run_id")
+        )
+    ):
+        # Older standalone sources identified their own root by the persisted run ID.
+        return {**task, "root_run_id": run.run_id}
+    raise SourceTaskIdentityError("source_task_identity_unavailable")

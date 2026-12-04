@@ -26,6 +26,7 @@ export interface AgentRunEvent extends ExecutionObservation {
   message?: string
   data?: Record<string, unknown>
   created_at?: string
+  sequence?: number
 }
 
 export interface AgentRunStep {
@@ -64,6 +65,7 @@ export interface AgentToolCall {
 
 export interface AgentArtifact {
   artifact_id: string
+  run_id?: string
   artifact_type?: string
   name?: string
   source?: string
@@ -74,7 +76,15 @@ export interface AgentArtifact {
   metadata?: Record<string, unknown>
 }
 
-export interface AgentRun {
+/** Independent observations from the original task ledger; never authorization. */
+export interface AgentStateDimensions {
+  execution_status?: string
+  approval_status?: string
+  verification_status?: string
+  delivery_status?: string
+}
+
+export interface AgentRun extends AgentStateDimensions {
   run_id: string
   user_id: string
   message: string
@@ -227,7 +237,7 @@ export interface AgentTaskProgressOverview {
   overall_percent: number
 }
 
-export interface AgentTaskSummary {
+export interface AgentTaskSummary extends AgentStateDimensions {
   task_id: string
   user_id: string
   tenant_id?: string
@@ -264,6 +274,45 @@ export interface AgentTaskListResponse extends ApiResponse<AgentTaskSummary[]> {
 
 export interface AgentTaskResponse extends ApiResponse<AgentTaskSummary> {}
 
+export interface AgentDeliveryManifest {
+  protocol: 'xcagi.delivery.v1'
+  run_id: string
+  task_id: string
+  scope: { user_id: string; tenant_id: string; mod_id: string }
+  goal_digest: string
+  verification_report_digest: string
+  evidence_digest: string
+  response_digest: string
+  result_digest: string
+  generation: number
+  artifacts: { run_id: string; artifact_id: string; sha256: string; name: string; uri: string }[]
+  manifest_sha256: string
+}
+
+export interface AgentDeliveryAcceptance {
+  decision: 'accept' | 'reject'
+  request_id: string
+  manifest_sha256: string
+  result_digest: string
+  decided_by: string
+  decided_at: string
+  notes: string
+  repair_requested: boolean
+  repair_blocked_reason?: string
+}
+
+export interface AgentDeliveryReview {
+  manifest: AgentDeliveryManifest
+  acceptance: AgentDeliveryAcceptance | null
+}
+
+export interface AgentDeliveryDecision {
+  decision: 'accept' | 'reject'
+  request_id: string
+  manifest_sha256: string
+  notes: string
+}
+
 export interface CreateAgentTaskPayload {
   task_id: string
   title: string
@@ -277,6 +326,10 @@ export interface CreateAgentTaskPayload {
 export const agentRunsApi = {
   downloadArtifact(runId: string, artifactId: string): Promise<Response> {
     return api.download(`/api/agent/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`)
+  },
+
+  downloadArtifactUrl(uri: string): Promise<Response> {
+    return api.download(uri)
   },
 
   createRun(payload: CreateAgentRunPayload): Promise<ApiResponse<AgentRun>> {
@@ -298,6 +351,16 @@ export const agentRunsApi = {
 
   markTaskRead(taskId: string): Promise<AgentTaskResponse> {
     return api.post<AgentTaskResponse>(`/api/agent/tasks/${encodeURIComponent(taskId)}/read`, {})
+  },
+
+  getTaskDelivery(taskId: string): Promise<ApiResponse<AgentDeliveryReview>> {
+    const url = `/api/agent/tasks/${encodeURIComponent(taskId)}/delivery`
+    return api.get<ApiResponse<AgentDeliveryReview>>(url, {}, { timeoutMs: 30_000, quiet: true, headers: getActiveExtensionModHeaders(url) })
+  },
+
+  decideTaskDelivery(taskId: string, decision: AgentDeliveryDecision): Promise<ApiResponse<AgentDeliveryReview>> {
+    const url = `/api/agent/tasks/${encodeURIComponent(taskId)}/delivery`
+    return api.post<ApiResponse<AgentDeliveryReview>>(url, decision, { timeoutMs: 30_000, quiet: true, headers: getActiveExtensionModHeaders(url) })
   },
 
   getTaskRuntime(): Promise<ApiResponse<AgentTaskRuntime>> {
@@ -350,8 +413,8 @@ export const agentRunsApi = {
     return api.post<AgentRunResponse>(url, {}, { timeoutMs: 30_000, quiet: true, headers: getActiveExtensionModHeaders(url) })
   },
 
-  getRun(runId: string): Promise<AgentRunResponse> {
-    return api.get<AgentRunResponse>(`/api/agent/runs/${encodeURIComponent(runId)}`, {}, { timeoutMs: 30_000, quiet: true })
+  getRun(runId: string, signal?: AbortSignal): Promise<AgentRunResponse> {
+    return api.get<AgentRunResponse>(`/api/agent/runs/${encodeURIComponent(runId)}`, {}, { timeoutMs: 30_000, quiet: true, ...(signal ? { signal } : {}) })
   },
 
   listRuns(params: { limit?: number } = {}): Promise<ApiResponse<AgentRun[]>> {

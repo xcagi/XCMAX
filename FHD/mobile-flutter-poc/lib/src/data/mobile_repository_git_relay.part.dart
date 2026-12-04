@@ -349,10 +349,12 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
         requireScope: requireScope);
     await requireScope();
     final toolLabel = toolLabelForRelayKind(relayKind);
-    onStatus?.call(
-      RelayTaskProgress(taskId: taskId, status: 'queued', toolLabel: toolLabel),
-    );
-    onToken?.call('思考中...');
+    if (task['canonical'] != true) {
+      onStatus?.call(
+        RelayTaskProgress(taskId: taskId, status: 'queued', toolLabel: toolLabel),
+      );
+      onToken?.call('思考中...');
+    }
     return _pollRelayTask(
       taskId: taskId,
       toolLabel: toolLabel,
@@ -362,6 +364,9 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
       isCancelled: isCancelled,
       requireScope: requireScope,
       baseUrl: '${dispatch['base_url']}', expectedConnectionBase: '${dispatch['connection_base']}',
+      initialStatus: task['canonical'] == true ? created : null,
+      clientRequestId: '${dispatch['client_request_id']}',
+      relayId: relayId, relayKind: relayKind,
     );
   }
 
@@ -398,7 +403,9 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     return _pollRelayTask(taskId: taskId, toolLabel: toolLabelForRelayKind('${task['kind'] ?? ''}'),
         conversationId: conversationId, requireScope: requireScope,
         onToken: onToken, onStatus: onStatus, isCancelled: isCancelled,
-        baseUrl: base, expectedConnectionBase: connection, initialStatus: status);
+        baseUrl: base, expectedConnectionBase: connection, initialStatus: status,
+        clientRequestId: key, relayId: relay,
+        relayKind: relayKindForConversation(conversationId));
   }
 
   Future<String> _pollRelayTask({
@@ -412,7 +419,11 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     String? baseUrl,
     String? expectedConnectionBase,
     MobileEnvelope<Map<String, Object?>>? initialStatus,
+    String? clientRequestId,
+    String? relayId,
+    String? relayKind,
   }) async {
+    var pollingTaskId = taskId;
     var lastStatus = '';
     for (var attempt = 0; attempt < 150; attempt += 1) {
       _throwIfCancelled(isCancelled);
@@ -422,7 +433,7 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
       late final MobileEnvelope<Map<String, Object?>> status;
       try {
         status = initialStatus ?? await _relayTaskStatusWithBackoff(
-          taskId,
+          pollingTaskId,
           isCancelled: isCancelled,
           requireScope: requireScope,
           baseUrl: baseUrl, expectedConnectionBase: expectedConnectionBase,
@@ -432,7 +443,7 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
         if (error is MobileApiException && [401, 403].contains(error.statusCode)) rethrow;
         throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
             message: '原中继任务回执暂不可读，请核对原任务，勿重复提交。',
-            body: {'task_id': taskId, 'execution_state': 'unknown', 'requires_reconciliation': true});
+            body: {'task_id': pollingTaskId, 'execution_state': 'unknown', 'requires_reconciliation': true});
       }
       await requireScope();
       final taskMap = _objectMap(status.data?['task']);
@@ -440,16 +451,38 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
           ? taskMap
           : status.data ?? const <String, Object?>{};
       final currentStatus = _stringField(current, 'status');
-      if (!status.success || (_stringField(current, 'task_id').isNotEmpty && _stringField(current, 'task_id') != taskId)) {
+      final returnedTaskId = _stringField(current, 'task_id');
+      final canonicalRunId = _stringField(current, 'agent_run_id');
+      final handedToRelay = returnedTaskId.isNotEmpty &&
+          returnedTaskId != pollingTaskId && current['canonical'] == true &&
+          canonicalRunId == pollingTaskId &&
+          (clientRequestId == null || current['client_request_id'] == clientRequestId) &&
+          (relayId == null || current['relay_id'] == relayId) &&
+          (relayKind == null || current['kind'] == relayKind) &&
+          !const {'waiting_approval', 'waiting_user'}.contains(currentStatus);
+      if (!status.success ||
+          (current['canonical'] == true && canonicalRunId.isEmpty) ||
+          (current['canonical'] == true &&
+              const {'waiting_approval', 'waiting_user'}.contains(currentStatus) &&
+              canonicalRunId != pollingTaskId) ||
+          (returnedTaskId.isNotEmpty && returnedTaskId != pollingTaskId && !handedToRelay)) {
         throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
             message: '原中继任务回执未确认，请核对原任务，勿重复提交。',
-            body: {'task_id': taskId, 'execution_state': 'unknown', 'requires_reconciliation': true});
+            body: {'task_id': pollingTaskId, 'execution_state': 'unknown', 'requires_reconciliation': true});
+      }
+      if (handedToRelay) {
+        // Approval releases the original opaque payload into the desktop queue.
+        // Only the server's bound canonical run may replace this polling ID.
+        pollingTaskId = returnedTaskId;
+        await _setInflightRelayTask(conversationId, pollingTaskId,
+            requireScope: requireScope);
+        await requireScope();
       }
       _throwIfCancelled(isCancelled);
       if (currentStatus.isNotEmpty && currentStatus != lastStatus) {
         onStatus?.call(
           RelayTaskProgress(
-            taskId: taskId,
+            taskId: pollingTaskId,
             status: currentStatus,
             toolLabel: toolLabel,
           ),
@@ -465,16 +498,23 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
         }
         lastStatus = currentStatus;
       }
+      if (current['canonical'] == true && currentStatus == 'waiting_approval') {
+        return chatReceiptText({
+          ...current,
+          'execution_state': 'waiting_approval',
+          'message': '任务 $pollingTaskId 等待审批。请在「任务」工作区核对并批准，之后继续读取原任务。',
+        }, pollingTaskId, '');
+      }
       if (currentStatus == 'done' || currentStatus == 'completed') {
         final result = _objectMap(current['result']);
-        final reply = chatReceiptText({...result, 'execution_state': result['execution_state'] ?? result['agent_status'] ?? result['run_status'] ?? result['status'] ?? 'completed'}, taskId,
+        final reply = chatReceiptText({...result, 'execution_state': result['execution_state'] ?? result['agent_status'] ?? result['run_status'] ?? result['status'] ?? 'completed'}, pollingTaskId,
             _relayTaskResultText(current).ifEmpty('电脑工具已完成任务。'));
         await _setInflightRelayTask(conversationId, '',
             requireScope: requireScope);
         await requireScope();
         onStatus?.call(
           RelayTaskProgress(
-            taskId: taskId,
+            taskId: pollingTaskId,
             status: 'completed',
             toolLabel: toolLabel,
           ),
@@ -487,24 +527,24 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
         await requireScope();
         onStatus?.call(
           RelayTaskProgress(
-            taskId: taskId,
+            taskId: pollingTaskId,
             status: currentStatus,
             toolLabel: toolLabel,
           ),
         );
         throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_TERMINAL',
             message: _relayTaskResultText(current).ifEmpty(currentStatus == 'cancelled' ? '原任务已取消' : '电脑工具执行失败'),
-            body: {'task_id': taskId, 'execution_state': currentStatus});
+            body: {'task_id': pollingTaskId, 'execution_state': currentStatus});
       }
       if (!const {'queued', 'pending', 'running', 'assigned', 'planning', 'retrying'}.contains(currentStatus)) {
         throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
             message: _relayTaskResultText(current).ifEmpty('原任务尚未完成，请在任务工作区查看进度或确认请求。'),
-            body: {'task_id': taskId, 'execution_state': currentStatus.isEmpty ? 'unknown' : currentStatus});
+            body: {'task_id': pollingTaskId, 'execution_state': currentStatus.isEmpty ? 'unknown' : currentStatus});
       }
     }
     throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
         message: '电脑工具暂未回写结果，请稍后读取原任务状态，勿重复提交。',
-        body: {'task_id': taskId, 'execution_state': lastStatus.isEmpty ? 'unknown' : lastStatus});
+        body: {'task_id': pollingTaskId, 'execution_state': lastStatus.isEmpty ? 'unknown' : lastStatus});
   }
 
   /// 429 是服务端正常限流：按 Retry-After 等待后重试同一任务，不当作失败。

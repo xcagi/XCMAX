@@ -273,6 +273,19 @@ def _bind_runtime_test_receipt(row, name):
         {key: row.get(key) for key in ("tool_id", "action", "params")}
     )
     row["receipt"].update(run_id=row["child_run_id"], task_id=row["child_task_id"])
+    if row["receipt"].get("verified") is True and "verification" not in row["receipt"]:
+        row["receipt"]["verification"] = {
+            "status": "verified",
+            "accepted": True,
+            "checks": [
+                {
+                    "check_id": "business_readback",
+                    "status": "passed",
+                    "source": "business_readback",
+                    "evidence": {"business_fact_verified": True},
+                }
+            ],
+        }
     return row
 
 
@@ -409,14 +422,17 @@ def recovered_bound_receipts(bridge_setup, monkeypatch, tmp_path):
             raise
 
     executor.execute_with_deadline = execute_in_process
-    import weakref
     from pathlib import Path
 
     from app.application.agent_orchestrator import task_execution_repository
 
-    # A prior test's open queue repository may point at a cleaned temp database.
-    monkeypatch.setattr(task_execution_repository, "_OPEN_REPOSITORIES", weakref.WeakSet())
-    monkeypatch.setattr(task_execution_repository, "_task_execution_repository", None)
+    monkeypatch.setattr(
+        task_execution_repository,
+        "_task_execution_repository",
+        task_execution_repository.SQLAlchemyTaskExecutionRepository(
+            session_factory=setup.actor.factory
+        ),
+    )
     monkeypatch.delenv("XCAGI_OWNED_SOURCE_PROFILE", raising=False)
     data_dir = Path(os.environ.get("XCAGI_DATA_DIR") or tmp_path / "app-data")
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -516,6 +532,7 @@ def recovered_bound_receipts(bridge_setup, monkeypatch, tmp_path):
         ("missing_goal", False),
     ],
 )
+@pytest.mark.parametrize("bridge_setup", ["write"], indirect=True)
 def test_recovered_write_no_effect_receipt_requires_verified_goal(
     recovered_bound_receipts, case, completed
 ):
@@ -627,6 +644,9 @@ def test_recovered_write_no_effect_receipt_requires_verified_goal(
     else:
         assert "execution" not in produced
     contract = original.metadata["runtime_goal_contract"]
+    [obligation] = contract["obligations"]["goals"]
+    assert obligation["source_id"] == "request" and obligation["source"] == original.message
+    assert obligation["kind"] == "write"
     output = "已完成原客户记录并核验"
     snapshot = goal_evidence_snapshot(contract, rows, output)
     report = {
@@ -639,7 +659,7 @@ def test_recovered_write_no_effect_receipt_requires_verified_goal(
         "review": {
             "goals": [
                 {
-                    "goal_id": "customer-goal",
+                    "goal_id": obligation["goal_id"],
                     "source_id": "request",
                     "source": original.message,
                     "kind": "write",

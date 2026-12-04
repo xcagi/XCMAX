@@ -17,6 +17,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 
 @pytest.fixture
@@ -36,9 +37,22 @@ def dynamic_runtime(trusted_actor, monkeypatch, tmp_path):
     parent = AgentRun(
         user_id=str(actor.user_id), message="查看产品后按结果处理客户", status="running"
     )
-    parent.metadata.update(runtime_type="xiaox", runtime_context=actor.context)
+    parent.metadata.update(
+        runtime_type="xiaox", runtime_context=actor.context, ai_cost_budget_units=100
+    )
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(
+        parent,
+        [
+            {"source": "查看产品", "kind": "read"},
+            {
+                "source": "按结果处理客户",
+                "kind": "write",
+                "acceptance": "依据前序产品读取结果处理客户；写入仍须满足原审批与权限。",
+            },
+        ],
+    )
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)
@@ -104,11 +118,32 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     dynamic_runtime, monkeypatch
 ):
     import time
+    from datetime import datetime
 
-    from app.application.tool_execution_deadline import remaining_invocation_seconds
+    from app.application import tool_execution_deadline
+    from app.application.agent_orchestrator import execution_lease, subtask_contracts, tool_executor
+    from app.application.agent_runtime import verification_budget
+    from app.infrastructure.xiaox import binding, tools
 
     state = dynamic_runtime
     now = time.time()
+    clock = SimpleNamespace(time=lambda: now, monotonic=lambda: 100.0)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now, tz)
+
+    monkeypatch.setattr(subtask_contracts, "datetime", FrozenDatetime)
+    for module in (
+        binding,
+        execution_lease,
+        tool_execution_deadline,
+        tool_executor,
+        tools,
+        verification_budget,
+    ):
+        monkeypatch.setattr(module, "time", clock)
     state.store.update(
         state.parent.run_id,
         lambda run, metadata: metadata.update(active_started_at=now, deadline_at=now + 2.0),
@@ -116,16 +151,80 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     observed = []
 
     def dispatch(tool, action, params):
-        observed.append(remaining_invocation_seconds(60))
+        observed.append(tool_execution_deadline.remaining_invocation_seconds(60))
         return {"success": True, "data": []}
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "business_read",
+                    "status": "passed",
+                    "source": "business_db",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
+    )
     result = state.execute("read-with-budget", {})
     assert result["verified"] is True
-    assert len(observed) == 1 and 0 < observed[0] <= 2
-    assert remaining_invocation_seconds(60) == 60
+    assert observed == [2.0]
+    assert tool_execution_deadline.remaining_invocation_seconds(60) == 60
+
+
+@pytest.mark.parametrize("fault", ["budget", "token_expired", "token_invalid"])
+def test_dispatched_receipt_remains_bound_to_its_original_grant(
+    dynamic_runtime, monkeypatch, fault
+):
+    import time
+
+    state = dynamic_runtime
+    orchestrator = state.bridge.orchestrator
+    execute_dispatched = orchestrator.execute_dispatched_run
+    admitted = []
+
+    def dispatch(tool, action, params):
+        admitted.append((tool, action))
+        return {"success": True, "data": []}
+
+    def expire_after_dispatch(run_id):
+        completed = execute_dispatched(run_id)
+        deadline = time.time() - 1
+        changes = {
+            "budget": {"active_started_at": deadline - 1, "deadline_at": deadline},
+            "token_expired": {"expires_at": deadline},
+            "token_invalid": {
+                "generation": state.store.get(state.parent.run_id).metadata["generation"] + 1
+            },
+        }
+        state.store.update(
+            state.parent.run_id, lambda run, metadata: metadata.update(changes[fault])
+        )
+        return completed
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    monkeypatch.setattr(orchestrator, "execute_dispatched_run", expire_after_dispatch)
+    if fault != "budget":
+        with pytest.raises(XiaoxBindingError) as denied:
+            state.execute("completed-before-cutoff", {})
+        assert denied.value.code == fault
+        assert admitted == [("products", "query")]
+        return
+    result = state.execute("completed-before-cutoff", {})
+    assert result["success"] is True and result["run_id"]
+    assert admitted == [("products", "query")]
+    with pytest.raises(XiaoxBindingError) as error:
+        state.execute("after-cutoff", {})
+    assert error.value.code == "runtime_budget_exhausted"
+    assert admitted == [("products", "query")]
 
 
 def test_renderer_navigation_is_searchable_only_on_its_own_run_and_never_executable(
@@ -190,6 +289,21 @@ def test_known_invalid_parameters_can_be_corrected_after_schema_feedback(
         lambda tool, action, params: (
             calls.append(copy.deepcopy(params)) or {"success": True, "file_path": "owned.xlsx"}
         ),
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "file_read",
+                    "status": "passed",
+                    "source": "owned.xlsx",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
     )
     invalid = state.execute("read", {"file_path": 123}, "excel_analyzer", "analyze")
     assert (
@@ -283,6 +397,21 @@ def test_next_action_uses_observed_result_without_a_precompiled_graph(dynamic_ru
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "business_read",
+                    "status": "passed",
+                    "source": "business_db",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
     )
     observed = state.execute("observe", {"keyword": "first"})
     name = observed["tool_calls"][0]["output"]["data"][0]["model_number"]

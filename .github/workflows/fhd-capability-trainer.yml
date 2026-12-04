@@ -6,6 +6,26 @@ name: Capability Trainer
 # → 同用例/模型成对比较通过后，仅创建待审批候选；线上实验另行验收。
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "FHD/app/application/agent_runtime/**"
+      - "FHD/app/application/agent_orchestrator/**"
+      - "FHD/app/application/workflow/**"
+      - "FHD/app/application/neuro_learning.py"
+      - "FHD/app/infrastructure/neuro_learning.py"
+      - "FHD/app/neuro_bus/**"
+      - "FHD/app/infrastructure/xiaox/**"
+      - "FHD/app/infrastructure/llm/**"
+      - "FHD/config/**"
+      - "FHD/mods/**"
+      - "FHD/scripts/autonomy/runtime_tools/**"
+      - "成都修茈科技有限公司/MODstore_deploy/modstore_server/workflow_*.py"
+      - "成都修茈科技有限公司/MODstore_deploy/modstore_server/rag_*.py"
+      - "成都修茈科技有限公司/MODstore_deploy/modstore_server/capability_trainer.py"
+      - "成都修茈科技有限公司/MODstore_deploy/modstore_server/catalog_data/**"
+      - "FHD/.github/workflows/capability-trainer.yml"
+      - ".github/workflows/fhd-capability-trainer.yml"
   schedule:
     - cron: '5 14 * * *'   # 每天 14:05 UTC = 22:05 北京时间
   workflow_dispatch:
@@ -20,7 +40,7 @@ defaults:
 
 jobs:
   train:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'xcagi/XCMAX' && github.ref == 'refs/heads/main' && github.ref_protected
     concurrency:
       group: capability-trainer
       cancel-in-progress: false
@@ -32,6 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -46,7 +67,35 @@ jobs:
       - name: Install product validation and bounded model client
         run: python -m pip install -e '../成都修茈科技有限公司/MODstore_deploy[web]' httpx==0.28.1 openpyxl==3.1.5
 
+      - name: Discover affected exams and authorized environment
+        id: discovery
+        env:
+          TRAINING_EVENT: ${{ github.event_name }}
+          TRAINING_BASE_SHA: ${{ github.event.before }}
+          DISPATCH_TOKEN: ${{ secrets.MODSTORE_PARA_DISPATCH_TOKEN }}
+          API_BASE: ${{ secrets.MODSTORE_PARA_GITHUB_API_BASE }}
+          XCAGI_LLM_API_KEY: ${{ secrets.XCAGI_LLM_API_KEY }}
+          XCAGI_LLM_BASE_URL: ${{ secrets.XCAGI_LLM_BASE_URL }}
+          XCAGI_LLM_MODEL: ${{ secrets.XCAGI_LLM_MODEL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          : > /tmp/training-changed-paths.txt
+          if [ "$TRAINING_EVENT" = push ]; then
+            [[ "$TRAINING_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            git -c core.quotePath=false diff --name-only "$TRAINING_BASE_SHA" "$GITHUB_SHA" > /tmp/training-changed-paths.txt
+          fi
+          python -m modstore_server.capability_trainer discover \
+            --source-sha "$GITHUB_SHA" --changed-paths /tmp/training-changed-paths.txt \
+            > /tmp/training-exam-discovery.json
+          status="$(jq -r '.status' /tmp/training-exam-discovery.json)"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          jq '{status, surfaces, missing_prerequisites, source_sha, model_config_sha256}' \
+            /tmp/training-exam-discovery.json >> "$GITHUB_STEP_SUMMARY"
+
       - name: Install fixed training CLI and native sandbox
+        if: steps.discovery.outputs.status == 'READY'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -67,6 +116,10 @@ jobs:
           API_BASE: ${{ secrets.MODSTORE_PARA_GITHUB_API_BASE }}
         run: |
           set -euo pipefail
+          if [ "${{ steps.discovery.outputs.status }}" != READY ]; then
+            echo "clusters=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${DISPATCH_TOKEN:-}" ] || [ -z "${API_BASE:-}" ]; then
             echo "::notice::training secrets 未配置，跳过本轮"
             echo "clusters=0" >> "$GITHUB_OUTPUT"
@@ -77,6 +130,7 @@ jobs:
             -o /tmp/clusters.json
           python -m modstore_server.capability_trainer select \
             --clusters /tmp/clusters.json --out /tmp/top-cluster.json \
+            --inventory /tmp/training-exam-discovery.json \
             > /tmp/training-selection.json
           count="$(jq '.clusters' /tmp/training-selection.json)"
           echo "clusters=$count" >> "$GITHUB_OUTPUT"
@@ -131,6 +185,7 @@ jobs:
         env:
           XCAGI_LLM_BASE_URL: ${{ secrets.XCAGI_LLM_BASE_URL }}
           XCAGI_LLM_MODEL: ${{ secrets.XCAGI_LLM_MODEL }}
+          XCAGI_TRAINING_DISCOVERY_FILE: /tmp/training-exam-discovery.json
         run: |
           set -euo pipefail
           umask 077
@@ -246,6 +301,7 @@ jobs:
           name: capability-trainer-evidence
           retention-days: 7
           path: |
+            /tmp/training-exam-discovery.json
             /tmp/eval/training-bundle.json
             /tmp/eval/verdict-summary.json
             /tmp/eval/candidate-response.json

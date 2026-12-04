@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -15,6 +18,37 @@ from app.application.group_chat.constants import (
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
+_GROUP_TURN: ContextVar[dict[str, Any] | None] = ContextVar("group_runtime_turn", default=None)
+
+
+@contextmanager
+def group_runtime_turn(message: dict[str, Any]) -> Iterator[None]:
+    """Bind only an already-persisted, owner-checked group message to child calls."""
+    token = _GROUP_TURN.set({key: message[key] for key in ("id", "group_id", "user_id")})
+    try:
+        yield
+    finally:
+        _GROUP_TURN.reset(token)
+
+
+def _group_runtime_context(runtime_context: dict[str, Any] | None, request: Any) -> dict[str, Any]:
+    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
+    from app.infrastructure.xiaox.binding import canonical_digest
+
+    context = dict(runtime_context or {})
+    actor = _bound_actor(context)
+    turn = _GROUP_TURN.get()
+    if turn is not None:
+        if str(turn["user_id"]) != str(actor.id):
+            raise AgentModAuthorizationError("group actor mismatch")
+        context.update(
+            group_id=turn["group_id"],
+            group_message_id=turn["id"],
+            turn_id="group_" + canonical_digest({"turn": turn, "request": request}),
+            source="group_chat",
+        )
+    return context
+
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
@@ -24,11 +58,36 @@ def _safe_json_line(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
-async def _default_completion(messages: list[dict[str, str]]) -> dict[str, Any]:
-    # 延迟导入，避免在不需要 LLM 的路径（建群/拉人/读消息）上引入依赖。
-    from app.mod_sdk.mod_employee_llm import mod_employee_complete
+async def _default_completion(
+    messages: list[dict[str, str]], *, runtime_context: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    from app.application.agent_runtime.gateway import run_runtime_task_async
+    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
-    return await mod_employee_complete(messages, max_tokens=600, temperature=0.4)
+    try:
+        context = _group_runtime_context(runtime_context, messages)
+    except AgentModAuthorizationError:
+        return {"success": False, "error_code": "tool_identity_required"}
+    conversation = [item for item in messages if item.get("role") != "system"]
+    result = await run_runtime_task_async(
+        task=str(conversation[-1].get("content") or "") if conversation else "",
+        system_prompt="\n\n".join(
+            str(item.get("content") or "") for item in messages if item.get("role") == "system"
+        ),
+        history=conversation[:-1],
+        input_data={
+            key: context[key] for key in ("group_id", "group_message_id") if key in context
+        },
+        runtime_context=context,
+        completion_mode="reply",
+        allowed_actions=[],
+    )
+    return {
+        "success": result.get("ok") is True,
+        "content": str(result.get("output") or ""),
+        "error": str(result.get("error") or ""),
+        "runtime_result": result,
+    }
 
 
 def _default_employee_executor(
@@ -43,14 +102,110 @@ def _default_employee_executor(
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
     try:
-        actor = _bound_actor(runtime_context or {})
+        runtime_context = _group_runtime_context(
+            runtime_context, {"employee_id": employee_id, "task": task, "input": input_data}
+        )
+        actor = _bound_actor(runtime_context)
         if actor.id != user_id:
             raise AgentModAuthorizationError("group actor mismatch")
     except AgentModAuthorizationError:
         return {"success": False, "error_code": "tool_identity_required"}
+    from app.application.employee_runtime.loader import candidate_pack_ids
+    from app.application.office_parse_app_service import EMPLOYEE_BY_SUFFIX
+
+    reader = next(
+        (name for name in candidate_pack_ids(employee_id) if name in EMPLOYEE_BY_SUFFIX.values()),
+        None,
+    )
+    if reader:
+        return _execute_admitted_group_reader(
+            reader, task, input_data, user_id, dict(runtime_context or {})
+        )
     return execute_employee_task_local(
         employee_id, task, input_data, user_id=user_id, runtime_context=runtime_context
     )
+
+
+def _execute_admitted_group_reader(
+    employee_id: str,
+    task: str,
+    input_data: dict[str, Any],
+    user_id: int,
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    from app.application.admin_control.employee_run import EmployeeWork, execute_admitted_employee
+    from app.application.agent_orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
+    from app.application.employee_runtime.executor import execute_employee_task_local
+
+    identity = {key: input_data.get(key) for key in ("group_id", "work_order_id")}
+    if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
+        return {
+            "success": False,
+            "error_code": "task_identity_required",
+            "execution_state": "not_started",
+            "retryable": False,
+            "message": "群聊读取需要原群组和工单身份",
+        }
+    service = AgentOrchestrator()
+    context.update(identity)
+    work = EmployeeWork(
+        employee_id=employee_id,
+        task=task,
+        payload=dict(input_data),
+        user_id=user_id,
+        tenant_id=int(context["tenant_id"]),
+        session_id=str(context.get("session_id") or ""),
+        workspace_root=context.get("workspace_root"),
+        idempotency_key="ai_group_reader_" + canonical_hash([identity, employee_id]),
+        runtime_context=context,
+    )
+
+    def execute(admitted: EmployeeWork) -> dict[str, Any]:
+        original = service.get_run(str(admitted.runtime_context["run_id"]))
+        if original is None or len(original.steps) != 1 or len(original.tool_calls) != 1:
+            raise ValueError("群聊读取缺少原任务调用")
+        if original.status != "running":
+            return {"success": False, "execution_state": original.status, "retryable": False}
+        step, call = original.steps[0], original.tool_calls[0]
+        if (step.step_id, step.node_id, step.params) != (
+            call.step_id,
+            call.node_id,
+            call.params,
+        ):
+            raise ValueError("群聊读取原调用身份不一致")
+        runtime = {
+            **original.metadata["runtime_context"],
+            "run_id": original.run_id,
+            "agent_run_id": original.run_id,
+            "step_id": call.step_id,
+            "node_id": call.node_id,
+            "call_id": call.call_id,
+            "input_sha256": canonical_hash(call.params),
+        }
+        return execute_employee_task_local(
+            admitted.employee_id,
+            admitted.task,
+            admitted.payload,
+            user_id=admitted.user_id,
+            session_id=admitted.session_id,
+            workspace_root=admitted.workspace_root,
+            runtime_context=runtime,
+        )
+
+    try:
+        return execute_admitted_employee(
+            work, execute, orchestrator=service, source="ai_group_chat"
+        )
+    except UnifiedTaskConflictError:
+        return {
+            "success": False,
+            "error_code": "execution_idempotency_conflict",
+            "execution_state": "blocked",
+            "retryable": False,
+            "message": "原工单已绑定不同输入或授权范围，未再次读取。",
+        }
 
 
 def _xiaoc_assistant_member() -> dict[str, Any]:
@@ -170,9 +325,13 @@ def _dept_key_to_employee_ids(depts: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def _employee_manifest(employee_id: str) -> dict[str, Any]:
-    manifest = (
-        Path(__file__).resolve().parents[2] / "mods" / "_employees" / employee_id / "manifest.json"
-    )
+    from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+    primary = Path(__file__).resolve().parents[3] / "mods"
+    manifest = primary / "_employees" / employee_id / "manifest.json"
+    admin_root = admin_employee_pack_root(primary)
+    if admin_root is not None and (admin_root / employee_id / "manifest.json").is_file():
+        manifest = admin_root / employee_id / "manifest.json"
     try:
         raw = json.loads(manifest.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}

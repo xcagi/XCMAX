@@ -153,6 +153,7 @@ def test_sql_binding_reopen_keeps_observation_on_original_task(gateway, observed
         SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     )
     app.state.xiaox_run_id = run.run_id
+    prior_requests = original.get(run.run_id).metadata.get("model_requests") or {}
     result = client.post(
         MODEL_PATH,
         headers={"authorization": f"Bearer {grant.model_token}"},
@@ -161,7 +162,9 @@ def test_sql_binding_reopen_keeps_observation_on_original_task(gateway, observed
     assert result.status_code == 200 and len(calls) == 1
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
     persisted = reopened.get(run.run_id)
-    observation = next(iter(persisted.metadata["model_requests"].values()))["observation"]
+    requests = persisted.metadata["model_requests"]
+    [request_id] = requests.keys() - prior_requests.keys()
+    observation = requests[request_id]["observation"]
     assert observation["trace_id"] == "3" * 32 and observation["parent_span_id"] == "4" * 16
     assert observation["final"] is True and persisted.run.status == run.status
     assert observed[1].get_finished_spans()[0].context.trace_id == int("3" * 32, 16)

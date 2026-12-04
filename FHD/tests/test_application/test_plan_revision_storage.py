@@ -28,30 +28,31 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from tests.fixtures.backend_ci_isolation import (
+    bind_official_customer_readback,
+)
+from tests.fixtures.backend_ci_isolation import (
+    official_customer_readback as official_customer_readback,
+)
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
-def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False):
-    graph = PlanGraph(
-        plan_id="original-plan",
-        intent="query",
-        nodes=[
-            WorkflowNode("broken", "customers", "query", idempotent=True),
-            WorkflowNode(
-                "downstream",
-                "customers",
-                "query",
-                params={"value": "{{broken.value}}"},
-                depends_on=["broken"],
-                idempotent=True,
-            ),
-            WorkflowNode("independent", "customers", "query", idempotent=True),
-        ],
-    )
-    run = AgentRun("owner", "retrieve the original business facts", status="failed")
-    run.plan_id, run.intent = graph.plan_id, graph.intent
-    run.metadata["plan"] = UnifiedTaskPlanMixin._plan_snapshot(graph)
+def _failed_run(
+    repo,
+    *,
+    parent=None,
+    new_ids=("replacement",),
+    no_effect=False,
+    user_id="owner",
+    tenant_id="tenant",
+    downstream_value="{{broken.value}}",
+    output_schema=None,
+    native=False,
+):
+    run = AgentRun(user_id, "retrieve the original business facts", status="failed")
     run.metadata["task_context"] = {"task_id": run.run_id}
-    run.metadata["runtime_context"] = {"tenant_id": "tenant", "max_cost_units": 100}
+    run.metadata["runtime_context"] = {"tenant_id": str(tenant_id), "max_cost_units": 100}
     if parent:
         run.metadata["runtime_context"]["parent_run_id"] = parent.run_id
     run.metadata["ai_cost_units_total"] = 7
@@ -64,7 +65,7 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
             "customers",
             "query",
             idempotent=True,
-            params={"value": "{{broken.value}}"},
+            params={"value": downstream_value},
             depends_on=["broken"],
         ),
         AgentStep(
@@ -76,6 +77,25 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
             output={"value": "preserved"},
         ),
     ]
+    if native:
+        run.steps = run.steps[:1]
+    graph = PlanGraph(
+        plan_id="original-plan",
+        intent="query",
+        nodes=[
+            WorkflowNode(
+                step.node_id,
+                step.tool_id,
+                step.action,
+                idempotent=step.idempotent,
+                params=copy.deepcopy(step.params),
+                depends_on=list(step.depends_on),
+            )
+            for step in run.steps
+        ],
+    )
+    run.plan_id, run.intent = graph.plan_id, graph.intent
+    run.metadata["plan"] = UnifiedTaskPlanMixin._plan_snapshot(graph)
     run.tool_calls = [
         ToolCall(
             step_id=run.steps[0].step_id,
@@ -110,17 +130,24 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
     bind_execution_receipt(run.tool_calls[0])
     original = repo.save(run)
     if parent:
+        action = {}
+        if native:
+            step = original.steps[0]
+            action = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
+            action["fingerprint"] = canonical_digest(action)
         parent.metadata["runtime_type"] = "xiaox"
         parent.metadata["xiaox_runtime"] = {
+            "version": 1,
             "calls": {
                 "original-call": {
+                    **action,
                     "child_run_id": original.run_id,
                     "child_task_id": original.metadata["task_context"]["task_id"],
                     "state": "failed",
                     "reservation_units": 0,
                     "reservation_state": "released",
                 }
-            }
+            },
         }
         repo.save(parent)
     reserved = copy.deepcopy(original)
@@ -129,22 +156,27 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
             reserved,
             attempt_id=f"attempt-{new_id}",
             expected_version=0,
-            proposal=_proposal(original, new_id=new_id).model_dump(mode="json"),
+            proposal=_proposal(original, new_id=new_id, output_schema=output_schema).model_dump(
+                mode="json"
+            ),
         )
     assert repo.save_if_unchanged(reserved, original)
     return repo.get(original.run_id)
 
 
-def _proposal(run, *, new_id="replacement"):
+def _proposal(run, *, new_id="replacement", output_schema=None):
     contract = {
         "goal_refs": ["broken"],
         "acceptance": ["independently verify the original facts"],
-        "output_schema": {
+        "output_schema": output_schema
+        if output_schema is not None
+        else {
             "type": "object",
             "properties": {"value": {"type": "string"}},
             "required": ["value"],
         },
     }
+    customer_query = {"tool_id": "customers", "action": "query", "idempotent": True, "risk": "low"}
     return PlanRevision.model_validate(
         {
             "base_version": (run.metadata.get("plan_revision") or {}).get("version", 0),
@@ -155,18 +187,12 @@ def _proposal(run, *, new_id="replacement"):
             "nodes": [
                 {
                     "node_id": f"{new_id}_lookup",
-                    "tool_id": "customers",
-                    "action": "query",
+                    **customer_query,
                     "params": {"keyword": "alternative"},
-                    "idempotent": True,
-                    "risk": "low",
                 },
                 {
                     "node_id": new_id,
-                    "tool_id": "customers",
-                    "action": "query",
-                    "idempotent": True,
-                    "risk": "low",
+                    **customer_query,
                     "depends_on": [f"{new_id}_lookup"],
                 },
             ],
@@ -775,7 +801,7 @@ def test_late_conflict_returns_unknown_and_fences_current_version_admission(sql)
             metadata={"runtime_context": {"tenant_id": "tenant"}},
         )
     )
-    original = _failed_run(repo, parent=parent)
+    original = _failed_run(repo, parent=parent, native=True)
     parent.metadata["xiaox_runtime"]["version"] = 1
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
@@ -918,38 +944,24 @@ def test_initial_schema_freeze_overrides_untrusted_planner_metadata():
     "verified,requested", [(True, "resolved"), (False, "resolved"), (True, "forged")]
 )
 def test_revised_graph_inputs_only_resolve_from_original_verified_predecessors(
-    sql, verified, requested
+    sql, verified, requested, official_customer_readback
 ):
-    from app.application.agent_orchestrator.result_verification import (
-        bind_execution_receipt,
-        freeze_verification_contract,
-        verify_step_result,
-    )
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-
+    actor, official_schema, official = official_customer_readback
     repo, _queue, _factory = sql
-    original = _failed_run(repo)
-    assert repo.commit_plan_revision(prepare_plan_revision(original, _proposal(original)), original)
+    original = _failed_run(
+        repo,
+        user_id=str(actor.user_id),
+        tenant_id=str(actor.tenant_id),
+        downstream_value="{{broken.data[0].customer_name}}",
+        output_schema=official_schema,
+    )
+    assert repo.commit_plan_revision(
+        prepare_plan_revision(original, _proposal(original, output_schema=official_schema)),
+        original,
+    )
     current = repo.get(original.run_id)
     source = next(step for step in current.steps if step.node_id == "replacement")
-    source.status, source.output = "completed", {"success": True, "value": "resolved"}
-    call = ToolCall(
-        source.step_id,
-        source.node_id,
-        source.tool_id,
-        source.action,
-        params=copy.deepcopy(source.params),
-        output=copy.deepcopy(source.output),
-        status="completed",
-    )
-    context = current.metadata["runtime_context"]
-    freeze_verification_contract(
-        current, source, call, get_tool_action_spec(source.tool_id, source.action), context
-    )
-    bind_execution_receipt(call)
-    if verified:
-        assert verify_step_result(run=current, step=source, call=call, context=context)["accepted"]
-    current.tool_calls.append(call)
+    bind_official_customer_readback(current, source, actor, official, verified=verified)
     current = repo.save(current)
     updated = copy.deepcopy(current)
     target = next(step for step in updated.steps if step.node_id == "downstream")

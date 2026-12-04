@@ -78,7 +78,9 @@ class CatalogBootstrapTests(unittest.TestCase):
             "FHD/tests/test_example.py": "def test_example(): assert True\n",
             "FHD/config/business_contract_floor.json": json.dumps(
                 {
-                    "required_tests": {"example": "tests/test_example.py::test_example"},
+                    "required_tests": {
+                        "example": "tests/test_example.py::test_example"
+                    },
                 }
             ),
             "scripts/dev/change_classifier.py": "# old classifier\n",
@@ -203,7 +205,9 @@ class CatalogBootstrapTests(unittest.TestCase):
             catalog_bootstrap([self.catalog_path], head)
 
     def test_cli_runs_configuration_only_and_preserves_security_selection(self) -> None:
-        self.write("scripts/dev/change_classifier.py", "# reviewed configuration validator\n")
+        self.write(
+            "scripts/dev/change_classifier.py", "# reviewed configuration validator\n"
+        )
         head = self.merge()
         report = self.root / "report.json"
         with patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.root / "outputs")}):
@@ -235,7 +239,9 @@ class CatalogBootstrapTests(unittest.TestCase):
         head = self.merge()
         report = self.root / "report.json"
         with self.assertRaisesRegex(ValueError, "schema"):
-            classifier_main(["--all", "--base", self.base, "--head", head, "--report", str(report)])
+            classifier_main(
+                ["--all", "--base", self.base, "--head", head, "--report", str(report)]
+            )
         self.assertFalse(report.exists())
 
     def test_trusted_security_controller_does_not_use_candidate_bootstrap(self) -> None:
@@ -594,7 +600,9 @@ class CliContractTests(unittest.TestCase):
             ) as diff,
         ):
             report = Path(tmp) / "classification.json"
-            source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            source = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], text=True
+            ).strip()
             self.assertEqual(
                 classifier_main(
                     [
@@ -667,7 +675,9 @@ class CliContractTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
             for argument in ("--base", "--head"):
                 with self.subTest(argument=argument), self.assertRaises(SystemExit):
-                    classifier_main(["--all", "--scope-report", "scope.json", argument, "a" * 40])
+                    classifier_main(
+                        ["--all", "--scope-report", "scope.json", argument, "a" * 40]
+                    )
 
 
 # —— CI 加速专项 2026-10-12 清单回归测试（计划 Task 6，TDD）——

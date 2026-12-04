@@ -1,17 +1,16 @@
-"""知识库来源定时同步：进程内 daemon 线程，按新鲜度阈值批量刷新。
-
-桌面/服务端都没有部署 celery beat，因此用 threading 提供一个可关闭的
-轻量调度循环（与桌面备份调度器一致）。默认关闭，仅当
-``XCAGI_KB_AUTO_REFRESH_HOURS>0`` 时启动；每轮只刷新超过该时长未同步的
-来源，未变化的页面不会产生新版本。
-"""
+"""The existing source worker is activated and observed by the Agent dispatcher."""
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
+import time
+from collections.abc import Callable
 from typing import Any
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -19,45 +18,78 @@ logger = logging.getLogger(__name__)
 
 INITIAL_DELAY_SECONDS = 120
 _lag_lock = threading.Lock()
+_sync_lock = threading.Lock()
 _stop_event: threading.Event | None = None
 _thread: threading.Thread | None = None
+_last_tick_started = 0.0
+_last_tick_completed = 0.0
+_last_outcome: dict[str, Any] = {}
 
 
 def auto_refresh_interval_hours() -> float:
-    """读取 ``XCAGI_KB_AUTO_REFRESH_HOURS``；缺省/非法/非正数表示关闭。"""
-    raw = os.environ.get("XCAGI_KB_AUTO_REFRESH_HOURS", "").strip()
+    """Default freshness is 24h; an explicit empty/invalid/non-positive value disables it."""
+    raw = os.environ.get("XCAGI_KB_AUTO_REFRESH_HOURS", "24").strip()
     if not raw:
         return 0.0
     try:
         hours = float(raw)
     except ValueError:
         return 0.0
-    return hours if hours > 0 else 0.0
+    return hours if math.isfinite(hours) and hours > 0 else 0.0
 
 
-def run_due_source_sync_once(*, interval_hours: float | None = None) -> dict[str, Any]:
+def run_due_source_sync_once(
+    *,
+    interval_hours: float | None = None,
+    bounded: bool = False,
+    stopped: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """执行一轮到期来源同步；异常不外抛，避免后台线程退出。"""
     hours = interval_hours if interval_hours is not None else auto_refresh_interval_hours()
     if hours <= 0:
         return {"skipped": True, "reason": "disabled"}
-    from app.application.dataset_rag_app_service import get_dataset_rag_app_service
-
+    if stopped is not None and stopped():
+        return {"skipped": True, "reason": "stopped"}
+    if not _sync_lock.acquire(blocking=False):
+        return {"skipped": True, "reason": "consumer_busy"}
     try:
+        from app.application.dataset_rag_app_service import get_dataset_rag_app_service
+
+        if bounded:
+            from app.application.dataset_rag.source_authority import has_source_authority
+
+            if not has_source_authority():
+                return {"status": "no_authorized_sources", "processed": 0}
+            return get_dataset_rag_app_service().refresh_all_due_sources(
+                max_age_hours=hours,
+                total_limit=1,
+                stopped=stopped,
+            )
         return get_dataset_rag_app_service().refresh_all_due_sources(max_age_hours=hours)
     except RECOVERABLE_ERRORS as exc:
-        logger.warning("知识库来源定时同步失败: %s", exc)
-        return {"success": False, "error": str(exc)}
+        logger.warning("知识库来源定时同步失败: %s", type(exc).__name__)
+        return {"success": False, "error": type(exc).__name__}
+    except SQLAlchemyError as exc:
+        logger.warning("知识库来源定时同步失败: %s", type(exc).__name__)
+        return {"success": False, "error": type(exc).__name__}
+    finally:
+        _sync_lock.release()
 
 
 def _scheduler_loop(stop_event: threading.Event) -> None:
+    global _last_tick_started, _last_tick_completed, _last_outcome
     interval = auto_refresh_interval_hours()
     if interval <= 0:
         return
     if stop_event.wait(INITIAL_DELAY_SECONDS):
         return
-    interval_seconds = max(300.0, interval * 3600.0)
     while not stop_event.is_set():
-        outcome = run_due_source_sync_once(interval_hours=interval)
+        if auto_refresh_interval_hours() <= 0:
+            break
+        _last_tick_started = time.time()
+        outcome = run_due_source_sync_once(bounded=True, stopped=stop_event.is_set)
+        _last_outcome = outcome
+        _last_tick_completed = time.time()
         logger.info(
             "知识库来源定时同步：datasets=%s processed=%s changed=%s failed=%s fresh=%s",
             outcome.get("datasets"),
@@ -66,18 +98,21 @@ def _scheduler_loop(stop_event: threading.Event) -> None:
             outcome.get("failed"),
             outcome.get("fresh"),
         )
-        if stop_event.wait(interval_seconds):
+        # Freshness and retry deadlines live with the original source/SQL checkpoint;
+        # a 24h freshness target must not limit discovery to one source per day.
+        if stop_event.wait(30):
             break
 
 
 def start_auto_sync_scheduler() -> bool:
     """启动定时同步线程（幂等）；返回是否已运行。"""
-    global _stop_event, _thread
+    global _stop_event, _thread, _last_tick_started, _last_tick_completed
     if auto_refresh_interval_hours() <= 0:
         return False
     with _lag_lock:
         if _thread is not None and _thread.is_alive():
             return True
+        _last_tick_started = _last_tick_completed = 0.0
         _stop_event = threading.Event()
         _thread = threading.Thread(
             target=_scheduler_loop,
@@ -95,5 +130,50 @@ def stop_auto_sync_scheduler() -> None:
     with _lag_lock:
         if _stop_event is not None:
             _stop_event.set()
-        _stop_event = None
-        _thread = None
+        thread = _thread
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=1)
+    with _lag_lock:
+        # A synchronous upstream call may still be returning. Retain its identity
+        # so a recovery tick cannot create a competing writer behind that call.
+        if _thread is thread and (thread is None or not thread.is_alive()):
+            _stop_event = None
+            _thread = None
+
+
+def ensure_source_observer() -> dict[str, Any]:
+    """No network or embeddings on the Agent outcome recovery worker."""
+    if auto_refresh_interval_hours() <= 0:
+        stop_auto_sync_scheduler()
+        return {"status": "disabled", "reason": "explicit_configuration"}
+    start_auto_sync_scheduler()
+    running = _thread is not None and _thread.is_alive()
+    working = _last_tick_started > _last_tick_completed
+    age = time.time() - (_last_tick_started if working else _last_tick_completed)
+    status = (
+        "working"
+        if working
+        else "starting"
+        if not _last_tick_completed
+        else str(_last_outcome.get("status") or ("error" if _last_outcome.get("error") else "ok"))
+    )
+    if not running:
+        status = "stopped"
+    elif _stop_event is not None and _stop_event.is_set():
+        status = "stopping"
+    elif working and age > 90:
+        status = "stalled"
+    outcome = {
+        key: value
+        for key, value in _last_outcome.items()
+        if key in {"processed", "failed", "blocked", "deferred", "fresh", "reason"}
+    }
+    if _last_outcome.get("error"):
+        outcome["error"] = "source_consumer_error"
+    return {
+        **outcome,
+        "status": status,
+        "running": running,
+        "last_tick_started": _last_tick_started,
+        "last_tick_completed": _last_tick_completed,
+    }

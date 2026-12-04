@@ -13,10 +13,11 @@ import uuid
 from typing import Any
 
 from app.application.agent_orchestrator.public_step_errors import public_run_error
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.domain.task_lifecycle.agent_runtime_results import withhold_runtime_output
 
 BUSINESS_HARNESS_PROTOCOL = "xcagi.business-harness.v1"
-TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+TERMINAL_RUN_STATUSES = AGENT_TERMINAL_STATES
 ERP_ORDER_TOOL_NAME = "execute_erp_capability"
 UNEXECUTED_ORDER_ERROR = "业务动作未执行：没有工具调用或有效写入回执，未确认任何数据变更"
 _ORDER_WRITE_RE = re.compile(r"开单|开一张|创建销售订单|新建订单|生成.{0,12}单据")
@@ -176,7 +177,7 @@ def _catalog_rejection_summary(run: Any) -> str:
     output = getattr(step, "output", {}) or {}
     verification = output.get("business_verification")
     if (
-        getattr(run, "status", "") == "completed"
+        getattr(run, "status", "") in SUCCEEDED_STATES
         and step.action in {"append_price", "correct_price"}
         and output.get("outcome") == "rejected_no_effect"
         and output.get("operation_outcome") == "rejected_no_effect"
@@ -202,7 +203,7 @@ def _result_summary(run: Any, payloads: list[dict[str, Any]]) -> str:
     terminal_catalog = _catalog_historical_summary(run) or _catalog_rejection_summary(run)
     if terminal_catalog:
         return terminal_catalog
-    if status in {"failed", "cancelled", "blocked", "paused"} and (
+    if status in (AGENT_TERMINAL_STATES - SUCCEEDED_STATES) | {"blocked", "paused"} and (
         metadata.get("non_retryable")
         or (metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
     ):
@@ -220,6 +221,10 @@ def _result_summary(run: Any, payloads: list[dict[str, Any]]) -> str:
         return public_run_error(run) or "业务任务执行失败，详细信息已记录"
     if status == "cancelled":
         return "业务任务已取消，未继续执行"
+    if status == "timed_out":
+        return public_run_error(run) or "业务任务执行超时，原任务与回执已保留，尚未确认完成"
+    if status == "rejected":
+        return "业务任务已拒绝，未继续执行"
     if status == "blocked":
         return public_run_error(run) or "业务任务已被安全校验阻止，未确认执行完成"
     if status == "paused":
@@ -325,7 +330,9 @@ def business_write_requested(message: str) -> bool:
 
 def mark_unexecuted_order_run(run: Any, message: str) -> bool:
     """Downgrade a text-only mutation without a verified write receipt."""
-    if str(getattr(run, "status", "")) != "completed" or not business_write_requested(message):
+    if str(getattr(run, "status", "")) not in SUCCEEDED_STATES or not business_write_requested(
+        message
+    ):
         return False
     calls = list(getattr(run, "tool_calls", []) or [])
     from app.domain.task_lifecycle.results import execution_result_requires_reconciliation
@@ -436,7 +443,12 @@ def _verified_task_admissions(run: Any) -> list[dict[str, Any]]:
         for check in report.get("checks", []):
             evidence = check.get("evidence") or {}
             if (
-                check.get("source") == source[0]
+                check.get("source")
+                in (
+                    {"employee_task_ledger", "canonical_employee_run"}
+                    if source[0] == "employee_task_ledger"
+                    else {source[0]}
+                )
                 and check.get("status") == "passed"
                 and evidence.get("admission_verified") is True
                 and evidence.get(source[1]) is False
@@ -446,7 +458,7 @@ def _verified_task_admissions(run: Any) -> list[dict[str, Any]]:
             ):
                 admissions.append(
                     {
-                        "source": source[0],
+                        "source": check["source"],
                         "scope": "task_admission",
                         "task_id": evidence.get("task_id"),
                         "current_child_status": evidence.get("current_child_status"),
@@ -466,6 +478,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     status = _text(getattr(run, "status", ""), limit=32)
     if status not in TERMINAL_RUN_STATUSES:
         return {}
+    status = "completed" if status in SUCCEEDED_STATES else status
     final_output = getattr(run, "final_output", {})
     final_output = dict(final_output) if isinstance(final_output, dict) else {}
     runtime_key = next(
@@ -503,6 +516,13 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     ]
     if not pending and approval_ids:
         pending = {"approval_request_ids": approval_ids}
+    if not pending and any(
+        item.get("current_child_status") == "waiting_approval" for item in admissions
+    ):
+        pending = {
+            "message": "任务已接收，子任务仍待独立审批；业务尚未执行。",
+            "approval_request_ids": [],
+        }
     # 审批门后的业务动作**未执行**：此处报 success=true 正是界面谎称
     # 「智能任务执行完成」的来源。终态以审批事实为准，而非外层对话是否正常结束。
     unexecuted = (
@@ -595,9 +615,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     return result
 
 
-_VISIBLE_BUSINESS_RESULT_STATUSES = {
-    "failed",
-    "cancelled",
+_VISIBLE_BUSINESS_RESULT_STATUSES = (AGENT_TERMINAL_STATES - SUCCEEDED_STATES) | {
     "blocked",
     "unknown",
     "pending_approval",

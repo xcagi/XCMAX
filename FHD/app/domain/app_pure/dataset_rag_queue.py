@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import sqlite3
 import threading
+import time
 import uuid
 import weakref
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Protocol
 
 import psutil
+
+logger = logging.getLogger(__name__)
 
 
 def owner_id() -> str:
@@ -39,8 +44,11 @@ class PersistentDatasetState(Protocol):
 
 
 class DatasetStateLock:
-    def __init__(self, repository: PersistentDatasetState) -> None:
+    def __init__(
+        self, repository: PersistentDatasetState, *, lock_budget: Callable[[], float | None]
+    ) -> None:
         self.repository = weakref.proxy(repository)
+        self._lock_budget = lock_budget
         self.thread_lock = threading.Lock()
         self.connection: sqlite3.Connection | None = None
         self.revision: tuple[int, int] | None = None
@@ -51,17 +59,38 @@ class DatasetStateLock:
         return (path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
 
     def __enter__(self) -> DatasetStateLock:
+        started = time.monotonic()
         with ExitStack() as cleanup:
-            self.thread_lock.acquire()
+            remaining = self._lock_budget()
+            if remaining is None:
+                self.thread_lock.acquire()
+            elif not self.thread_lock.acquire(timeout=remaining):
+                raise TimeoutError("dataset state lock exceeded the tool deadline")
+            waited = time.monotonic() - started
             cleanup.callback(self.__exit__, None, None, None)
             path = self.repository.storage_path
             path.parent.mkdir(parents=True, exist_ok=True)
-            self.connection = sqlite3.connect(str(path) + ".lock.sqlite3", timeout=1)
+            remaining = self._lock_budget()
+            self.connection = sqlite3.connect(
+                str(path) + ".lock.sqlite3", timeout=1 if remaining is None else remaining
+            )
             self.connection.execute("BEGIN IMMEDIATE")
+            self._lock_budget()
+            reloaded = 0.0
             if self._reload_required or self.revision != self.revision_now():
+                reload_started = time.monotonic()
                 self.repository._load_persisted_state()
+                reloaded = time.monotonic() - reload_started
                 self.revision = self.revision_now()
                 self._reload_required = False
+            self._lock_budget()
+            if waited > 0.2 or reloaded > 0.2:
+                logger.warning(
+                    "dataset state lock wait=%.2fs reload=%.2fs thread=%s",
+                    waited,
+                    reloaded,
+                    threading.current_thread().name,
+                )
             cleanup.pop_all()
             return self
 
@@ -97,7 +126,9 @@ def ensure_host_worker() -> None:
         def consume():
             from app.application.dataset_rag_app_service import DatasetRagApplicationService
 
-            service = DatasetRagApplicationService(storage_path=path, rebuild_workers_enabled=False)
+            service = DatasetRagApplicationService(
+                storage_path=path, rebuild_workers_enabled=False, rebuild_queue_only=True
+            )
             holder.append(service)
             service._rebuild_workers_enabled = True
             while not stop.is_set():

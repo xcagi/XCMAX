@@ -20,7 +20,13 @@ from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, ToolV
 
 
 def _receipt(
-    *, read_only=False, output=None, tool_id="custom_business", action="create", params=None
+    *,
+    read_only=False,
+    output=None,
+    tool_id="custom_business",
+    action="create",
+    params=None,
+    result_semantics="factual",
 ):
     context = {"tenant_id": "7", "actor_id": "9", "user_id": "9", "task_id": "task-original"}
     step = AgentStep(
@@ -48,6 +54,7 @@ def _receipt(
         tool_id=step.tool_id,
         action=step.action,
         read_only=read_only,
+        policy={"result_semantics": result_semantics},
         output_schema={
             "type": "object",
             "required": ["success"],
@@ -215,3 +222,98 @@ def _runtime(tmp_path, monkeypatch):
     context = {"tenant_id": "7", "user_id": "9", "actor_id": "9"}
     run.metadata["runtime_context"] = context
     return repo, runner, run, step, context, readback, dispatches, charges
+
+
+def result_source(
+    index,
+    parent=None,
+    *,
+    context=None,
+    params=None,
+    control=False,
+    task_id=None,
+    tool_id="result_fixture",
+    action="read",
+    value=None,
+    output=None,
+    spec=None,
+    status="completed",
+):
+    identity = f"run-result-{index}"
+    context = {
+        "tenant_id": "7",
+        "user_id": "9",
+        "actor_id": "9",
+        **(context or {}),
+        **({"parent_run_id": parent.run_id} if parent else {}),
+    }
+    step = AgentStep(
+        node_id=f"node-{index}",
+        tool_id=tool_id,
+        action=action,
+        params=params or {"index": index},
+        attempt_count=1,
+        status=status,
+        output=copy.deepcopy(output)
+        if output is not None
+        else {"success": True, "data": {"index": index if value is None else value}},
+    )
+    call = ToolCall(
+        step.step_id,
+        step.node_id,
+        step.tool_id,
+        step.action,
+        params=copy.deepcopy(step.params),
+        status=status,
+        output=copy.deepcopy(step.output),
+        metadata={"attempt_count": 1},
+    )
+    run = AgentRun(
+        user_id=str(context["user_id"]),
+        message="read original result",
+        run_id=identity,
+        status=status,
+        steps=[step],
+        tool_calls=[call],
+        final_output=copy.deepcopy(step.output),
+        metadata={
+            "runtime_context": context,
+            "task_context": {
+                "task_id": task_id or f"task-{index}",
+                "tenant_id": str(context["tenant_id"]),
+                "root_run_id": (parent.metadata.get("task_context") or {}).get("root_run_id")
+                if parent is not None
+                else identity,
+            },
+            "plan": {
+                "plan_id": f"plan-{index}",
+                "intent": "read original result",
+                "nodes": [
+                    {
+                        "node_id": step.node_id,
+                        "tool_id": step.tool_id,
+                        "action": step.action,
+                        "params": step.params,
+                    }
+                ],
+            },
+        },
+    )
+    spec = spec or ToolActionSpecV2(
+        tool_id=step.tool_id,
+        action=step.action,
+        read_only=True,
+        policy={"result_semantics": "control" if control else "factual"},
+        output_schema={"type": "object", "required": ["success"]},
+    )
+    # Real readback requires the host's execution address as well as actor scope.
+    context = {**context, "run_id": run.run_id, "step_id": step.step_id, "node_id": step.node_id}
+    freeze_verification_contract(run, step, call, spec, context)
+    bind_execution_receipt(call)
+    verify_step_result(run=run, step=step, call=call, context=context)
+    if parent is not None:
+        parent.metadata.setdefault("child_results", {})[identity] = {
+            "parent_run_id": parent.run_id,
+            "tenant_id": str(context["tenant_id"]),
+        }
+    return run

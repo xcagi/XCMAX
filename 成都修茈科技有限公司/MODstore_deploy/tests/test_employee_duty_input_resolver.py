@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,7 @@ from modstore_server.employee_duty_cron_runtime import (
     execute_employee_cron_duty,
 )
 
-NOW = datetime(2026, 8, 1, 9, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 8, 1, 9, 0, tzinfo=UTC)
 
 
 def _rows_for(statement: str, _parameters=None) -> list[dict]:
@@ -214,8 +214,14 @@ def test_quality_validator_indexes_actual_pack_files(
 ) -> None:
     fhd_root = tmp_path / "FHD"
     config_path = fhd_root / "config" / "duty_employee_work_contracts.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text('{"contracts": []}', encoding="utf-8")
     pack_root = fhd_root / "mods" / "_employees" / "real-role"
     (pack_root / "backend" / "employees").mkdir(parents=True)
+    config_path.write_text(
+        json.dumps({"contracts": [{"employee_id": "real-role", "trigger": {"cron": "0 9 * * *"}}]}),
+        encoding="utf-8",
+    )
     (pack_root / "manifest.json").write_text("{}", encoding="utf-8")
     (pack_root / "backend" / "employees" / "real_role.py").write_text(
         "def run(): pass\n", encoding="utf-8"
@@ -224,6 +230,7 @@ def test_quality_validator_indexes_actual_pack_files(
         "id": "real-role",
         "employee_config_v2": {"actions": {"handlers": ["direct_python"]}},
     }
+    (pack_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(
         filesystem_inputs,
         "_reviewed_candidate",
@@ -231,7 +238,7 @@ def test_quality_validator_indexes_actual_pack_files(
     )
     monkeypatch.setattr(
         "modstore_server.duty_workforce_contracts.resolve_work_contracts_path",
-        lambda: config_path,
+        lambda *_args, **_kwargs: config_path,
     )
 
     result = resolver.resolve_employee_duty_input("quality-validator", now=NOW)

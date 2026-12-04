@@ -6,6 +6,7 @@ The screen is synthetic. These tests do not claim deployed UI/customer acceptanc
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -24,8 +25,13 @@ from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
+from tests.fixtures.xiaox_goal_review import freeze_inventory, official_inventory_requirements
 from tests.test_application.test_aiopen_agent_bridge import bridge as _screen_fixture
 from tests.test_application.test_aiopen_agent_bridge import sessions as _sessions_fixture
+
+# The screen fixture replaces httpx.Client. Load the SDK's real HTTP base first,
+# so this module remains independently runnable without prior SDK imports.
+import_module("openai")
 
 screen_bridge = _screen_fixture
 sessions = _sessions_fixture
@@ -47,6 +53,7 @@ def dynamic_screen(screen_bridge, sessions, monkeypatch, tmp_path):
     parent.metadata.update(runtime_type="xiaox", runtime_context=context)
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(parent, official_inventory_requirements(parent, kind="write"))
     screen.repository.save(parent)
     store = XiaoxBindingStore(screen.repository)
     grant = store.create(parent.run_id)
@@ -153,7 +160,10 @@ def test_discovery_exposes_screen_actions_without_recursive_api_or_chat(dynamic_
     assert {"ui_snapshot", "ui_type", "ui_verify"} <= actions
     assert not actions.intersection({"chat", "api_call", "operation_call"})
     observation = state.invoke("ui_snapshot", {"session_id": "owned"}, "observe")
-    assert observation["verified"] is True, observation
+    assert observation["success"] is True and observation["status"] == "completed", observation
+    assert observation["contract_checked"] is True
+    assert observation["execution_receipt_verified"] is True
+    assert observation["verified"] is False and observation["business_effect_verified"] is False
     assert [row["action"] for row in state.screen.own.sent] == ["snapshot"]
     assert not state.screen.foreign.sent
 
@@ -203,7 +213,11 @@ def test_approved_single_action_independently_reads_the_original_screen(dynamic_
         with pytest.raises(XiaoxBindingError) as error:
             state.invoke("ui_type", _type_params(), "model-retry")
         assert error.value.code == "reconciliation_required"
-    assert [row["action"] for row in state.screen.own.sent] == ["type", "verify"]
+    actions = [row["action"] for row in state.screen.own.sent]
+    assert actions[:2] == ["type", "verify"]
+    # Official snapshot/replay independently re-read the original screen (verify
+    # only). They must not type or otherwise mutate the page again.
+    assert all(action == "verify" for action in actions[2:])
 
 
 def test_model_cannot_change_a_pending_action_or_its_approved_condition(dynamic_screen):

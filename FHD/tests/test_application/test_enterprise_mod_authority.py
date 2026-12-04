@@ -275,6 +275,7 @@ async def test_neurobus_worker_uses_event_mod_and_host_task_source(mod_world, mo
         await bus.stop()
         for name, handler in (
             ("after_flush", source_events._capture),
+            ("after_flush_postexec", source_events._finalize_file_observations),
             ("after_commit", source_events._committed),
             ("after_soft_rollback", source_events._rolled_back),
         ):

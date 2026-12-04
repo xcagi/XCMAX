@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -457,3 +458,38 @@ def plan_from_dict(data: dict[str, Any] | PlanGraph | None) -> PlanGraph | None:
         metadata=dict(data.get("metadata") or {}),
         nodes=nodes,
     )
+
+
+def _validate_run_reference(reference: Any) -> None:
+    if (
+        not isinstance(reference, dict)
+        or reference.get("backend") != "langgraph"
+        or type(reference.get("schema_version")) is not int
+        or reference["schema_version"] != 1
+    ):
+        raise ValueError("任务检查点版本不受支持，需要显式迁移后恢复")
+    thread_id = reference.get("thread_id")
+    if not isinstance(thread_id, str) or re.fullmatch(r"agent:[0-9a-f]{64}", thread_id) is None:
+        raise ValueError("任务检查点引用无效，需要显式迁移后恢复")
+
+
+def run_checkpoint_thread(run: Any, plan: Any, *, parallel: bool) -> str:
+    """Version accepted plan revisions within the immutable tenant/user/run identity."""
+    previous = run.metadata.get("checkpoint")
+    if previous is not None:
+        _validate_run_reference(previous)
+    tenant_id = str(
+        (run.metadata.get("task_context") or {}).get("tenant_id")
+        or (run.metadata.get("runtime_context") or {}).get("tenant_id")
+        or ""
+    )
+    identity = {
+        "schema_version": 1,
+        "tenant_id": tenant_id,
+        "user_id": run.user_id,
+        "run_id": run.run_id,
+        "plan_sha256": plan_fingerprint(plan),
+        "parallel": parallel,
+    }
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "agent:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()

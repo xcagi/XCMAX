@@ -8,8 +8,17 @@ import pytest
 import app.application.ai_group_chat_service as group_chat_module
 from app.application.ai_group_chat_service import AiGroupChatService
 from app.domain.enterprise_org_layers import resolve_enterprise_org_layer
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
+from tests.test_application.test_ai_group_chat_components import install_presentation_dispatch
+from tests.test_application.test_subtask_contract_group_dispatch import _approve as _approve_group
+from tests.test_application.test_subtask_contract_group_dispatch import (
+    _drain_original as _drain_group,
+)
+from tests.test_application.test_subtask_contract_group_dispatch import _root as _contract_root
+from tests.test_application.test_subtask_contract_group_dispatch import super_group as super_group
+from tests.test_application.test_super_employee_canonical import core as core
 
 
 def _shared_setup_acceptance_0(
@@ -151,15 +160,18 @@ def make_service(
     employees=None,
     mode: str = "admin",
     executor=None,
+    runtime_context=None,
 ) -> AiGroupChatService:
-    return AiGroupChatService(
+    service = AiGroupChatService(
         storage_root=tmp_path,
         completion_fn=make_completion(seen),
         employee_executor_fn=executor,
         department_loader=fake_enterprise_departments if mode == "enterprise" else fake_departments,
         employee_loader=(employees if callable(employees) else (lambda: employees or [])),
         mode=mode,
+        runtime_context=runtime_context,
     )
+    return install_presentation_dispatch(service) if executor is not None else service
 
 
 def test_seeds_six_department_groups(tmp_path: Path):
@@ -440,6 +452,7 @@ async def test_super_development_group_discusses_routes_then_dispatches(tmp_path
         department_loader=fake_departments,
         employee_loader=lambda: [],
     )
+    install_presentation_dispatch(svc)
     group = svc.create_group(user_id=9, name="超级开发部")
     for member in [
         {
@@ -540,6 +553,7 @@ async def test_super_development_group_discussion_timeout_keeps_dispatch_moving(
         department_loader=fake_departments,
         employee_loader=lambda: [],
     )
+    install_presentation_dispatch(svc)
     group = svc.create_group(user_id=9, name="超级开发部")
     for member in [
         {
@@ -607,6 +621,7 @@ async def test_super_development_group_replaces_placeholder_discussion(tmp_path:
         department_loader=fake_departments,
         employee_loader=lambda: [],
     )
+    install_presentation_dispatch(svc)
     group = svc.create_group(user_id=9, name="超级开发部")
     for member in [
         {
@@ -653,187 +668,116 @@ def test_preferred_single_dispatch_target_prioritizes_dev_work_over_review_word(
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_dispatches_super_employees_via_mobile_relay(
-    tmp_path: Path,
-):
-    class FakeRelay:
-        def __init__(self):
-            self.created: list[dict] = []
-
-        def list_desktops(self, *, user_id: int):
-            return [
-                {
-                    "relay_id": "old-relay",
-                    "status": "paired",
-                    "last_seen_at": "2026-01-01T00:00:00Z",
-                },
-                {
-                    "relay_id": "fresh-relay",
-                    "status": "paired",
-                    "last_seen_at": "2026-01-01T00:00:10Z",
-                },
-            ]
-
-        def create_task(self, *, user_id: int, relay_id: str, kind: str, payload: dict):
-            self.created.append(
-                {"user_id": user_id, "relay_id": relay_id, "kind": kind, "payload": payload}
-            )
-            return {"task_id": f"relay-task-{len(self.created)}", "status": "queued"}
+async def test_super_development_group_submits_each_employee_once_to_public_core(super_group):
+    core = super_group
+    svc, group = core.group_service, core.group
+    employees = ["codex-super-employee", "cursor-super-employee", "claude-super-employee"]
 
     async def completion(messages):
-        system = messages[0]["content"]
-        if "群聊工作流调度器" in system:
-            return {
-                "success": True,
-                "content": (
-                    '{"target_employee_ids":["codex-super-employee","cursor-super-employee",'
-                    '"claude-super-employee"],"rationale":"全员验证移动端派工链路。"}'
-                ),
-                "error": "",
-            }
-        return {"success": True, "content": "收到，先判断再派工。", "error": ""}
+        import json
 
-    relay = FakeRelay()
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=completion,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
-    )
-    svc._mobile_relay_service = lambda: relay  # type: ignore[method-assign]
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
-        },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-        {
-            "employee_id": "claude-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Claude",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
+        return {
+            "success": True,
+            "content": json.dumps(
+                {"target_employee_ids": employees, "rationale": "按原任务分工并保留独立审批"}
+            )
+            if "群聊工作流调度器" in messages[0]["content"]
+            else "先核对范围再派工",
+        }
 
+    svc._completion_fn = completion
+    for employee in employees:
+        svc.add_member(
+            user_id=core.actor.user_id,
+            group_id=group["id"],
+            member={"employee_id": employee, "name": employee},
+        )
+    task = "全链路移动端派工链路测试，多个模块一起验收"
     result = await svc.post_message(
-        user_id=9,
+        user_id=core.actor.user_id,
         group_id=group["id"],
-        text="全链路移动端派工链路测试，多个模块一起验收",
+        text=task,
         dispatch=True,
         branch_context="mobile-group/relay-clean",
     )
-
-    assert [item["kind"] for item in relay.created] == [
-        "codex.invoke",
-        "cursor.invoke",
-        "claude.invoke",
-    ]
-    assert {item["relay_id"] for item in relay.created} == {"fresh-relay"}
-    reports = [m for m in result["messages"] if m.get("kind") == "work_report"]
-    assert [m["status"] for m in reports] == ["queued", "queued", "queued"]
-    assert [m["payload"]["raw"]["dispatcher"] for m in reports] == [
-        "mobile_relay",
-        "mobile_relay",
-        "mobile_relay",
-    ]
-    assert [m["payload"]["raw"]["task_id"] for m in reports] == [
-        "relay-task-1",
-        "relay-task-2",
-        "relay-task-3",
-    ]
-    messages = [item["payload"]["message"] for item in relay.created]
-    assert len(set(messages)) == 3
-    original_task = "全链路移动端派工链路测试，多个模块一起验收"
-    assert all(f"原始需求：{original_task}" in message for message in messages)
+    order, parent = _contract_root(core.repo, svc, result)
+    assert parent.status == "queued" and not parent.tool_calls
+    parent = await asyncio.to_thread(_drain_group, core.repo, core.queue, parent.run_id)
+    if parent.status == "waiting_user":
+        parent = await asyncio.to_thread(
+            _approve_group, core.repo, parent, core.actor, core.context
+        )
+    assert [step.params["employee_id"] for step in parent.steps] == employees
+    assert len({step.node_id for step in parent.steps}) == 3
+    assert all(step.attempt_count <= 1 for step in parent.steps)
+    assert core.effects == []
+    assert all(step.params["input"]["original_task"] == task for step in parent.steps)
     assert all(
-        item["payload"]["context"]["original_task"] == original_task for item in relay.created
+        step.params["input"]["branch"] == "mobile-group/relay-clean" for step in parent.steps
     )
-    assert all(item["payload"]["branch"] == "mobile-group/relay-clean" for item in relay.created)
-    assert all(
-        item["payload"]["context"]["branch"] == "mobile-group/relay-clean" for item in relay.created
-    )
-    assert {item["payload"]["context"]["assignment_focus"] for item in relay.created} == {
-        "服务端链路、数据状态、接口和自动化测试证据",
-        "移动端体验、前端交互和可见 UI 验证",
-        "方案拆解、风险评审、验收标准和最终收口",
-    }
+    assert len({step.params["task"] for step in parent.steps}) == 3
+    assert len({step.params["input"]["assignment_focus"] for step in parent.steps}) == 3
+    assert order["payload"]["group_message_id"] == result["messages"][0]["id"]
+    children = [core.repo.get(identity) for identity in parent.metadata["child_results"]]
+    assert children
+    for child in children:
+        assert child.status == "waiting_user" and not child.tool_calls
+        assert child.metadata["subtask_contract"]["parent_run_id"] == parent.run_id
+        assert (
+            child.metadata["runtime_context"]["_actor_authorization"]
+            == core.context["_actor_authorization"]
+        )
+    reports = [row for row in result["messages"] if row.get("kind") == "work_report"]
+    assert len(reports) == 3 and all(row["payload"]["success"] is False for row in reports)
+    assert all(row["payload"]["raw"]["verification_source"] == "original_sql" for row in reports)
+    assert all(row["status"] in {"waiting_approval", "queued"} for row in reports)
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_relay_dispatch_returns_immediate_progress(
-    tmp_path: Path,
+async def test_super_development_group_projects_existing_core_receipt_as_immediate_progress(
+    super_group,
 ):
-    class FakeRelay:
-        def list_desktops(self, *, user_id: int):
-            return [
-                {"relay_id": "relay-1", "status": "paired", "last_seen_at": "2026-01-01T00:00:00Z"}
-            ]
-
-        def create_task(self, *, user_id: int, relay_id: str, kind: str, payload: dict):
-            return {"task_id": "relay-task-progress", "status": "queued"}
-
-    async def completion(messages):
-        system = messages[0]["content"]
-        if "群聊工作流调度器" in system:
-            return {
-                "success": True,
-                "content": (
-                    '{"target_employee_ids":["codex-super-employee"],'
-                    '"rationale":"中等服务端任务，先派 Codex 一个负责人。"}'
-                ),
-                "error": "",
-            }
-        return {"success": True, "content": "先判断难度，再派一个负责人。", "error": ""}
-
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=completion,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
-    )
-    svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
-        },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-        {
-            "employee_id": "claude-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Claude",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
-
-    result = await svc.post_message(
-        user_id=9,
+    core = super_group
+    svc, group = core.group_service, core.group
+    svc.add_member(
+        user_id=core.actor.user_id,
         group_id=group["id"],
-        text="中等难度：修复超级开发部派工进度回访体验",
+        member={"employee_id": "codex-super-employee", "name": "Codex"},
+    )
+    result = await svc.post_message(
+        user_id=core.actor.user_id,
+        group_id=group["id"],
+        text="核对原交付进度",
+        mentions=["codex-super-employee"],
         dispatch=True,
     )
+    order, parent = _contract_root(core.repo, svc, result)
+    report = next(row for row in result["messages"] if row.get("kind") == "work_report")
+    assert report["status"] == "queued"
+    assert report["payload"]["success"] is False
+    assert "等待执行" in report["body"]
+    assert report["payload"]["raw"]["agent_run_id"] == parent.run_id
+    parent = await asyncio.to_thread(_drain_group, core.repo, core.queue, parent.run_id)
+    if parent.status == "waiting_user":
+        parent = await asyncio.to_thread(
+            _approve_group, core.repo, parent, core.actor, core.context
+        )
+    assert len(parent.metadata["child_results"]) == 1
 
-    kinds = [m.get("kind") for m in result["messages"]]
-    assert "discussion" in kinds
-    assert "work_report" in kinds
-    assert "work_progress" in kinds
-    progress = next(m for m in result["messages"] if m.get("kind") == "work_progress")
-    assert progress["status"] == "queued"
-    assert "不需要你退出重进" in progress["body"]
-    messages = svc.get_messages(user_id=9, group_id=group["id"])
-    assert sum(1 for m in messages if m.get("kind") == "work_progress") == 1
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("contract progress must read SQL, not employee chat or relay claims")
+
+    svc._super_employee_service = forbidden
+    svc._mobile_relay_service = forbidden
+    messages = svc.get_messages(user_id=core.actor.user_id, group_id=group["id"])
+    assert any(
+        row.get("work_order_id") == order["work_order_id"]
+        and row.get("status") == "waiting_approval"
+        and "等待审批" in row["body"]
+        and "业务尚未完成" in row["body"]
+        for row in messages
+    )
+    assert core.effects == []
 
 
 @pytest.mark.asyncio

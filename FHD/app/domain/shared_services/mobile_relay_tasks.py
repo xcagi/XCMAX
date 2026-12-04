@@ -91,7 +91,10 @@ def _same_request(
         or json.dumps(original, sort_keys=True, separators=(",", ":"), allow_nan=False)
         != json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     ):
-        raise RelayTaskConflict("relay request identity is already bound to another ciphertext")
+        from app.application.super_employee.relay import same_server_command
+
+        if not same_server_command(original, payload):
+            raise RelayTaskConflict("relay request identity is already bound to another ciphertext")
     # An erased envelope cannot establish a new request. Return the original
     # status/tombstone without changing its ciphertext or allowing another claim.
 
@@ -108,9 +111,31 @@ class RelayTaskQueue:
         kind: str,
         payload: dict[str, Any] | None = None,
         client_request_id: str | None = None,
+        runtime_context: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if not self.ports.desktop_belongs_to_user(user_id=user_id, relay_id=relay_id):
             return None
+        public_key = self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id)
+        wire_payload = payload
+        canonical = False
+        approved = runtime_context or {}
+        if all(approved.get(key) for key in ("run_id", "step_id", "call_id")):
+            # Canonical host approval: bind a sealed transport fingerprint to the
+            # persisted original call. Mobile relay without this context keeps the
+            # end-to-end-encrypted request contract below.
+            from app.application.super_employee.relay import ORIGIN_KEY, bind_payload
+
+            payload, client_request_id = bind_payload(
+                user_id=user_id,
+                relay_id=relay_id.strip(),
+                kind=(kind or "codex.invoke").strip()[:64] or "codex.invoke",
+                payload=payload,
+                runtime_context=approved,
+                public_key=public_key,
+            )
+            wire_payload = dict(payload)
+            wire_payload.pop(ORIGIN_KEY)
+            canonical = True
         client_request_id = client_request_id or ""
         task_id = _request_task_id(user_id, relay_id, client_request_id)
         safe_kind = (kind or "codex.invoke").strip()[:64] or "codex.invoke"
@@ -133,9 +158,7 @@ class RelayTaskQueue:
         original = original_task()
         if original is not None:
             return original
-        if not is_e2ee_envelope(payload, strict=True) or not self.ports.desktop_public_key(
-            user_id=user_id, relay_id=relay_id
-        ):
+        if not is_e2ee_envelope(wire_payload, strict=True) or not public_key:
             raise ValueError("new relay payload requires end-to-end encryption and a desktop key")
         now = _utc_now()
         online_since = (
@@ -160,8 +183,11 @@ class RelayTaskQueue:
                         FROM mobile_relay_desktops
                         WHERE relay_id = :relay_id AND mobile_user_id = :created_by_user_id
                           AND status = 'paired'
-                          AND desktop_public_key <> ''
-                          AND last_seen_at >= :online_since AND last_seen_at <= :created_at
+                          AND desktop_public_key = :desktop_public_key
+                          AND (
+                            :canonical = 1
+                            OR (last_seen_at >= :online_since AND last_seen_at <= :created_at)
+                          )
                         """
                     ),
                     {
@@ -171,6 +197,8 @@ class RelayTaskQueue:
                         "payload_json": _json_dumps(payload or {}),
                         "created_by_user_id": int(user_id),
                         "client_request_id": client_request_id or "",
+                        "canonical": int(canonical),
+                        "desktop_public_key": public_key,
                         "online_since": online_since,
                         "created_at": now,
                         "updated_at": now,
@@ -430,8 +458,16 @@ class RelayTaskQueue:
                 .all()
             )
             tasks = []
+            from app.application.super_employee.relay import (
+                ORIGIN_KEY,
+                claim_allowed,
+                redact_result_key,
+            )
+
             for row in rows:
                 task = _row_dict(row)
+                if ORIGIN_KEY in (task.get("payload") or {}) and not claim_allowed(task):
+                    continue
                 claimed = db.execute(
                     text(
                         """
@@ -456,7 +492,7 @@ class RelayTaskQueue:
                     continue
                 task["status"] = "running"
                 task["claimed_at"] = now
-                tasks.append(task)
+                tasks.append(redact_result_key(task))
         return {
             "desktop": self.ports.public_desktop(desktop),
             "tasks": tasks,
@@ -488,8 +524,25 @@ class RelayTaskQueue:
             )
             if not desktop:
                 return None
+            from app.application.super_employee.relay import ORIGIN_KEY, result_matches
+
+            task_lookup = text(
+                "SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id AND relay_id = :relay_id"
+            )
+            identity = {"task_id": task_id.strip(), "relay_id": relay_id.strip()}
+            original = db.execute(task_lookup, identity).mappings().first()
+            task = _row_dict(original) if original else None
+            wire_result = result
+            if task and ORIGIN_KEY in (task.get("payload") or {}):
+                if not result_matches(task, result, desktop):
+                    raise ValueError("relay result does not match its original desktop claim")
+                wire_result = dict(result or {})
+                wire_result.pop(ORIGIN_KEY)
+                if final_status == "completed" and is_e2ee_error(wire_result):
+                    raise ValueError("a relay decryption error cannot complete the task")
             if str(desktop.get("desktop_public_key") or "").strip() and not (
-                is_e2ee_envelope(result, require_epk=False, strict=True) or is_e2ee_error(result)
+                is_e2ee_envelope(wire_result, require_epk=False, strict=True)
+                or is_e2ee_error(wire_result)
             ):
                 raise ValueError("relay result must be end-to-end encrypted")
             updated = db.execute(
@@ -516,16 +569,7 @@ class RelayTaskQueue:
                 },
             )
             changed = cast(CursorResult[Any], updated).rowcount == 1
-            row = (
-                db.execute(
-                    text(
-                        "SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id AND relay_id = :relay_id"
-                    ),
-                    {"task_id": task_id.strip(), "relay_id": relay_id.strip()},
-                )
-                .mappings()
-                .first()
-            )
+            row = db.execute(task_lookup, identity).mappings().first()
             task_row = _row_dict(row) if row else None
             if not changed:
                 return (

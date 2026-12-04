@@ -118,6 +118,9 @@ def observe_tool_timeout(root: Path, context: dict) -> dict:
             "process_exited": exited,
             "resources_released": exited and not getattr(executor, "_tool_cleanup_failed", False),
             "task_state": stored.tool_calls[0].metadata.get("execution_status", ""),
+            "replay_blocked": stored.metadata.get("non_retryable") is True
+            and (stored.metadata.get("recovery") or {}).get("state")
+            == "manual_reconciliation_required",
             "task_id": run.run_id,
             "pids": pids,
             "tool_call_id": stored.tool_calls[0].call_id,
@@ -259,3 +262,28 @@ def observe_scheduler_restart(engine, root: Path, context: dict) -> dict:
             worker.kill()
             worker.join(timeout=5)
         worker.close()
+
+
+HANDOFF_CRASH_PROGRAM = r"""
+import json, os, sys
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.application.agent_orchestrator import tool_permission
+from app.application import customer_app_service
+from app.application.employee_runtime import handoff_commit
+
+factory = sessionmaker(bind=create_engine(sys.argv[1]), expire_on_commit=False)
+customer_app_service.get_customers_session = factory
+handoff_commit.get_agent_run_repository = lambda: SQLAlchemyAgentRunRepository(session_factory=factory)
+AgentToolExecutor.execute_with_deadline = lambda self, step, *, runtime_context, deadline_monotonic: self.execute(step, runtime_context=runtime_context)
+def crash(*args, **kwargs):
+    os._exit(91)
+if sys.argv[5] == "before_parent_receipt":
+    tool_permission.attach_child_result = crash
+else:
+    handoff_commit.finish_idempotent_replay = crash
+handoff_commit.commit_registered_handoff(json.loads(sys.argv[3]), sys.argv[2], json.loads(sys.argv[4]))
+raise AssertionError("handoff did not reach crash boundary")
+"""

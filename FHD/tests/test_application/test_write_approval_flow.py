@@ -33,7 +33,7 @@ from app.mod_sdk.employee_specialized_tools import (
 
 _MANIFEST_PATH = (
     Path(__file__).resolve().parents[2]
-    / "mods"
+    / "mods_admin"
     / "_employees"
     / "fhd-core-maintainer"
     / "manifest.json"

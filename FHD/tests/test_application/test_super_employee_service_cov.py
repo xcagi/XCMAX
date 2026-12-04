@@ -1,6 +1,6 @@
-"""Branch-coverage tests for app/application/super_employee_service.py.
+"""Native tool primitive tests for app/application/super_employee_service.py.
 
-Targets the ~79 missing branches identified from coverage_new.json.
+Public SQL admission and approval are covered by test_super_employee_canonical.py.
 All external I/O (httpx, subprocess, filesystem) is mocked.
 """
 
@@ -141,8 +141,8 @@ class TestListMessages:
     def test_user_scoped(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        svc.invoke(user_id=1, message="任务 A")
-        svc.invoke(user_id=2, message="任务 B")
+        svc._invoke_native(user_id=1, message="任务 A")
+        svc._invoke_native(user_id=2, message="任务 B")
         msgs = svc.list_messages(user_id=1)
         assert all(m.get("role") or True for m in msgs)  # just structural smoke
         bodies = [m["body"] for m in msgs]
@@ -152,14 +152,14 @@ class TestListMessages:
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
         for i in range(10):
-            svc.invoke(user_id=1, message=f"任务{i}")
+            svc._invoke_native(user_id=1, message=f"任务{i}")
         msgs = svc.list_messages(user_id=1, limit=3)
         assert len(msgs) <= 3
 
     def test_limit_negative_uses_minimum(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        svc.invoke(user_id=1, message="任务 X")
+        svc._invoke_native(user_id=1, message="任务 X")
         msgs = svc.list_messages(user_id=1, limit=0)
         assert isinstance(msgs, list)
 
@@ -171,7 +171,7 @@ class TestInvokeDirect:
     def test_empty_message_raises(self, tmp_path):
         svc = _make_svc(tmp_path)
         with pytest.raises(ValueError, match="message"):
-            svc.invoke(user_id=1, message="  ")
+            svc._invoke_native(user_id=1, message="  ")
 
     def test_chat_mode_uses_cli(self, tmp_path):
         cli = tmp_path / "codex"
@@ -183,7 +183,7 @@ class TestInvokeDirect:
         )
         with patch.object(svc, "_cli_path", return_value=str(cli)):
             # 非 FAQ/问候：chat 模式应落到 CLI 直答。
-            result = svc.invoke(
+            result = svc._invoke_native(
                 user_id=1, message="请解释一下这个函数做什么", context={"mode": "chat"}
             )
         assert result["dispatch"]["status"] == "completed"
@@ -192,13 +192,13 @@ class TestInvokeDirect:
     def test_direct_identity_reply_no_cli(self, tmp_path):
         svc = _make_svc(tmp_path)
         with patch.object(svc, "_cli_path", return_value=""):
-            result = svc.invoke(user_id=1, message="你是谁", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="你是谁", context={"mode": "chat"})
         assert "Codex" in result["assistant_message"]["body"]
 
     def test_direct_help_reply(self, tmp_path):
         svc = _make_svc(tmp_path)
         with patch.object(svc, "_cli_path", return_value=""):
-            result = svc.invoke(user_id=1, message="你能做什么", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="你能做什么", context={"mode": "chat"})
         assert (
             "派工" in result["assistant_message"]["body"]
             or "任务" in result["assistant_message"]["body"]
@@ -207,27 +207,29 @@ class TestInvokeDirect:
     def test_direct_greeting_reply(self, tmp_path):
         svc = _make_svc(tmp_path)
         with patch.object(svc, "_cli_path", return_value=""):
-            result = svc.invoke(user_id=1, message="你好", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="你好", context={"mode": "chat"})
         assert result["dispatch"]["queued"] is False
 
     def test_direct_slow_reply(self, tmp_path):
         svc = _make_svc(tmp_path)
         with patch.object(svc, "_cli_path", return_value=""):
-            result = svc.invoke(user_id=1, message="为什么这么慢", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="为什么这么慢", context={"mode": "chat"})
         assert "慢" in result["assistant_message"]["body"]
 
     def test_fallback_when_cli_returns_empty_and_no_direct(self, tmp_path):
         svc = _make_svc(tmp_path, cli_runner=_null_runner)
         with patch.object(svc, "_cli_path", return_value=str(tmp_path / "notexist")):
             # no direct reply body either for a random sentence
-            result = svc.invoke(user_id=1, message="今天天气怎么样啊", context={"mode": "chat"})
+            result = svc._invoke_native(
+                user_id=1, message="今天天气怎么样啊", context={"mode": "chat"}
+            )
         # Must still produce a response (fallback message)
         assert "CLI" in result["assistant_message"]["body"]
 
     def test_code_mode_forces_dispatch(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        result = svc.invoke(user_id=1, message="你好", context={"mode": "code"})
+        result = svc._invoke_native(user_id=1, message="你好", context={"mode": "code"})
         assert result["dispatch"]["queued"] is False
         assert result["dispatch"]["status"] == "completed"
         assert result["dispatch"]["fallback"]
@@ -244,7 +246,7 @@ class TestInvokeDispatch:
     def test_outbox_mode_writes_file(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        result = svc.invoke(user_id=1, message="修复 bug", context={"source": "admin_im"})
+        result = svc._invoke_native(user_id=1, message="修复 bug", context={"source": "admin_im"})
         dispatch = result["dispatch"]
         assert dispatch["queued"] is True
         assert Path(dispatch["outbox_path"]).is_file()
@@ -252,13 +254,15 @@ class TestInvokeDispatch:
     def test_mobile_source_translated(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        result = svc.invoke(user_id=1, message="修复 bug", context={"source": "mobile_chat"})
+        result = svc._invoke_native(
+            user_id=1, message="修复 bug", context={"source": "mobile_chat"}
+        )
         assert result["dispatch"]["queued"] is True
 
     def test_target_devices_list_preserved(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        result = svc.invoke(
+        result = svc._invoke_native(
             user_id=1,
             message="修复 bug",
             context={"target_devices": ["dev1", "dev2"]},
@@ -272,7 +276,7 @@ class TestInvokeDispatch:
             tmp_path,
             http_client_factory=_fake_http_factory(200, {"ok": True}),
         )
-        result = svc.invoke(user_id=1, message="修复 bug")
+        result = svc._invoke_native(user_id=1, message="修复 bug")
         assert result["dispatch"]["accepted"] is True
         assert result["dispatch"]["queued"] is False
 
@@ -283,7 +287,7 @@ class TestInvokeDispatch:
             tmp_path,
             http_client_factory=_fake_http_factory(500, {"error": "server error"}),
         )
-        result = svc.invoke(user_id=1, message="修复 bug")
+        result = svc._invoke_native(user_id=1, message="修复 bug")
         assert result["dispatch"]["queued"] is False
         assert result["dispatch"]["status"] == "dispatch_unknown"
         assert result["dispatch"]["safe_to_fallback"] is False
@@ -295,7 +299,7 @@ class TestInvokeDispatch:
             tmp_path,
             http_client_factory=_fake_http_factory(exc=httpx.ReadTimeout("webhook timed out")),
         )
-        result = svc.invoke(user_id=1, message="修复 bug")
+        result = svc._invoke_native(user_id=1, message="修复 bug")
         assert result["dispatch"]["queued"] is False
         assert result["dispatch"]["status"] == "dispatch_unknown"
         assert result["dispatch"]["safe_to_fallback"] is False
@@ -305,7 +309,7 @@ class TestInvokeDispatch:
         monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_WEBHOOK", raising=False)
         monkeypatch.delenv("MODSTORE_PARA_DELEGATE_WEBHOOK", raising=False)
         svc = _make_svc(tmp_path)
-        result = svc.invoke(user_id=1, message="修复 bug")
+        result = svc._invoke_native(user_id=1, message="修复 bug")
         assert result["dispatch"]["queued"] is True
 
 

@@ -68,11 +68,12 @@ def _quota(*, current_state="exhausted"):
 
 
 @pytest.mark.asyncio
-async def test_autopilot_is_disabled_by_default(monkeypatch):
+async def test_autopilot_respects_explicit_disable(monkeypatch):
     async def unexpected_catalog(**_kwargs):
         raise AssertionError("disabled autopilot must not inspect the live catalog")
 
     monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", unexpected_catalog)
+    monkeypatch.setenv("MODSTORE_LLM_AUTOPILOT_ENABLED", "0")
 
     result = await llm_runtime_autopilot.reconcile_llm_route_autopilot()
 
@@ -80,6 +81,91 @@ async def test_autopilot_is_disabled_by_default(monkeypatch):
     assert result["ok"] is True
     assert result["enabled"] is False
     assert result["action"] == "disabled"
+
+
+def test_autopilot_default_registers_required_job_without_claiming_effective():
+    from modstore_server.workflow_scheduler import required_scheduler_job_ids
+
+    status = llm_runtime_autopilot.autopilot_status()
+    assert status["enabled"] is True
+    assert status["configuration_source"] == "automatic_default"
+    assert status["effective_state"] == "unverified"
+    assert status["ok"] is False
+    assert "llm_route_autopilot" in required_scheduler_job_ids()
+
+
+@pytest.mark.asyncio
+async def test_no_configured_provider_records_blocked_without_generation(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", AsyncMock(return_value={}))
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", AsyncMock(return_value={}))
+    probe = AsyncMock(side_effect=AssertionError("no configured platform route"))
+    monkeypatch.setattr(llm_runtime_route, "probe_runtime_route", probe)
+    result = await llm_runtime_autopilot.reconcile_llm_route_autopilot()
+    assert result["action"] == "blocked"
+    assert result["reason"] == "no_configured_platform_provider"
+    assert llm_runtime_autopilot.autopilot_status()["effective_state"] == "degraded"
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "age", "state"),
+    [
+        ("kept", 1, "active"),
+        ("switched", 1, "active"),
+        ("kept", 901, "stale"),
+        ("observation_failed", 1, "degraded"),
+        ("kept", -60, "unverified"),
+    ],
+)
+def test_effective_status_requires_recent_real_observation(action, age, state):
+    from datetime import timedelta
+
+    checked_at = datetime.now(timezone.utc) - timedelta(seconds=age)
+    llm_runtime_autopilot._write_audit({"action": action, "checked_at": checked_at.isoformat()})
+    assert llm_runtime_autopilot.autopilot_status()["effective_state"] == state
+
+
+def test_explicit_disable_removes_required_job(monkeypatch):
+    from modstore_server.workflow_scheduler import required_scheduler_job_ids
+
+    monkeypatch.setenv("MODSTORE_LLM_AUTOPILOT_ENABLED", "0")
+    assert "llm_route_autopilot" not in required_scheduler_job_ids()
+    assert llm_runtime_autopilot.autopilot_status()["effective_state"] == "disabled"
+
+
+@pytest.mark.parametrize(
+    ("result", "recorded"),
+    [
+        ({"ok": True, "action": "kept"}, "success"),
+        ({"ok": False, "action": "blocked"}, "deferred"),
+        ({"ok": False, "action": "observation_failed"}, "failed"),
+    ],
+)
+def test_registered_scheduler_records_failed_and_deferred_outcomes(monkeypatch, result, recorded):
+    from types import SimpleNamespace
+
+    from modstore_server import scheduler_runtime, workflow_scheduler
+    from modstore_server.workflow_scheduler_startup_phase03 import _register_scheduler_phase_03
+
+    jobs, records = {}, []
+    monkeypatch.setattr(
+        workflow_scheduler,
+        "_scheduler",
+        SimpleNamespace(
+            add_job=lambda fn, _trigger, **kwargs: jobs.update({kwargs["id"]: fn}),
+        ),
+    )
+    monkeypatch.setattr(workflow_scheduler, "_register_extensions", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(workflow_scheduler, "_register_employee_cron_jobs", lambda: None)
+    monkeypatch.setenv("MODSTORE_BOSS_IM_REPORT_ENABLED", "0")
+    monkeypatch.setattr(llm_runtime_autopilot, "run_llm_route_autopilot", lambda **_kwargs: result)
+    monkeypatch.setattr(scheduler_runtime, "record_job_run", lambda **row: records.append(row))
+    _register_scheduler_phase_03()
+    jobs["llm_route_autopilot"]()
+    assert records[-1]["job_id"] == "llm_route_autopilot"
+    assert records[-1]["status"] == recorded
 
 
 @pytest.mark.asyncio
@@ -462,3 +548,93 @@ async def test_autopilot_redacts_sensitive_errors_from_result_and_ledger(
     assert result["action"] == "degraded_no_candidate"
     assert fake_secret not in serialized
     assert fake_secret not in ledger
+
+
+@pytest.mark.asyncio
+async def test_auto_bootstrap_uses_configured_candidate_not_unconfigured_default(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    catalog = _catalog()
+    catalog["providers"][0]["configured"] = False
+    monkeypatch.setattr(
+        llm_runtime_route, "platform_model_catalog", AsyncMock(return_value=catalog)
+    )
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        llm_service, "resolve_platform_bench_llm", lambda: ("xiaomi", "mimo-v2.5-pro")
+    )
+    probe = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(llm_runtime_route, "probe_runtime_route", probe)
+    switch = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(llm_runtime_route, "switch_runtime_route", switch)
+    result = await llm_runtime_autopilot.reconcile_llm_route_autopilot()
+    assert result["action"] == "switched"
+    assert result["reason"] == "current_unconfigured"
+    assert all(call.args[0] == "minimax" for call in probe.call_args_list)
+    assert switch.call_args.kwargs["force"] is False
+    assert switch.call_args.kwargs["expected_revision"] == ""
+
+
+@pytest.mark.asyncio
+async def test_incomplete_catalog_does_not_replace_healthy_configured_route(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    catalog = _catalog()
+    catalog["providers"][0]["runtime_models"] = []
+    catalog["providers"][0]["error"] = "catalog temporarily unavailable"
+    monkeypatch.setattr(
+        llm_runtime_route, "platform_model_catalog", AsyncMock(return_value=catalog)
+    )
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        llm_service, "resolve_platform_bench_llm", lambda: ("xiaomi", "mimo-v2.5-pro")
+    )
+    probe = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(llm_runtime_route, "probe_runtime_route", probe)
+    switch = AsyncMock(side_effect=AssertionError("healthy configured route must remain"))
+    monkeypatch.setattr(llm_runtime_route, "switch_runtime_route", switch)
+    result = await llm_runtime_autopilot.reconcile_llm_route_autopilot()
+    assert result["action"] == "kept"
+    probe.assert_awaited_once_with("xiaomi", "mimo-v2.5-pro")
+    switch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_observed_reliability_orders_only_eligible_candidates_and_still_probes(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    quota = _quota()
+    quota["model_feedback"] = {
+        "ok": True,
+        "models": [
+            {
+                "provider": "minimax",
+                "model": "MiniMax-M2.7-highspeed",
+                "settled_calls": 10,
+                "unresolved_calls": 0,
+                "response_reliability_score": 100,
+            },
+            {
+                "provider": "minimax",
+                "model": "not-authorized",
+                "settled_calls": 1000,
+                "unresolved_calls": 0,
+                "response_reliability_score": 100,
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        llm_runtime_route, "platform_model_catalog", AsyncMock(return_value=_catalog())
+    )
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", AsyncMock(return_value=quota))
+    monkeypatch.setattr(
+        llm_service, "resolve_platform_bench_llm", lambda: ("xiaomi", "mimo-v2.5-pro")
+    )
+    probe = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(llm_runtime_route, "probe_runtime_route", probe)
+    switch = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(llm_runtime_route, "switch_runtime_route", switch)
+    result = await llm_runtime_autopilot.reconcile_llm_route_autopilot()
+    assert result["target"]["model"] == "MiniMax-M2.7-highspeed"
+    assert probe.call_args_list[0].args == ("minimax", "MiniMax-M2.7-highspeed")
+    assert switch.call_args.kwargs["force"] is False

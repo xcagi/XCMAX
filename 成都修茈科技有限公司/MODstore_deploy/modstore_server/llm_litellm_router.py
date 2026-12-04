@@ -188,11 +188,21 @@ def _deployment(
     max_parallel = int(_router_settings()["max_parallel"])
     if max_parallel > 0:
         params["max_parallel_requests"] = max_parallel
+    # LiteLLM shares cooldowns by model_info.id in Redis. An alias such as
+    # "modstore-primary" would let one credential/model cool down every tenant.
+    # The physical route ID must survive worker restarts without exposing a key.
+    identity = "\0".join((provider, litellm_model, str(params.get("api_base") or "")))
+    deployment_id = (
+        "modstore-route-"
+        + hmac.new(
+            str(params["api_key"]).encode("utf-8"), identity.encode("utf-8"), "sha256"
+        ).hexdigest()
+    )
     return {
         "model_name": alias,
         "litellm_params": {**params, "model": litellm_model},
         "model_info": {
-            "id": alias,
+            "id": deployment_id,
             "provider": provider,
             "model": model,
             **model_limits(provider, model),
@@ -594,7 +604,7 @@ async def chat(
 
     budgeted = scope_active()
     require_manual_life_capability()
-    single_attempt = budgeted or manual_life_scope_active()
+    single_attempt = budgeted or manual_life_scope_active() or response_format is not None
     if budgeted:
         require_call_reservation(provider=provider, model=model)
     if single_attempt:

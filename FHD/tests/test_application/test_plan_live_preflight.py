@@ -1,6 +1,9 @@
 """Live resource availability is checked for the full plan before its first effect."""
 
+import copy
 from unittest.mock import Mock
+
+import pytest
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator, _execution_registry
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -54,6 +57,38 @@ def test_disabled_later_resource_rejects_before_any_earlier_dispatch(trusted_act
     assert "desktop_automation" in run.error
     dispatcher.execute_with_deadline.assert_not_called()
     assert run.tool_calls == []
+    assert run.metadata["decomposition_quality_contract"]["sha256"]
+    assert run.metadata["decomposition_plan_history"]
+
+
+def test_plan_evaluation_freezes_in_original_sql_before_dispatch(trusted_actor):
+    actor = trusted_actor(role="admin", tier="admin")
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    dispatcher = Mock()
+    runner = AgentOrchestrator(repository=repository, tool_executor=dispatcher)
+    plan = PlanGraph(
+        "freeze-before-dispatch", "query customers", nodes=[_node("query", "customers", "query")]
+    )
+    run = runner.start_run_from_plan(
+        user_id=str(actor.user_id),
+        message="query customers",
+        plan=plan,
+        runtime_context=actor.context,
+        auto_execute=False,
+    )
+    reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory, auto_create=False)
+    original = reopened.get(run.run_id)
+    frozen = copy.deepcopy(original.metadata["decomposition_quality_contract"])
+    history = copy.deepcopy(original.metadata["decomposition_plan_history"])
+    assert frozen["sha256"] and history[0]["plan"]["plan_id"] == plan.plan_id
+    assert original.status == "queued" and not original.tool_calls
+    dispatcher.execute_with_deadline.assert_not_called()
+    original.metadata["decomposition_quality_contract"]["sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="frozen quality contract"):
+        repository.save(original)
+    preserved = reopened.get(run.run_id)
+    assert preserved.metadata["decomposition_quality_contract"] == frozen
+    assert preserved.metadata["decomposition_plan_history"] == history
 
 
 def test_live_registry_rejects_disconnected_resource(trusted_actor, monkeypatch):

@@ -71,6 +71,9 @@ _STAGES = frozenset(
 _PUBLIC_CODES = frozenset(
     [
         "runtime_budget_exhausted",
+        "model_call_budget_exhausted",
+        "tool_call_budget_exhausted",
+        "tool_loop_detected",
         "runtime_policy_blocked",
         "permission_denied",
         "invalid_params",
@@ -100,6 +103,7 @@ _PUBLIC_CODES = frozenset(
         "progress_stalled",
         "unclassified_failure",
         "child_receipt_missing",
+        "run_queue_state_conflict",
     ]
 )
 _CONTROL_CODES = _PUBLIC_CODES | {"goal_verification_required", "runtime_failed"}
@@ -122,6 +126,7 @@ _KINDS = (
     | {
         "lease_expired",
         "deadline_exceeded",
+        "state_conflict",
     }
 )
 _IDENTIFIER = re.compile(r"^(?:run|task|evt|call|step|req)_[0-9a-f]{32}$")
@@ -257,7 +262,7 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
             "state": _enum(execution.state, _STATES),
             **{
                 key: _clock(getattr(execution, key, None))
-                for key in ("heartbeat_at", "lease_expires_at", "available_at")
+                for key in ("heartbeat_at", "lease_expires_at", "available_at", "updated_at")
             },
         },
     }
@@ -398,6 +403,29 @@ def replay_reproduction(snapshot: dict[str, Any]) -> dict[str, Any] | None:
         raise ValueError("invalid diagnostic reproduction snapshot") from exc
 
 
+def diagnostic_regression_case(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Automatically turn a sanitized failure into an inert, frozen regression.
+
+    The existing replay adapter is the runner. No file paths, command strings,
+    model credentials, production tools or raw customer inputs are executable.
+    This proves classifier reproducibility, never a successful business repair.
+    """
+    finding = replay_reproduction(snapshot)
+    body = {
+        "protocol": "xcagi.diagnostic-regression.v1",
+        "case_id": snapshot["sha256"],
+        "snapshot_sha256": snapshot["sha256"],
+        "runner": "run_diagnostic_evidence.replay_reproduction",
+        "execution_mode": "diagnostic_snapshot_only",
+        "expected_sha256": diagnostic_digest(finding),
+        "classification_replay": "PASS",
+        "real_model_exam": "BLOCKED",
+        "business_repair_verified": False,
+        "production_side_effects_allowed": False,
+    }
+    return {**body, "sha256": diagnostic_digest(body)}
+
+
 def build_diagnostic_evidence(
     run,
     execution,
@@ -410,6 +438,7 @@ def build_diagnostic_evidence(
     missing_child_refs=(),
 ):
     from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.application.agent_orchestrator.trace_observation import grade_trace
 
     context = _dict(run.metadata.get("task_context"))
     source_event = next(
@@ -462,10 +491,12 @@ def build_diagnostic_evidence(
         "updated_at": _clock(run.updated_at),
         "execution": {
             key: _clock(getattr(execution, key, None))
-            for key in ("heartbeat_at", "lease_expires_at", "available_at")
+            for key in ("heartbeat_at", "lease_expires_at", "available_at", "updated_at")
         },
         "business_replay_allowed": False,
         "reproduction": reproduction,
+        "regression_case": diagnostic_regression_case(reproduction),
+        "trace_quality": grade_trace(run),
         "diagnosis": "suspected"
         if finding["kind"]
         in {

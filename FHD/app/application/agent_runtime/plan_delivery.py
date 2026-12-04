@@ -140,11 +140,90 @@ def _plan_arguments(value: dict[str, Any]) -> str:
     )
 
 
+def verify_plan_capabilities(
+    binding: Any,
+    calls: list[dict[str, Any]],
+    *,
+    require_documented_params: bool = False,
+) -> tuple[list[dict[str, str]], str]:
+    from app.application.agent_orchestrator.param_references import (
+        host_reference_params,
+        unresolved_placeholders,
+        validate_plan_references,
+    )
+    from app.application.agent_orchestrator.tool_spec import validate_tool_call
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, validate_plan_graph
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.infrastructure.xiaox.tools import XiaoxToolBridge, action_schema_violation
+
+    if len(calls) > 64:
+        return [], "单次方案最多核对 64 项动作，请保留未核对项目"
+    nodes = [
+        WorkflowNode(
+            **{key: call[key] for key in ("node_id", "tool_id", "action", "params", "depends_on")}
+        )
+        for call in calls
+    ]
+    if error := validate_plan_graph(
+        PlanGraph(binding.run.run_id, binding.run.message, nodes=nodes)
+    ):
+        return [], error
+    proofs: list[dict[str, str]] = []
+    for node, call in zip(nodes, calls, strict=True):
+        identity = f"{node.tool_id}.{node.action}"
+        try:
+            params = XiaoxToolBridge.action_parameters(call)
+            spec = XiaoxToolBridge.authorized_action_spec(binding, call)
+        except XiaoxBindingError as exc:
+            return [], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。"
+        if (node.tool_id, node.action) != (spec.tool_id, spec.action):
+            return [], f"方案动作 {identity} 与真实契约标识不一致"
+        schema = spec.input_schema
+        properties = schema.get("properties")
+        if (
+            require_documented_params
+            and isinstance(properties, dict)
+            and schema.keys().isdisjoint(
+                {
+                    "additionalProperties",
+                    "patternProperties",
+                    "unevaluatedProperties",
+                    "allOf",
+                    "anyOf",
+                    "oneOf",
+                    "$ref",
+                }
+            )
+            and params.keys() - properties.keys()
+        ):
+            return [], f"方案动作 {identity} 包含契约中未登记的参数"
+        host_params, _ = host_reference_params(node.tool_id, node.action, params)
+        dependencies = set(node.depends_on)
+        if error := validate_plan_references(host_params, dependencies):
+            return [], f"方案动作 {identity}：{error}"
+        validation = validate_tool_call(
+            node.tool_id,
+            node.action,
+            params,
+            allow_references_from=dependencies,
+            resolved_spec=spec,
+        )
+        if not validation.ok:
+            return [], f"方案动作 {identity}：{validation.message}"
+        if not unresolved_placeholders(host_params) and (
+            violation := action_schema_violation(spec, params)
+        ):
+            return [], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}"
+        if call["approval_required"] != spec.approval_required:
+            return [], f"方案动作 {identity} 的审批说明与当前契约不符"
+        proofs.append({"call_digest": canonical_digest(call), "schema_digest": spec.schema_digest})
+    return proofs, ""
+
+
 def render_action_plan(binding: Any, output: str) -> PlanVerdict:
     """Produce the only displayed steps, using validated identities and parameters."""
     from app.application.agent_runtime.goal_verifier import (
         _unique_json_object,
-        _verify_plan_capabilities,
     )
 
     try:
@@ -178,7 +257,7 @@ def render_action_plan(binding: Any, output: str) -> PlanVerdict:
             step.model_dump(exclude={"kind"}) for step in plan.steps if isinstance(step, ToolStep)
         ]
         proofs, error = (
-            _verify_plan_capabilities(binding, calls, require_documented_params=True)
+            verify_plan_capabilities(binding, calls, require_documented_params=True)
             if calls
             else ([], "")
         )

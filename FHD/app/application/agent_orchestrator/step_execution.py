@@ -35,10 +35,10 @@ from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
     verified_plan_admission,
 )
+from app.domain.task_lifecycle.failure_protocol import failure_details
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_requires_reconciliation,
-    normalize_execution_result,
 )
 from app.infrastructure.observability.genai_spans import (
     record_tool_exception,
@@ -206,6 +206,7 @@ class StepExecution:
             verify_step_result(run=run, step=observed_step, call=prior, context=context)
             restore_verified_artifacts(run, step, prior, self.attach_artifacts)
             self._record_verification(run, step, prior)
+            self._observe_receipt(run, step, prior)
             blocked = step_verification_blocked(run, step)
             if not blocked and not preview_resume:
                 node_outputs[step.node_id] = verified_step_output(run, step)
@@ -213,6 +214,30 @@ class StepExecution:
             if blocked or not preview_resume:
                 return
             continuation = prior
+        from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
+        from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+        try:
+            check_subtask_execution(
+                run, self.repository.get, action=f"{step.tool_id}.{step.action}"
+            )
+        except SubtaskContractError as exc:
+            step.status = "failed"
+            run.status = "blocked"
+            step.error = run.error = str(exc)
+            step.output = {
+                "success": False,
+                "error_code": exc.code,
+                "retryable": False,
+                "execution_status": "not_started",
+                "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+                "message": str(exc),
+            }
+            run.add_event(
+                "task.contract_blocked", str(exc), {"step_id": step.step_id, "error_code": exc.code}
+            )
+            self.repository.save(run)
+            return
         started = time.perf_counter()
         step.attempt_count += 1
         step.status = "running"
@@ -225,7 +250,7 @@ class StepExecution:
         # Reserve each in-flight call in the ordinary ledger before releasing
         # admission; the slow tool execution remains genuinely concurrent.
         with self._admission_lock:
-            from app.application.agent_orchestrator.budget import budget_exceeded_payload
+            from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
             self.usage.refresh_run_cost_metadata(run)
             denial = budget_exceeded_payload(
@@ -294,8 +319,6 @@ class StepExecution:
         requires_reconciliation = execution_result_requires_reconciliation(
             step.output
         ) and not verified_plan_admission(step, step.output, ctx)
-        if step.output.get("retryable") is False:
-            run.metadata["non_retryable"] = True
         if requires_reconciliation or (
             step.output.get("retryable") is False
             and (step.output.get("success") is not True or step.tool_id == "catalog_products_v1")
@@ -329,7 +352,9 @@ class StepExecution:
             if success or pending
             else redact_log_text(str(step.output.get("error_type") or error_code))[:128]
         )
-        if success:
+        if execution_result_outcome_unknown(step.output, include_execution=True):
+            execution_status = "unknown"
+        elif success:
             execution_status = "succeeded"
         elif pending:
             execution_status = "accepted"
@@ -372,16 +397,23 @@ class StepExecution:
         # independent report gates graph progress and the final run status.
         bind_execution_receipt(tool_call)
         project_verification(run)
+        # Persist collection intent with the original receipt. A crash or a
+        # failed observer resumes collection, never the committed tool call.
+        run.metadata["observation_recovery_pending"] = True
+        tool_call.metadata["observation_pending"] = True
         self.repository.save(run)
         verify_step_result(run=run, step=step, call=tool_call, context=ctx)
         restore_verified_artifacts(run, step, tool_call, self.attach_artifacts)
         self._record_verification(run, step, tool_call)
+        # Optional observation must not strand an already checked receipt if its
+        # process exits. Persist the existing verdict before entering that boundary.
+        self.repository.save(run)
+        observation = self._observe_receipt(run, step, tool_call)
         self.repository.save(run)
         if step_verification_blocked(run, step):
             return
         projected = verified_step_output(run, step)
         success = projected.get("success") is True
-        observation = self.observe(run, step, tool_call=tool_call, success=success)
         event_data = self._trace(run, step, ctx, tool_call, spec, execution_status)
         event_data["observation_id"] = observation.get("observation_id")
         if success:
@@ -410,6 +442,41 @@ class StepExecution:
             {**event_data, "error": step.error, "reason": step.error},
         )
         self.repository.save(run)
+
+    def _observe_receipt(self, run: AgentRun, step: AgentStep, call: ToolCall) -> dict[str, Any]:
+        """Observe a settled receipt without converting telemetry failure into a retry."""
+        run.metadata["observation_recovery_pending"] = True
+        call.metadata["observation_pending"] = True
+        # The observer may exit the process. Commit the independent verdict and
+        # pending collection together before entering that optional boundary.
+        self.repository.save(run)
+        try:
+            observation = self.observe(
+                run,
+                step,
+                tool_call=call,
+                success=verified_step_output(run, step).get("success") is True,
+            )
+            if not isinstance(observation, dict) or not observation.get("observation_id"):
+                raise ValueError("observation_receipt_missing")
+        except BOUNDARY_ERRORS as exc:
+            # Plugin observers are an isolation boundary; details may contain
+            # customer output or credentials. The original receipt is durable.
+            logger.warning("tool observation deferred: %s", type(exc).__name__)
+            run.add_event(
+                "observation.deferred",
+                "原工具回执已保留，等待只读补采观察",
+                {
+                    "step_id": step.step_id,
+                    "call_id": call.call_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return {}
+        call.metadata.pop("observation_pending", None)
+        if not any(item.metadata.get("observation_pending") for item in run.tool_calls):
+            run.metadata.pop("observation_recovery_pending", None)
+        return observation
 
     def _execute_call(
         self,
@@ -530,6 +597,9 @@ class StepExecution:
                 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
                 try:
+                    from app.application.agent_orchestrator.business_write_guard import (
+                        subtask_write_scope,
+                    )
                     from app.application.agent_orchestrator.tool_executor import (
                         execute_with_tool_deadline,
                     )
@@ -537,41 +607,38 @@ class StepExecution:
                         tool_timeout_seconds,
                     )
 
-                    output = execute_with_tool_deadline(
-                        self.executor,
-                        step,
-                        runtime_context=ctx,
-                        timeout_seconds=tool_timeout_seconds(
-                            step.tool_id,
-                            step.action,
-                            dict(step.params or {}),
-                            float(getattr(spec, "timeout_seconds", 0) or 0),
-                        ),
-                    )
+                    with subtask_write_scope(self.repository, run, step=step):
+                        output = execute_with_tool_deadline(
+                            self.executor,
+                            step,
+                            runtime_context=ctx,
+                            timeout_seconds=tool_timeout_seconds(
+                                step.tool_id,
+                                step.action,
+                                dict(step.params or {}),
+                                float(getattr(spec, "timeout_seconds", 0) or 0),
+                            ),
+                        )
                 except (EltCheckpointWorkerExited, WorkerLeaseLost):
                     raise
                 except BOUNDARY_ERRORS as exc:
                     record_tool_exception(span, exc)
                     logger.error("agent tool execution failed: %s", type(exc).__name__)
+                    read_only = getattr(spec, "is_read_only_call", None)
                     output = {
                         "success": False,
                         "error_code": "tool_exception",
                         "error_type": type(exc).__name__,
                         "message": "工具执行失败",
+                        **failure_details(
+                            exc,
+                            read_only=bool(callable(read_only) and read_only(step.params or {})),
+                        ),
                     }
-            admitted = normalize_tool_execution_result(
+            step.output = normalize_tool_execution_result(
                 step,
                 _confirm_customer_create(step, dict(output or {}), runtime_context),
                 ctx,
-            )
-            # Verified child admission is already a completed host receipt.
-            # Generic unfinished-result normalization must not rewrite it.
-            step.output = (
-                admitted
-                if verified_plan_admission(step, admitted, ctx)
-                else {**admitted, "success": False, "retryable": False}
-                if pending_execution_receipt(admitted)
-                else normalize_execution_result(admitted)
             )
             if step.output.get("success") is not True:
                 step.output["success"] = False
@@ -584,6 +651,21 @@ class StepExecution:
         if step_verification_blocked(run, step):
             run.status = "blocked"
             run.error = "执行已返回，独立结果核验尚未通过；请核验原结果，勿重复执行业务"
+            recovery = run.metadata.get("recovery") or {}
+            if pending_execution_receipt(call.output) and recovery.get("state") in {
+                None,
+                "result_pending",
+            }:
+                # A known child admission is an observable original receipt.
+                # Record its pending cause before returning to the graph so a
+                # later bound readback can settle it without clearing unknown effects.
+                run.metadata["non_retryable"] = True
+                run.metadata["recovery"] = {
+                    **recovery,
+                    "state": "result_pending",
+                    "error_code": str(report.get("code") or "result_verification_required"),
+                    "step_ids": sorted({*(recovery.get("step_ids") or []), step.step_id}),
+                }
         run.add_event(
             "verification." + str(report.get("status") or "inconclusive"),
             "独立结果核验" if report.get("status") != "not_required" else "只读输出契约检查",

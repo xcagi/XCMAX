@@ -90,6 +90,25 @@ def test_same_turn_replays_receipt_and_rejects_changed_message(memory_dir: Path)
     assert turn_status(conversation_key(context), "same") == "completed"
 
 
+@pytest.mark.parametrize("status", ["succeeded", "timed_out"])
+def test_late_chat_settlement_cannot_replace_a_canonical_terminal_receipt(memory_dir, status):
+    context = _context("terminal-receipt", "original")
+    text = "查询产品"
+    assert prepare_chat_turn(text, context) is None
+    payload = {"success": status == "succeeded", "run_id": "run-original", "response": "原终态回执"}
+    settle_chat_turn(text, context, payload, status)
+    original = memory.stored_turn_receipt(context, "original")
+    settle_chat_turn(
+        text,
+        context,
+        {"success": True, "run_id": "run-original", "response": "迟到成功"},
+        "completed",
+    )
+    assert memory.stored_turn_receipt(context, "original") == original
+    assert turn_status(conversation_key(context), "original") == status
+    assert prepare_chat_turn(text, context)["response"] == "原终态回执"
+
+
 def test_plan_mode_persists_across_new_turns_without_replaying_execution(memory_dir: Path) -> None:
     from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY
 

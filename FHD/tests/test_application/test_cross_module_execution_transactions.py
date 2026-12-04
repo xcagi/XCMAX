@@ -1,9 +1,4 @@
-"""Real SQLite and PostgreSQL transactions for claimed cross-module execution.
-
-PostgreSQL runs only when XCAGI_TEST_AGENT_POSTGRES_URL is set. CI's Agent
-PostgreSQL transactions job sets that URL. A missing URL skips the PostgreSQL
-parameter; it does not replace these cases with an in-memory database.
-"""
+"""Real SQLite and PostgreSQL transactions for claimed cross-module execution."""
 
 from __future__ import annotations
 
@@ -84,14 +79,22 @@ def _execution_database(tmp_path, monkeypatch, dialect: str):
         env = _client(tmp_path, monkeypatch, engine=engine)
         yield env
     finally:
-        if env is not None:
-            env["engine"].dispose()
-        elif engine is not None:
-            engine.dispose()
-        if admin is not None:
-            with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+        try:
+            if env is not None:
+                client = env.get("client")
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+                env["engine"].dispose()
+            elif engine is not None:
+                engine.dispose()
+        finally:
+            if admin is not None:
+                try:
+                    with admin.begin() as db:
+                        db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                finally:
+                    admin.dispose()
 
 
 def _queue_for_execution(env, created: dict):
@@ -659,6 +662,10 @@ def test_drive_parks_when_dispatcher_already_owns_the_queue(tmp_path, monkeypatc
             run_repository=env["runs"],
             poll_seconds=30,
             max_workers=1,
+        )
+        monkeypatch.setattr(
+            "app.application.neuro_learning.maybe_trigger_online_learner",
+            lambda *a, **kw: {"status": "skipped"},
         )
         set_agent_task_dispatcher_for_tests(dispatcher)
         dispatcher.start()

@@ -23,7 +23,8 @@ from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.domain.workbook_write_contract import WORKBOOK_READER, WORKBOOK_WRITER
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import complete_original_goal, goal, review
+from tests.fixtures.xiaox_goal_review import complete_original_goal
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime
 
 
@@ -87,21 +88,13 @@ def _complete_workbook_goal(state, monkeypatch, *, written_id, read_id):
             )
             citations.append({"source_block_id": identity, "response_block_id": response_id})
         assert citations
-        read_goal = goal(
-            "然后读回工作簿",
-            goal_id="readback",
-            kind="read",
-            evidence_ids=[read_id],
-        )
-        read_goal.update(file_basis="complete", file_citations=citations)
-        return review(
-            goal(
-                "按原模板写入两格并保存公式",
-                kind="write",
-                evidence_ids=[written_id],
-            ),
-            read_goal,
-        )
+        report = fixture_goal_review(prompt, kind="write")
+        report["feedback_disposition"] = "none"
+        for item in report["goals"]:
+            item["evidence_ids"] = [read_id] if item["kind"] == "read" else [written_id]
+            if item["kind"] == "read":
+                item.update(file_basis="complete", file_citations=citations)
+        return report
 
     final = complete_original_goal(
         state, monkeypatch, output=source["text"], reviewer=review_original

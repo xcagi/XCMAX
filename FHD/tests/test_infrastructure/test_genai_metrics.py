@@ -34,6 +34,7 @@ def test_metrics_can_be_disabled(monkeypatch) -> None:
     metrics.observe_tool_call(tool="products", status="success", duration_ms=8)
     metrics.observe_model_call(source="xiaox", status="success", phases_ms={"total": 10})
     metrics.observe_diagnostic_scan(outcome="ok")
+    metrics.observe_recovery_scan(kind="verification", outcome="ok", duration_ms=10)
     metrics.observe_diagnostic_fault(layer="runtime", kind="progress_stalled")
     metrics.set_diagnostic_findings({("runtime", "progress_stalled"): 1}, observed_at=10)
 
@@ -133,3 +134,23 @@ def test_diagnostic_metrics_preserve_last_complete_scan_until_replaced():
     current = metrics.snapshot()
     assert current["xcagi_agent_diagnostic_findings{kind=progress_stalled,layer=runtime}"] == 0
     assert current["xcagi_agent_diagnostic_last_complete_scan_timestamp_seconds"] == 101
+
+
+def test_recovery_scan_metrics_do_not_claim_business_success_or_leak_identity():
+    before = metrics.snapshot()
+    metrics.observe_recovery_scan(kind="verification", outcome="ok", duration_ms=25)
+    metrics.observe_recovery_scan(
+        kind="private-run-id", outcome="secret-reason", duration_ms=float("nan")
+    )
+    after = metrics.snapshot()
+    assert (
+        _delta(before, after, "xcagi_agent_recovery_scans_total{kind=verification,outcome=ok}") == 1
+    )
+    assert (
+        _delta(before, after, "xcagi_agent_recovery_scan_duration_ms_sum{kind=verification}") == 25
+    )
+    assert (
+        _delta(before, after, "xcagi_agent_recovery_scans_total{kind=unknown,outcome=error}") == 1
+    )
+    assert "private-run-id" not in str(after) and "secret-reason" not in str(after)
+    assert _delta(before, after, "xcagi_agent_recovery_scan_duration_ms_count{kind=unknown}") == 0

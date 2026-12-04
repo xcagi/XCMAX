@@ -3,34 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import math
-import time
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 from openai import APIConnectionError
 from tenacity import RetryCallState, Retrying, wait_exponential, wait_random
 
+from app.domain.task_lifecycle.failure_protocol import recovery_decision
 from app.infrastructure.chat_stream_lifetime import StreamStopped
+from app.utils.resilience.retry import retry_after_seconds as retry_after_seconds
 
 _SAFE_TRANSPORT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _BACKOFF = wait_exponential(multiplier=0.25, max=5.0) + wait_random(0.0, 0.25)
-
-
-def retry_after_seconds(value: str | None, *, now: float | None = None) -> float | None:
-    """Parse a provider's minimum delay without shortening it to our backoff cap."""
-    if not value:
-        return None
-    try:
-        delay = float(value)
-    except ValueError:
-        try:
-            delay = parsedate_to_datetime(value).timestamp() - (time.time() if now is None else now)
-        except (TypeError, ValueError, OverflowError, OSError):
-            return None
-        delay = max(0.0, delay)
-    return delay if math.isfinite(delay) and delay >= 0 else None
+MODEL_SCHEMA_REJECTED = "CODEX_RESPONSE_SCHEMA_REJECTED"
+MODEL_QUOTA_EXHAUSTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+MODEL_CONTEXT_LIMIT = "CODEX_UPSTREAM_CONTEXT_LIMIT"
+MODEL_UPSTREAM_RATE_LIMITED = "CODEX_UPSTREAM_RATE_LIMITED_UNSETTLED"
 
 
 def retry_delay(attempt: int, retry_after: str | None = None, *, now: float | None = None) -> float:
@@ -113,17 +101,17 @@ def model_failure_details(
         kind, reason = "cancelled", "Task or response consumer cancelled the model call"
     elif safe:
         kind, reason = "transport_unavailable", "Connection failed before model request dispatch"
+    elif status == 409 and _upstream_settlement_unresolved(error):
+        kind, reason = (
+            "usage_unsettled",
+            "Upstream is still settling the original request; replay is forbidden",
+        )
     elif status == 429:
         kind, reason = "rate_limited", "Provider rejected the model call with HTTP 429"
     elif status in {401, 402, 403}:
         kind, reason = "model_admission_denied", f"Provider rejected admission with HTTP {status}"
     elif type(status) is int and status >= 500:
         kind, reason = "provider_unavailable", f"Provider returned HTTP {status}"
-    elif status == 409 and _upstream_settlement_unresolved(error):
-        kind, reason = (
-            "usage_unsettled",
-            "Upstream is still settling the original request; replay is forbidden",
-        )
     elif isinstance(error, (httpx.TransportError, TimeoutError, OSError)) or (
         type(error).__module__.split(".")[0] in {"httpx2", "openai"}
         and type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ReadTimeout"}
@@ -147,4 +135,5 @@ def model_failure_details(
         details["stream_phase"] = stream_phase
     if stream_frame is not None:
         details["stream_frame"] = stream_frame
+    details["recovery_action"] = recovery_decision({"success": False, **details})["recovery_action"]
     return details

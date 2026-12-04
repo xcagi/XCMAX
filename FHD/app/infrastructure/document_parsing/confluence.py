@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.infrastructure.document_parsing.errors import DocumentSourceError
+from app.infrastructure.document_parsing.request_budget import request_timeout
 from app.infrastructure.document_parsing.web_fetch import extract_html_text
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
@@ -68,7 +69,7 @@ def fetch_page(page_id: str, *, getter=None) -> FetchedConfluencePage:
 
         requester = requests.get
     try:
-        response = requester(url, timeout=TIMEOUT_S, headers=headers, auth=auth)
+        response = requester(url, timeout=request_timeout(TIMEOUT_S), headers=headers, auth=auth)
     except BOUNDARY_ERRORS as exc:
         _LOGGER.exception("Confluence request failed")
         raise DocumentSourceError("Confluence 请求失败") from exc

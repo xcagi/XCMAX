@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -84,6 +85,7 @@ def runtime(dynamic_chat_runtime, monkeypatch, tmp_path):
 
 
 def _script_reply(runtime, message, reply):
+    runtime.compiled.inventory_kind = "reply"
     runtime.compiled.actions = []
     runtime.compiled.reply = reply
     runtime.compiled.review = lambda prompt: fixture_goal_review(
@@ -212,12 +214,13 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
     context = body.context
     turn = context["turn_id"]
     owner = str(runtime.actor.user_id)
+    request_key = canonical_digest({"turn_id": turn, "owner": owner})
     run = AgentRun(user_id=owner, message=body.message, run_id="queued-run")
     receipt = {"state": "queued", "turn_id": turn}
     run.metadata.update(
         runtime_context=context,
         runtime_type="xiaox",
-        runtime_requests={canonical_digest({"turn_id": turn, "owner": owner}): receipt},
+        runtime_requests={request_key: receipt},
     )
     run.final_output["xiaox_result"] = {"ok": True, "output": "其他轮次的结果"}
     repository = runtime.compiled.repository
@@ -240,8 +243,14 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
     if settled_by != "ack":
         evidence = _prepare_history(store, context, "boundary-session", runtime.actor.user_id)
         assert evidence["_chat_history_ids"] == ack["message_ids"][:1]
-        receipt.update(finished)
-        repository.save(run)
+        previous = repository.get(run.run_id)
+        run = copy.deepcopy(previous)
+        run.metadata["runtime_requests"][request_key].update(finished)
+        assert repository.save_if_unchanged(run, previous)
+        assert repository.get(run.run_id).metadata["runtime_requests"][request_key] == {
+            "turn_id": turn,
+            **finished,
+        }
     if settled_by == "withdrawn":
         assert (
             store.delete_messages_from(
@@ -274,7 +283,8 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
     assert _rows(runtime) == [("user", body.message), ("assistant", "本轮结果")]
 
 
-def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
+@pytest.mark.parametrize("settlement", ["retry", "historical"])
+def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch, settlement):
     from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_runtime.chat import runtime_chat_payload
     from app.application.ai_chat.conversation_history import (
@@ -304,21 +314,44 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
         {"run_id": run.run_id, "execution_state": "queued", "output": "已排队"}
     )
     ack = persist_chat_turn(owner, body.message, context, queued)
-    original.update(
-        state="returned",
-        result={
-            "run_id": run.run_id,
-            "execution_state": "blocked",
-            "ok": False,
-            "reconciliation_required": True,
-            "output": "需核对",
-        },
-    )
+    previous = repository.get(run.run_id)
+    run = copy.deepcopy(previous)
+    blocked_result = {
+        "run_id": run.run_id,
+        "execution_state": "blocked",
+        "ok": False,
+        "reconciliation_required": True,
+        "output": "需核对",
+    }
+    run.metadata["runtime_requests"][original_key].update(state="returned", result=blocked_result)
     run.status = "blocked"
-    repository.save(run)
+    assert repository.save_if_unchanged(run, previous)
+    persisted = repository.get(run.run_id)
+    assert persisted.status == "blocked"
+    assert persisted.metadata["runtime_requests"][original_key] == {
+        "state": "returned",
+        "turn_id": turn,
+        "result": blocked_result,
+    }
     assert reconcile_queued_chat_reply(context, turn, run.run_id)
     blocked = repository.get(run.run_id).to_dict()
+    denied = copy.deepcopy(persisted)
+    denied.status = "completed"
+    with pytest.raises(ValueError, match="blocked → completed"):
+        repository.save(denied)
+    assert repository.get(run.run_id).to_dict() == blocked
 
+    # A retry without an unresolved tool effect still enters the existing queue
+    # and running checkpoints; a blocked snapshot cannot declare completion.
+    if settlement == "retry":
+        for status in ("queued", "running"):
+            previous = repository.get(run.run_id)
+            resumed = copy.deepcopy(previous)
+            resumed.status = status
+            assert repository.save_if_unchanged(resumed, previous)
+
+    previous = repository.get(run.run_id)
+    run = copy.deepcopy(previous)
     latest = {
         "run_id": run.run_id,
         "execution_state": "completed",
@@ -339,17 +372,30 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
     }
     run.final_output["xiaox_result"] = latest
     run.status = "completed"
-    with pytest.raises(ValueError, match="blocked → completed"):
-        repository.save(run)
-    assert repository.get(run.run_id).to_dict() == blocked
-    # Restore a historical committed reply snapshot for transcript-only repair.
-    # The ordinary writer still rejects an unverified blocked-to-success jump.
-    run.touch()
-    with repository.transaction() as db:
-        record = db.get(AgentRunRecord, run.run_id)
-        record.status, record.updated_at = run.status, run.updated_at
-        record.payload_json = json.dumps(run.to_dict(), ensure_ascii=False)
-    committed = repository.get(run.run_id).to_dict()
+    if settlement == "historical":
+        # This is a pre-existing committed reply for transcript-only repair;
+        # the ordinary writer above must reject the same state shortcut.
+        from app.application.agent_orchestrator.business_harness import (
+            ensure_terminal_business_result,
+        )
+
+        ensure_terminal_business_result(run)
+        run.touch()
+        with repository.transaction() as db:
+            record = db.get(AgentRunRecord, run.run_id)
+            record.status, record.updated_at = run.status, run.updated_at
+            record.payload_json = json.dumps(run.to_dict(), ensure_ascii=False)
+    else:
+        assert repository.save_if_unchanged(run, previous)
+    persisted = repository.get(run.run_id)
+    assert persisted.status == "completed"
+    assert persisted.metadata["runtime_requests"][retry_key] == {
+        "state": "returned",
+        "turn_id": "retry-turn",
+        "result": latest,
+    }
+    assert persisted.final_output["xiaox_result"] == latest
+    committed = persisted.to_dict()
     with tenant_scope(runtime.actor.tenant_id):
         history = store.get_history(
             session_id="boundary-session", user_id=runtime.actor.user_id, turn_id=turn
@@ -359,8 +405,19 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
     assert history["turn_receipt"]["status"] == "completed"
     assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
     assert [row["id"] for row in history["messages"]] == ack["message_ids"]
+    delivered = repository.get(run.run_id).to_dict()
+    delivery = delivered["metadata"]["delivery_receipts"][original_key]
+    assert delivery["state"] == "delivered"
+    assert delivery["message_ids"] == ack["message_ids"][1:]
+    expected = copy.deepcopy(committed)
+    expected["metadata"]["delivery_receipts"][original_key]["result_digest"] = canonical_digest(
+        latest
+    )
+    assert delivered["updated_at"] >= committed["updated_at"]
+    expected["updated_at"] = delivered["updated_at"]
+    assert delivered == expected
     assert not reconcile_queued_chat_reply(context, turn, run.run_id)
-    assert repository.get(run.run_id).to_dict() == committed
+    assert repository.get(run.run_id).to_dict() == delivered
     assert len(repository.list_recent(user_id=owner)) == 1
     assert runtime.compiled.transports == runtime.compiled.model_requests == []
 
@@ -505,7 +562,7 @@ async def test_attachment_context_keeps_full_evidence_and_original_turn_identity
     assert payload["execution_state"] == "queued" and not observed
     parent = await asyncio.to_thread(runtime.compiled.drain, payload["run_id"])
     assert parent.status == "completed", parent.error
-    assert len(observed) == 1 and collect.await_args.kwargs["user_id"] == "1"
+    assert len(observed) == 1 and collect.await_args.kwargs["store"].scope.owner_user_id == "1"
     assert len(runtime.compiled.model_requests) == 1
     assert all(
         "FINAL-EVIDENCE-MARKER" in json.dumps(prompt) for prompt in runtime.compiled.model_requests
@@ -521,6 +578,110 @@ async def test_attachment_context_keeps_full_evidence_and_original_turn_identity
     replay = memory.prepare_chat_turn(original.message, context)
     assert replay["data"]["replay"] and replay["response"] == "attachment reply"
     assert len(runtime.compiled.transports) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_owned_attachment_preview_and_upload_reach_only_the_original_runtime(
+    runtime, monkeypatch, tmp_path, streaming
+):
+    from io import BytesIO
+
+    from app.application.attachment_artifacts.models import ArtifactRecord, ArtifactScope, SheetInfo
+    from app.application.attachment_artifacts.store import ArtifactStore
+    from app.application.elt.service_uploads import UploadServiceMixin
+    from app.db.session import get_db
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    owner = runtime.actor
+    artifact_id, foreign_id = "a" * 40, "f" * 40
+    for account, identity, name in (
+        (owner.user_id, artifact_id, "legacy-owned.csv"),
+        (999, foreign_id, "foreign-secret.csv"),
+    ):
+        ArtifactStore(scope=ArtifactScope(str(account), str(owner.tenant_id))).save(
+            ArtifactRecord(
+                id=identity,
+                name=name,
+                suffix=".csv",
+                size=40,
+                sha1=identity,
+                created_at="2026-11-15T10:00:00",
+                sheets=[
+                    SheetInfo(
+                        name="rows",
+                        columns=["name", "price"],
+                        row_count=2,
+                        rows_preview=[["owned-preview", "120"]],
+                        truncated=True,
+                    )
+                ],
+            )
+        )
+    with tenant_scope(owner.tenant_id), get_db() as db:
+        upload = UploadServiceMixin().save_upload(
+            db,
+            owner_user_id=owner.user_id,
+            file_name="canonical.csv",
+            content_type="text/csv",
+            stream=BytesIO(b"name,price\ncanonical-file,240\n"),
+        )
+    before_kernel = AsyncMock(side_effect=AssertionError("entrypoint must not run a model"))
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", before_kernel
+    )
+    body = _body()
+    body.context.update(
+        artifact_ids=[artifact_id, foreign_id], attachment_upload_ids=[upload["upload_id"]]
+    )
+    _script_reply(runtime, body.message, "attachment reply")
+    observed = []
+
+    def review(prompt):
+        assessment = fixture_goal_review(prompt, kind="reply", source=body.message)
+        source_id = next(
+            key
+            for key, value in prompt["file_evidence"][upload["upload_id"]]["blocks"].items()
+            if "canonical-file,240" in value
+        )
+        response_id = next(
+            key for key, value in prompt["response_blocks"].items() if value == "attachment reply"
+        )
+        assessment["goals"][0].update(
+            file_basis="passages",
+            file_citations=[{"source_block_id": source_id, "response_block_id": response_id}],
+        )
+        assessment["feedback_disposition"] = "none"
+        return assessment
+
+    runtime.compiled.review = review
+
+    def inspect(binding):
+        context = binding.context
+        assert context["attachment_upload_ids"] == [upload["upload_id"]]
+        assert context["file_context"]["attachment_manifest"] == [
+            {"id": artifact_id, "name": "legacy-owned.csv", "suffix": ".csv"}
+        ]
+        preview = context["file_context"]["attachment_evidence"]
+        assert "owned-preview" in preview and "不代表已读取完整文件" in preview
+        assert "foreign-secret" not in preview
+        attachments = binding.run.metadata["runtime_goal_contract"]["request"]["attachments"]
+        assert (
+            len(attachments) == 1 and attachments[0]["metadata"]["upload_id"] == upload["upload_id"]
+        )
+        assert "canonical-file" in json.dumps(attachments)
+        observed.append(binding.run.run_id)
+
+    runtime.compiled.on_turn = inspect
+    payload = await _dispatch(runtime, body, streaming)
+    assert payload["execution_state"] == "queued" and not observed
+    before_kernel.assert_not_called()
+    parent = await asyncio.to_thread(runtime.compiled.drain, payload["run_id"])
+    assert parent.status == "completed", parent.error
+    assert observed == [parent.run_id]
+    assert len(runtime.compiled.model_requests) == len(runtime.compiled.transports) == 1
+    before_kernel.assert_not_called()
 
 
 @pytest.mark.asyncio

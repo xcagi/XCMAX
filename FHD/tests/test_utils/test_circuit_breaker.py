@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import importlib
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -53,7 +56,7 @@ class TestCircuitBreaker:
 
     def test_half_open_recovery(self, monkeypatch):
         clock = [1000.0]
-        monkeypatch.setattr(time, "time", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         cb = CircuitBreaker("t4", failure_threshold=1, recovery_timeout=0.01, half_open_max_calls=1)
         with pytest.raises(ValueError):
             cb.call(lambda: (_ for _ in ()).throw(ValueError("x")))
@@ -64,7 +67,7 @@ class TestCircuitBreaker:
 
     def test_half_open_failure_reopens(self, monkeypatch):
         clock = [1000.0]
-        monkeypatch.setattr(time, "time", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         cb = CircuitBreaker("t5", failure_threshold=1, recovery_timeout=0.01)
         with pytest.raises(ValueError):
             cb.call(lambda: (_ for _ in ()).throw(ValueError("x")))
@@ -94,3 +97,80 @@ class TestCircuitBreaker:
         with pytest.raises(RuntimeError):
             cb.call(lambda: (_ for _ in ()).throw(RuntimeError("x")))
         assert cb.state == CircuitState.CLOSED
+
+
+def test_half_open_admits_only_bounded_health_probes(monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    cb = CircuitBreaker("bounded", failure_threshold=1, recovery_timeout=1, half_open_max_calls=1)
+    with pytest.raises(OSError):
+        cb.call(lambda: (_ for _ in ()).throw(OSError("offline")))
+    clock[0] += 2
+    entered, release = Event(), Event()
+
+    def probe():
+        entered.set()
+        assert release.wait(5)
+        return "healthy"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cb.call, probe)
+        try:
+            assert entered.wait(5)
+            rejected = Mock()
+            with pytest.raises(CircuitBreakerOpen):
+                cb.call(rejected)
+            rejected.assert_not_called()
+        finally:
+            release.set()
+        assert future.result(timeout=5) == "healthy"
+    assert cb.state == CircuitState.CLOSED
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_pre_fault_completion_cannot_complete_or_reset_new_probe(monkeypatch, late_failure):
+    clock = [10.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    cb = CircuitBreaker("generation", failure_threshold=1, recovery_timeout=1)
+    entered, release = Event(), Event()
+
+    def old_call():
+        entered.set()
+        assert release.wait(5)
+        if late_failure:
+            raise OSError("late old failure")
+        return "late old success"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cb.call, old_call)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(OSError):
+                cb.call(lambda: (_ for _ in ()).throw(OSError("current failure")))
+            clock[0] += 2
+            assert cb.state == CircuitState.HALF_OPEN
+        finally:
+            release.set()
+        if late_failure:
+            with pytest.raises(OSError):
+                future.result(timeout=5)
+        else:
+            assert future.result(timeout=5) == "late old success"
+    assert cb.state == CircuitState.HALF_OPEN
+    assert cb.call(lambda: "current health") == "current health"
+    assert cb.state == CircuitState.CLOSED
+
+
+def test_failure_metrics_count_each_failure_once_without_advancing_probe(monkeypatch):
+    from app.utils import metrics
+
+    state, failures = Mock(), Mock()
+    monkeypatch.setattr(metrics, "circuit_breaker_state", state)
+    monkeypatch.setattr(metrics, "circuit_breaker_failures_total", failures)
+    cb = CircuitBreaker("metrics", failure_threshold=2, recovery_timeout=0)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            cb.call(lambda: (_ for _ in ()).throw(OSError("offline")))
+    assert cb.get_stats()["state"] == "open"
+    assert sum(call.args[0] for call in failures.labels.return_value.inc.call_args_list) == 2
+    assert state.labels.return_value.set.call_args.args == (2,)

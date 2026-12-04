@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from typing import Any
 
 from app.application.group_chat.constants import (
@@ -233,6 +234,8 @@ class ExecutionResultPolicy:
             "summary",
             "task_id",
             "run_id",
+            "agent_run_id",
+            "agent_task_id",
             "error",
             "dispatch_request_id",
             "dispatcher",
@@ -246,4 +249,6 @@ class ExecutionResultPolicy:
                     compact[key] = value
                 else:
                     compact[key] = ExecutionResultPolicy.stringify_summary(value)
+        if isinstance(result.get("approval"), dict):
+            compact["approval"] = deepcopy(result["approval"])
         return compact

@@ -42,6 +42,7 @@ from app.application.ai_group_chat_service import (
 )
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
+from tests.test_application.test_ai_group_chat_components import install_presentation_dispatch
 
 
 def _setup_shared_0(tmp_path):
@@ -91,9 +92,7 @@ def _assert_shared_delete_message_wrong_user_0(
         svc.delete_message(user_id=1, group_id="g1", message_id="msg1")
 
 
-# ---------------------------------------------------------------------------
 # helpers（与第一批保持一致）
-# ---------------------------------------------------------------------------
 
 
 def make_completion(seen: list[dict] | None = None, content: str = "收到"):
@@ -114,7 +113,7 @@ def make_service(
     completion_fn=None,
     department_loader=None,
 ) -> AiGroupChatService:
-    return AiGroupChatService(
+    service = AiGroupChatService(
         storage_root=tmp_path,
         completion_fn=completion_fn or make_completion(seen),
         employee_executor_fn=executor,
@@ -123,6 +122,7 @@ def make_service(
         employee_loader=(employees if callable(employees) else (lambda: employees or [])),
         mode=mode,
     )
+    return install_presentation_dispatch(service) if executor is not None else service
 
 
 def _make_super_members() -> list[dict]:
@@ -144,9 +144,7 @@ def _make_super_members() -> list[dict]:
     ]
 
 
-# ---------------------------------------------------------------------------
 # _dispatch_difficulty
-# ---------------------------------------------------------------------------
 
 
 class TestDispatchDifficultyEdge:
@@ -216,9 +214,7 @@ class TestDispatchDifficultyEdge:
         assert AiGroupChatService._dispatch_difficulty("全链路小问题") == "large"
 
 
-# ---------------------------------------------------------------------------
 # _preferred_single_dispatch_target
-# ---------------------------------------------------------------------------
 
 
 class TestPreferredSingleDispatchTargetEdge:
@@ -318,9 +314,7 @@ class TestPreferredSingleDispatchTargetEdge:
         assert result["employee_id"] == "codex-super-employee"
 
 
-# ---------------------------------------------------------------------------
 # _build_dispatch_assignments
-# ---------------------------------------------------------------------------
 
 
 class TestBuildDispatchAssignmentsEdge:
@@ -381,9 +375,7 @@ class TestBuildDispatchAssignmentsEdge:
             assert r["assignment_focus"] == "主负责人"
 
 
-# ---------------------------------------------------------------------------
 # _super_employee_focus
-# ---------------------------------------------------------------------------
 
 
 class TestSuperEmployeeFocusEdge:
@@ -422,9 +414,7 @@ class TestSuperEmployeeFocusEdge:
         assert "职责" in result
 
 
-# ---------------------------------------------------------------------------
 # _format_assigned_task
-# ---------------------------------------------------------------------------
 
 
 class TestFormatAssignedTaskEdge:

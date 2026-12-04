@@ -2,9 +2,9 @@ import { computed, watch, type Ref } from 'vue'
 import agentRunsApi from '@/api/agentRuns'
 import { APPROVAL_GRANT_REJECTED_MESSAGE, approveRunWithFreshGrant } from '@/api/agentRunApproval'
 import { showAppToast } from './useAppToast'
-import type { AgentTaskSummary } from '@/api/agentRuns'
+import type { AgentStateDimensions, AgentTaskSummary } from '@/api/agentRuns'
 import type { TaskItem } from './useChatPersistence'
-import { taskNeedsApproval, taskProgressPercent, taskStatusLabel, taskUnreadCount } from '@/utils/taskWorkspacePresentation'
+import { taskNeedsApproval, taskProgressPercent, taskStateDimensions, taskStatusLabel, taskUnreadCount } from '@/utils/taskWorkspacePresentation'
 
 export interface RoutedTaskWorkspaceProps {
   workspaceTaskId?: string
@@ -62,6 +62,7 @@ export function useRoutedTaskWorkspace(options: RoutedTaskWorkspaceOptions) {
       ...(summary?.progress?.basis === 'files' ? { detail: summary.progress.detail } : {}),
       unreadCount: taskUnreadCount(summary),
       approvalRequired: taskNeedsApproval(summary),
+      stateDimensions: taskStateDimensions(summary || payload.stateDimensions as AgentStateDimensions | undefined),
       attempt: Number(summary?.attempt || payload.attempt || 1),
       runCount: Number(summary?.run_count || payload.runCount || 1),
       capabilities: (summary?.capabilities || payload.capabilities || {}) as Record<string, boolean>,
@@ -110,12 +111,12 @@ export function useTaskApprovalFeedback(options: {
   }
   return {
     approveTaskWithFeedback: (taskId: string) => withFeedback(() => options.approveTask(taskId)),
-    approveRunFromChat: (runId: string) => {
+    approveRunFromChat: (runId: string, expectedStepId?: string) => {
       const session = options.currentSessionId.value
       const isCurrent = () => session === options.currentSessionId.value
       return withFeedback(async () => {
         try {
-          await approveRunWithFreshGrant(runId, { runtimeContext: { source: 'chat_run_trace_approval' }, isCurrent })
+          await approveRunWithFreshGrant(runId, { runtimeContext: { source: 'chat_run_trace_approval' }, expectedStepId, isCurrent })
         } finally {
           if (isCurrent()) await options.syncSessionMessages()
         }

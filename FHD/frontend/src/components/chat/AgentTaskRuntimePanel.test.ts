@@ -7,7 +7,7 @@ import { downloadBlob } from '@/utils'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
 import { invalidateEnterpriseSessionCache } from '@/utils/authSessionCache'
 import { writeActiveExtensionModIdToStorage } from '@/utils/xcagiStorageKeys'
-import type { AgentRunResponse, AgentTaskSummary, AgentVerificationReport, AgentVerificationStatus } from '@/api/agentRuns'
+import type { AgentDeliveryReview, AgentRunResponse, AgentTaskSummary, AgentVerificationReport, AgentVerificationStatus } from '@/api/agentRuns'
 import { taskSummariesToTaskItems } from '@/utils/agentTaskWorkspaceModel'
 
 vi.mock('@/utils', () => ({ downloadBlob: vi.fn() }))
@@ -303,7 +303,7 @@ describe('AgentTaskRuntimePanel', () => {
     ['failed', '核验未通过'],
     ['inconclusive', '结果待核验，证据暂不可确认'],
     ['pending', '等待核验'],
-    ['not_required', '已完成输出契约检查，无需独立读回'],
+    ['not_required', '仅完成输出契约检查，不代表业务事实已核验'],
     ['not_verified', '尚无独立核验证据'],
   ] as const)('explains %s verification separately from execution and keeps checks in advanced details', (status, label) => {
     const wrapper = mountTask(verificationTask(status))
@@ -479,5 +479,168 @@ describe('AgentTaskRuntimePanel', () => {
       wrapper.unmount()
     }
     if (change === 'mod') writeActiveExtensionModIdToStorage(null)
+  })
+
+  const deliveryTask = () => ({ ...task, status: 'success' as const, payload: {
+    taskId: 'task-1', activeRunId: 'run-1', rawRunStatus: 'completed',
+  } })
+  const deliveryReview = (): AgentDeliveryReview => ({
+    manifest: { protocol: 'xcagi.delivery.v1', run_id: 'run-1', task_id: 'task-1',
+      scope: { user_id: 'owner', tenant_id: 'tenant', mod_id: 'mod' },
+      goal_digest: 'g', verification_report_digest: 'v', evidence_digest: 'e', response_digest: 'r',
+      result_digest: 'result-1', generation: 1, artifacts: [], manifest_sha256: 'a'.repeat(64),
+    }, acceptance: null,
+  })
+
+  it('requires explicit version review and a separate customer decision, without marking read as acceptance', async () => {
+    const read = vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: deliveryReview() })
+    const decide = vi.spyOn(agentRunsApi, 'decideTaskDelivery').mockImplementation(async (_task, body) => ({
+      success: true, data: { ...deliveryReview(), acceptance: { ...body, result_digest: 'result-1',
+        decided_by: 'owner', decided_at: '2026-11-30T00:00:00Z', repair_requested: false,
+      } },
+    }))
+    const markRead = vi.spyOn(agentRunsApi, 'markTaskRead')
+    const wrapper = mountTask(deliveryTask())
+    expect(read).not.toHaveBeenCalled()
+    expect(decide).not.toHaveBeenCalled()
+    await wrapper.get('.agent-delivery-review button').trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledExactlyOnceWith('task-1')
+    expect(decide).not.toHaveBeenCalled()
+    await wrapper.findAll('.agent-delivery-review button').find(button => button.text() === '签收此版本')!.trigger('click')
+    await flushPromises()
+    expect(decide).toHaveBeenCalledTimes(1)
+    expect(decide.mock.calls[0]).toEqual(['task-1', { decision: 'accept', request_id: expect.any(String), manifest_sha256: 'a'.repeat(64), notes: '' }])
+    expect(wrapper.get('.agent-delivery-review [role="status"]').text()).toBe('已签收当前成果。')
+    expect(markRead).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('requires rejection details and keeps uncertain acceptance blocked until authoritative refresh', async () => {
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: deliveryReview() })
+    const decide = vi.spyOn(agentRunsApi, 'decideTaskDelivery').mockRejectedValue(new Error('response lost'))
+    const wrapper = mountTask(deliveryTask())
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    const reject = wrapper.findAll('.agent-delivery-review button').find(button => button.text() === '拒收并反馈问题')!
+    expect(reject.attributes('disabled')).toBeDefined()
+    await wrapper.get('.agent-delivery-review textarea').setValue(' 缺少第二个工作表 ')
+    expect(reject.attributes('disabled')).toBeUndefined()
+    await reject.trigger('click'); await flushPromises()
+    expect(decide.mock.calls[0]?.[1].notes).toBe('缺少第二个工作表')
+    expect(wrapper.get('.agent-delivery-review [role="alert"]').text()).toContain('暂未确认')
+    expect(reject.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.agent-delivery-review [role="status"]').exists()).toBe(false)
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    expect(wrapper.findAll('.agent-delivery-review button').find(button => button.text() === '拒收并反馈问题')!.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each(['run', 'task', 'version', 'account', 'session', 'mod', 'unmount'])('discards a delivery review after %s changes', async change => {
+    let finish!: (value: { success: boolean; data: AgentDeliveryReview }) => void
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const source = deliveryTask()
+    const wrapper = mountTask(source)
+    await wrapper.get('.agent-delivery-review button').trigger('click')
+    if (change === 'run') await wrapper.setProps({ task: { ...source, payload: { ...source.payload, activeRunId: 'run-2' } } })
+    if (change === 'task') await wrapper.setProps({ task: { ...source, payload: { ...source.payload, taskId: 'task-2' } } })
+    if (change === 'version') await wrapper.setProps({ task: { ...source, updatedAt: 3 } })
+    if (change === 'account') productReadAccountEpoch.value++
+    if (change === 'session') invalidateEnterpriseSessionCache()
+    if (change === 'mod') writeActiveExtensionModIdToStorage('another-delivery-mod')
+    if (change === 'unmount') wrapper.unmount()
+    finish({ success: true, data: deliveryReview() }); await flushPromises()
+    if (change !== 'unmount') {
+      expect(wrapper.find('.agent-delivery-review textarea').exists()).toBe(false)
+      wrapper.unmount()
+    }
+    if (change === 'mod') writeActiveExtensionModIdToStorage(null)
+  })
+
+  it('does not enable acceptance for another run or an unverified result', async () => {
+    const foreign = deliveryReview()
+    foreign.manifest.run_id = 'foreign-run'
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: foreign })
+    const decide = vi.spyOn(agentRunsApi, 'decideTaskDelivery')
+    const wrapper = mountTask(deliveryTask())
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    expect(wrapper.find('.agent-delivery-review textarea').exists()).toBe(false)
+    expect(wrapper.get('.agent-delivery-review [role="alert"]').text()).toContain('尚不可确认')
+    expect(decide).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['version', 'account', 'session', 'mod', 'unmount'])('retires a late acceptance after %s changes and sends a pending decision once', async change => {
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: deliveryReview() })
+    let finish!: (value: { success: boolean; data: AgentDeliveryReview }) => void
+    const decide = vi.spyOn(agentRunsApi, 'decideTaskDelivery').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const source = deliveryTask()
+    const wrapper = mountTask(source)
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    const accept = wrapper.findAll('.agent-delivery-review button').find(button => button.text() === '签收此版本')!
+    await accept.trigger('click'); await accept.trigger('click')
+    expect(decide).toHaveBeenCalledTimes(1)
+    expect(accept.attributes('disabled')).toBeDefined()
+    if (change === 'version') await wrapper.setProps({ task: { ...source, updatedAt: 4 } })
+    if (change === 'account') productReadAccountEpoch.value++
+    if (change === 'session') invalidateEnterpriseSessionCache()
+    if (change === 'mod') writeActiveExtensionModIdToStorage('another-decision-mod')
+    if (change === 'unmount') wrapper.unmount()
+    finish({ success: true, data: { ...deliveryReview(), acceptance: {
+      ...decide.mock.calls[0]![1], result_digest: 'result-1', decided_by: 'owner',
+      decided_at: '2026-11-30T00:00:00Z', repair_requested: false,
+    } } }); await flushPromises()
+    if (change !== 'unmount') {
+      expect(wrapper.find('.agent-delivery-review [role="status"]').exists()).toBe(false)
+      expect(wrapper.find('.agent-delivery-review textarea').exists()).toBe(false)
+      wrapper.unmount()
+    }
+    if (change === 'mod') writeActiveExtensionModIdToStorage(null)
+  })
+
+  it('refuses to display an acceptance returned for a changed manifest', async () => {
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: deliveryReview() })
+    vi.spyOn(agentRunsApi, 'decideTaskDelivery').mockImplementation(async (_task, body) => ({
+      success: true, data: { ...deliveryReview(),
+        manifest: { ...deliveryReview().manifest, manifest_sha256: 'b'.repeat(64) },
+        acceptance: { ...body, manifest_sha256: 'b'.repeat(64), result_digest: 'result-1',
+          decided_by: 'owner', decided_at: '2026-11-30T00:00:00Z', repair_requested: false,
+        },
+      },
+    }))
+    const wrapper = mountTask(deliveryTask())
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    await wrapper.findAll('.agent-delivery-review button').find(button => button.text() === '签收此版本')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.agent-delivery-review [role="status"]').exists()).toBe(false)
+    expect(wrapper.get('.agent-delivery-review [role="alert"]').text()).toContain('暂未确认')
+    wrapper.unmount()
+  })
+
+  it('requires a new review before sending a decision after a storage Mod change', async () => {
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: deliveryReview() })
+    const decide = vi.spyOn(agentRunsApi, 'decideTaskDelivery')
+    const wrapper = mountTask(deliveryTask())
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    writeActiveExtensionModIdToStorage('new-mod-before-decision')
+    await wrapper.findAll('.agent-delivery-review button').find(button => button.text() === '签收此版本')!.trigger('click')
+    expect(decide).not.toHaveBeenCalled()
+    expect(wrapper.find('.agent-delivery-review textarea').exists()).toBe(false)
+    wrapper.unmount()
+    writeActiveExtensionModIdToStorage(null)
+  })
+
+  it('downloads a verified descendant file from the reviewed final manifest', async () => {
+    const content = 'verified descendant workbook'
+    const reviewed = deliveryReview()
+    reviewed.manifest.artifacts = [{ run_id: 'leaf-run', artifact_id: 'leaf-file', name: '合并报表.xlsx',
+      sha256: createHash('sha256').update(content).digest('hex'), uri: '/api/agent/runs/leaf-run/artifacts/leaf-file' }]
+    vi.spyOn(agentRunsApi, 'getTaskDelivery').mockResolvedValue({ success: true, data: reviewed })
+    const download = vi.spyOn(agentRunsApi, 'downloadArtifact').mockResolvedValue(artifactResponse(content))
+    const wrapper = mountTask(deliveryTask())
+    await wrapper.get('.agent-delivery-review button').trigger('click'); await flushPromises()
+    await wrapper.get('.agent-delivery-review .agent-artifact-downloads button').trigger('click'); await flushPromises()
+    expect(download).toHaveBeenCalledExactlyOnceWith('leaf-run', 'leaf-file')
+    expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), '合并报表.xlsx')
+    wrapper.unmount()
   })
 })

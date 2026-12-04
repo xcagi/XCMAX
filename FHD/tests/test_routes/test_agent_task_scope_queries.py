@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentArtifact, AgentRun
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.fastapi_routes.domains.agent import route_support, task_routes
 from app.infrastructure.auth.agent_principal import AgentPrincipal
@@ -38,6 +38,131 @@ def _run(run_id: str, *, user_id: str = "u1", mod_id: str = "") -> Any:
 
 def _principal(mod_id: str = "") -> Any:
     return SimpleNamespace(user_id="u1", tenant_id="t1", mod_authorization={"mod_id": mod_id})
+
+
+def _artifact_run(
+    run_id: str,
+    *,
+    user_id: str = "u1",
+    tenant_id: str = "t1",
+    artifacts: list[AgentArtifact] | None = None,
+    child_run_ids: list[str] | None = None,
+) -> AgentRun:
+    metadata: dict[str, Any] = {"runtime_context": {"tenant_id": tenant_id}}
+    if child_run_ids is not None:
+        metadata["xiaox_runtime"] = {
+            "calls": {
+                f"call-{index}": {"child_run_id": child_id}
+                for index, child_id in enumerate(child_run_ids)
+            }
+        }
+    return AgentRun(
+        run_id=run_id,
+        user_id=user_id,
+        message=run_id,
+        artifacts=list(artifacts or []),
+        metadata=metadata,
+    )
+
+
+def _artifact(artifact_id: str, uri: str) -> AgentArtifact:
+    return AgentArtifact(
+        artifact_id=artifact_id,
+        artifact_type="file",
+        name=f"{artifact_id}.txt",
+        uri=uri,
+    )
+
+
+def test_related_artifacts_merge_parent_and_child_with_authoritative_run_ids() -> None:
+    parent = _artifact_run(
+        "parent-run",
+        artifacts=[_artifact("shared", "/parent/shared")],
+        child_run_ids=["child-run"],
+    )
+    child = _artifact_run(
+        "child-run",
+        artifacts=[
+            _artifact("shared", "/child/shared"),
+            _artifact("child-only", "/child/only"),
+        ],
+    )
+    payload = parent.to_dict()
+
+    projected = task_routes._with_related_artifacts(_Orchestrator([parent, child]), parent, payload)
+
+    assert [
+        (artifact["run_id"], artifact["artifact_id"]) for artifact in projected["artifacts"]
+    ] == [
+        ("parent-run", "shared"),
+        ("child-run", "shared"),
+        ("child-run", "child-only"),
+    ]
+
+
+def test_related_artifacts_deduplicate_only_within_the_same_producer() -> None:
+    parent = _artifact_run(
+        "parent-run",
+        artifacts=[_artifact("same-id", "/parent")],
+        child_run_ids=["child-run", "child-run"],
+    )
+    child = _artifact_run(
+        "child-run",
+        artifacts=[
+            _artifact("same-id", "/child/first"),
+            _artifact("same-id", "/child/second"),
+        ],
+    )
+
+    projected = task_routes._with_related_artifacts(
+        _Orchestrator([parent, child]), parent, parent.to_dict()
+    )
+
+    assert [
+        (artifact["run_id"], artifact["artifact_id"], artifact["uri"])
+        for artifact in projected["artifacts"]
+    ] == [
+        ("parent-run", "same-id", "/parent"),
+        ("child-run", "same-id", "/child/first"),
+    ]
+
+
+def test_related_artifacts_exclude_cross_scope_children_and_keep_parent() -> None:
+    parent = _artifact_run(
+        "parent-run",
+        artifacts=[_artifact("parent", "/parent")],
+        child_run_ids=["other-user", "other-tenant"],
+    )
+    other_user = _artifact_run(
+        "other-user", user_id="u2", artifacts=[_artifact("private-user", "/private-user")]
+    )
+    other_tenant = _artifact_run(
+        "other-tenant",
+        tenant_id="t2",
+        artifacts=[_artifact("private-tenant", "/private-tenant")],
+    )
+
+    projected = task_routes._with_related_artifacts(
+        _Orchestrator([parent, other_user, other_tenant]), parent, parent.to_dict()
+    )
+
+    assert projected["artifacts"] == [
+        {
+            **parent.artifacts[0].to_dict(),
+            "run_id": "parent-run",
+        }
+    ]
+
+
+def test_non_xiaox_parent_artifact_keeps_projection_and_run_identity() -> None:
+    parent = _artifact_run("plain-run", artifacts=[_artifact("plain", "/plain")])
+
+    projected = task_routes._with_related_artifacts(
+        _Orchestrator([parent]), parent, parent.to_dict()
+    )
+
+    assert projected["artifacts"][0]["run_id"] == "plain-run"
+    assert projected["artifacts"][0]["artifact_id"] == "plain"
 
 
 def test_task_scope_uses_listed_runs_without_refetching() -> None:
@@ -361,9 +486,14 @@ def switching_store(tmp_path):
 async def test_same_repository_stream_separates_switched_database_snapshots(
     monkeypatch, switching_store
 ):
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
     repository, factory, engines = switching_store
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
     monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
-    monkeypatch.setattr(task_routes, "_execution_map", lambda tasks: {})
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
     monkeypatch.setattr(task_routes, "_SNAPSHOTS", task_routes._TaskViewCache[str](60))
     monkeypatch.setattr(task_routes, "_STREAM_INTERVAL_SECONDS", 0)
 
@@ -384,6 +514,63 @@ async def test_same_repository_stream_separates_switched_database_snapshots(
         await stream.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_before_bind", [True, False])
+async def test_database_switch_during_stream_build_cannot_poison_cache(
+    monkeypatch, switching_store, switch_before_bind
+):
+    from app.application.agent_orchestrator import worker_repository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.worker_repository import TaskStorageMismatch
+
+    repository, factory, engines = switching_store
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(task_routes, "_SNAPSHOTS", task_routes._TaskViewCache[str](60))
+    factory.configure(bind=engines[0])
+
+    async def authorize():
+        return True
+
+    async def snapshot():
+        response = await task_routes.stream_agent_tasks(
+            once=True, principal=_cache_principal(), authorize=authorize
+        )
+        return "".join([str(part) async for part in response.body_iterator])
+
+    with monkeypatch.context() as race:
+        if switch_before_bind:
+            cached = task_routes._cached_task_snapshot
+
+            def switch_after_key(key, build):
+                factory.configure(bind=engines[1])
+                return cached(key, build)
+
+            race.setattr(task_routes, "_cached_task_snapshot", switch_after_key)
+            with pytest.raises(TaskStorageMismatch, match="缓存键"):
+                await snapshot()
+        else:
+            check = worker_repository.assert_shared_task_storage
+
+            def switch_after_bind(runs, executions):
+                bind = check(runs, executions)
+                factory.configure(bind=engines[1])
+                return bind
+
+            race.setattr(worker_repository, "assert_shared_task_storage", switch_after_bind)
+            body = await snapshot()
+            assert "database-0-task" in body
+            assert "database-1-task" not in body
+    for index in (0, 1, 0):
+        factory.configure(bind=engines[index])
+        body = await snapshot()
+        assert f"database-{index}-task" in body
+        assert f"database-{1 - index}-task" not in body
+
+
 def test_same_repository_backfills_each_switched_database(switching_store):
     from sqlalchemy import delete
 
@@ -398,3 +585,37 @@ def test_same_repository_backfills_each_switched_database(switching_store):
         factory.configure(bind=engine)
         task_routes._backfill_task_records(repository, _cache_principal())
         assert repository.get_task(user_id="u1", tenant_id="t1", task_id=f"database-{index}-task")
+
+
+def test_list_envelopes_do_not_cross_same_repository_database_switch(monkeypatch, switching_store):
+    repository, factory, engines = switching_store
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
+    for index, engine in enumerate(engines):
+        factory.configure(bind=engine)
+        run = AgentRun(
+            run_id="same-run",
+            user_id="u1",
+            message=f"private database {index}",
+            updated_at="2026-01-01T00:00:00",
+            metadata={
+                "task_context": {"task_id": "same-task"},
+                "runtime_context": {"tenant_id": "t1", "_mod_authorization": {"mod_id": "my-mod"}},
+            },
+        )
+        repository.save(run)
+    monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
+    monkeypatch.setattr(task_routes, "_execution_map", lambda tasks, **kwargs: {})
+    for index in (0, 1, 0):
+        factory.configure(bind=engines[index])
+        response = task_routes.list_agent_tasks(
+            limit=50, include_archived=False, principal=_cache_principal()
+        )
+        assert isinstance(response, dict), response
+        matching = [row for row in response["data"] if row["task_id"] == "same-task"]
+        assert len(matching) == 1
+        assert matching[0]["active_run"]["message"] == f"private database {index}"

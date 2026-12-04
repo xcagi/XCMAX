@@ -24,7 +24,7 @@ def admission_sessions(request, tmp_path):
     with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
         # Retained failure tracebacks can keep queues alive after their schema is
         # dropped. Restore discovery before disposing this test's database.
-        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet(), raising=False)
         registry.setattr(task_queues, "_task_execution_repository", None)
         if request.param == "postgres":
             url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
@@ -454,11 +454,127 @@ def test_task_read_acknowledgement_cannot_replace_a_new_attempt(tmp_path, durabl
         assert (returned.active_run_id, returned.status, returned.attention_state) == (
             newer.run_id,
             "waiting_user",
-            "approval_required",
+            "",
         )
+        assert returned.to_dict()["approval_status"] == "not_required"
         assert "read_at" not in returned.metadata
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("in_session", [False, True])
+def test_sql_snapshot_cas_cannot_publish_another_run(admission_sessions, in_session):
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    original = repo.save(_scope_run("owner", "original-task", "mod"))
+    unrelated = _scope_run("other-owner", "another-task", "mod")
+    if in_session:
+        with repo.transaction() as db:
+            accepted = repo.save_if_unchanged_in_session(db, unrelated, original)
+    else:
+        accepted = repo.save_if_unchanged(unrelated, original)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    assert accepted is False
+    assert reopened.get(original.run_id) == original
+    assert reopened.get(unrelated.run_id) is None
+    assert reopened.list_tasks(user_id="other-owner") == []
+
+
+@pytest.mark.parametrize("status", ["running", "waiting_user", "completed"])
+def test_sql_task_save_only_acknowledges_canonical_result(admission_sessions, status):
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    run = _scope_run("owner", "read-task", "mod")
+    run.status = status
+    original = repo.save(run)
+    if status == "completed":
+        repo.archive_task(
+            user_id="owner",
+            task_id="read-task",
+            tenant_id="tenant-1",
+            archived_at="2026-11-30T00:00:00+00:00",
+        )
+    candidate = repo.get_task(user_id="owner", task_id="read-task", tenant_id="tenant-1")
+    expected = candidate.to_dict()
+    candidate.status, candidate.attention_state = "completed", ""
+    candidate.title, candidate.root_run_id = "forged title", "another-root"
+    candidate.workspace_id, candidate.archived_at = "another-workspace", ""
+    candidate.metadata = {
+        "read_at": "2026-11-30T00:01:00+00:00",
+        "progress": {"percent": 100},
+        "reconciliation_required": False,
+        "task_request_fingerprint": "forged",
+    }
+    if status == "completed":
+        expected["attention_state"], expected["unread_count"] = "", 0
+        expected["metadata"] = {**expected["metadata"], "read_at": candidate.metadata["read_at"]}
+    saved = repo.save_task(candidate)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    assert saved.to_dict() == expected
+    assert (
+        reopened.get_task(user_id="owner", task_id="read-task", tenant_id="tenant-1").to_dict()
+        == expected
+    )
+    assert reopened.get(original.run_id) == original
+
+
+def test_sql_task_backfill_uses_original_run_and_rejects_unbound_identity(admission_sessions):
+    from app.application.agent_orchestrator.task_models import AgentTask, task_from_run
+    from app.db.models.agent import AgentTaskRecord
+
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    original = repo.save(_scope_run("owner", "original-task", "mod"))
+    with admission_sessions.begin() as db:
+        db.query(AgentTaskRecord).delete()
+    candidate = task_from_run(original)
+    candidate.status, candidate.title = "completed", "stale presentation"
+    candidate.metadata["progress"] = {"percent": 100}
+    saved = repo.save_task(candidate)
+    assert saved.to_dict() == task_from_run(original).to_dict()
+    for forged in (
+        AgentTask(task_id="unbound", user_id="owner", title="no run"),
+        AgentTask(
+            task_id="another-task",
+            user_id="owner",
+            title="wrong task",
+            tenant_id="tenant-1",
+            active_run_id=original.run_id,
+        ),
+        AgentTask(
+            task_id="original-task",
+            user_id="other-owner",
+            title="wrong owner",
+            tenant_id="tenant-1",
+            active_run_id=original.run_id,
+        ),
+    ):
+        with pytest.raises(ValueError, match="任务"):
+            repo.save_task(forged)
+    with admission_sessions() as db:
+        assert db.query(AgentTaskRecord).count() == 1
+
+
+def test_sql_historical_task_ack_preserves_stored_facts(admission_sessions):
+    from app.application.agent_orchestrator.task_models import AgentTask
+
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    legacy = AgentTask(
+        task_id="historical",
+        user_id="owner",
+        tenant_id="tenant-1",
+        title="original title",
+        status="completed",
+        attention_state="result_unread",
+        metadata={"retained": "legacy"},
+    )
+    with repo.transaction() as db:
+        repo._save_task_record(db, legacy)
+    candidate = repo.get_task(user_id="owner", task_id="historical", tenant_id="tenant-1")
+    candidate.status, candidate.title, candidate.attention_state = "running", "changed", ""
+    candidate.metadata = {"read_at": "2026-11-30T00:01:00+00:00", "retained": "overwritten"}
+    saved = repo.save_task(candidate)
+    assert saved.status == "completed" and saved.title == legacy.title
+    assert saved.attention_state == ""
+    assert saved.metadata == {"retained": "legacy", "read_at": candidate.metadata["read_at"]}
+    assert repo.list_recent() == []
 
 
 @pytest.mark.parametrize("planning_clarification", [False, True])
@@ -540,12 +656,17 @@ def test_exact_run_admission_does_not_create_a_second_task_or_save_a_losing_snap
 
 
 @pytest.mark.parametrize("scope", ["standalone", "continuation", "child"])
-def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monkeypatch, scope):
+def test_legacy_plan_admission_executes_once_across_sql_sessions(
+    tmp_path, monkeypatch, trusted_actor, scope
+):
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(permissions=["customer.view", "business_db.read"])
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
     engine = create_engine(f"sqlite:///{tmp_path / 'plan-race.sqlite'}")
     factory = sessionmaker(bind=engine)
     setup = SQLAlchemyAgentRunRepository(session_factory=factory)
@@ -556,11 +677,11 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
         pass
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE TABLE observed_effects (run_id TEXT NOT NULL)")
-    context = {"tenant_id": "12", "session_id": "same-session"}
+    context = dict(actor.context)
     parent = None
     if scope != "standalone":
         context["task_id"] = "existing-task"
-        parent = AgentRun(user_id="owner", message="parent", status="completed")
+        parent = AgentRun(user_id=str(actor.user_id), message="parent", status="completed")
         parent.metadata["runtime_context"] = dict(context)
         apply_task_context(parent, context)
         setup.save(parent)
@@ -574,7 +695,7 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
                 node_id="query",
                 tool_id="business_db",
                 action="read",
-                params={"entity": "products"},
+                params={"entity": "customers"},
                 risk="low",
                 idempotent=True,
             )
@@ -598,7 +719,8 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
                 if connection.exec_driver_sql("SELECT count(*) FROM observed_effects").scalar() > 1:
                     second_effect.set()
             second_effect.wait(timeout=2)
-            return {"success": True, "data": []}
+            raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+            return {"success": True, "data": [], "total": 0, "raw": raw}
 
     monkeypatch.setattr(AgentOrchestrator, "_apply_plan", prepare)
 
@@ -608,7 +730,7 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
             tool_executor=ObservedTool(),
         )
         return service.start_run_from_plan(
-            user_id="owner", message="query", plan=plan, runtime_context=context
+            user_id=str(actor.user_id), message="query", plan=plan, runtime_context=context
         )
 
     try:
@@ -623,9 +745,22 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
         ]
         with factory() as db:
             assert db.query(AgentRunRecord).count() == (1 if parent is None else 2)
-            task = db.query(AgentTaskRecord).one()
-            assert task.active_run_id == (parent.run_id if scope == "child" else runs[0].run_id)
+            tasks = db.query(AgentTaskRecord).all()
+            assert len(tasks) == (2 if scope == "child" else 1)
+            task = next(row for row in tasks if row.active_run_id == runs[0].run_id)
             assert task.attempt == (2 if scope == "continuation" else 1)
+            if scope == "child":
+                original = next(row for row in tasks if row.active_run_id == parent.run_id)
+                assert original.task_id == "existing-task" and original.attempt == 1
+                assert task.task_id != original.task_id
+            elif scope == "continuation":
+                assert task.task_id == "existing-task"
+        if parent is not None:
+            contract = setup.get(runs[0].run_id).metadata["subtask_contract"]
+            assert contract["parent_run_id"] == parent.run_id
+            assert contract["relation"] == (
+                "continuation" if scope == "continuation" else "subtask"
+            )
         assert setup.get(runs[0].run_id).status == "completed"
     finally:
         engine.dispose()
@@ -661,11 +796,6 @@ def test_unchanged_time_checks_preserve_the_complete_sql_snapshot(
 def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request, changed_record
 ):
-    from app.application.agent_orchestrator.budget import (
-        finish_child_time,
-        record_runtime_time,
-        time_budget_write,
-    )
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -673,6 +803,11 @@ def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
         SQLAlchemyTaskExecutionRepository,
     )
     from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from app.application.agent_runtime.verification_budget import (
+        finish_child_time,
+        record_runtime_time,
+        time_budget_write,
+    )
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from tests.test_application.test_task_dispatcher import (
         _admit_deferred_timed_child,

@@ -10,6 +10,7 @@ known domain failure must name that exception explicitly at its boundary.
 
 from __future__ import annotations
 
+import errno
 import json
 import sqlite3
 
@@ -83,3 +84,76 @@ OPERATIONAL_ERRORS = RECOVERABLE_ERRORS
 # translate an otherwise unexpected application exception. Keeping this
 # separate from RECOVERABLE_ERRORS makes every deliberate catch-all auditable.
 BOUNDARY_ERRORS: tuple[type[Exception], ...] = (Exception,)
+
+
+def is_database_lock_error(error: BaseException) -> bool:
+    """Only SQLite busy/locked failures, including SQLAlchemy's original error.
+
+    The catch tuples above describe operational boundaries, not retry permission.
+    An OperationalError may also mean a missing table, read-only database or disk
+    failure; neither its class name nor an arbitrary 'locked' substring proves
+    transient contention.
+    """
+    if isinstance(error, _operational_extra):
+        original = getattr(error, "orig", None)
+        if isinstance(original, BaseException):
+            error = original
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if type(code) is int:
+        return code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    message = str(error).lower()
+    return message in {
+        "database is locked",
+        "database table is locked",
+        "database schema is locked",
+    } or message.startswith(("database table is locked: ", "database schema is locked: "))
+
+
+def operational_failure_category(error: BaseException) -> str:
+    """Classify the cause without granting permission to replay an operation."""
+    if isinstance(error, (TypeError, AttributeError, LookupError, ArithmeticError, RuntimeError)):
+        return "programming"
+    status = getattr(error, "status_code", None)
+    if type(status) is not int:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(error, PermissionError) or (type(status) is int and status in {401, 403}):
+        return "permission"
+    if type(status) is int:
+        return "transient" if status in {408, 429, 500, 502, 503, 504} else "permanent"
+    if is_database_lock_error(error):
+        return "transient"
+    if isinstance(error, _operational_extra):
+        return "transient" if getattr(error, "connection_invalidated", False) else "permanent"
+    if isinstance(error, (sqlite3.DatabaseError, ImportError)):
+        return "permanent"
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return "transient"
+    if isinstance(error, OSError):
+        return (
+            "transient"
+            if error.errno
+            in {
+                errno.EAGAIN,
+                errno.EINTR,
+                errno.ECONNABORTED,
+                errno.ECONNREFUSED,
+                errno.ECONNRESET,
+                errno.ETIMEDOUT,
+                errno.ENETDOWN,
+                errno.ENETUNREACH,
+                errno.EHOSTUNREACH,
+                errno.EPIPE,
+            }
+            else "permanent"
+        )
+    if _httpx_extra and isinstance(
+        error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
+    ):
+        return "transient"
+    if _redis_extra and isinstance(error, (_RedisConnectionError, _RedisTimeoutError)):
+        return "transient"
+    if isinstance(error, DATA_SHAPE):
+        return "business"
+    return "unclassified"

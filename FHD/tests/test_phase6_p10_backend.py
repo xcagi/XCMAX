@@ -1309,7 +1309,7 @@ def test_run_interactive_chat_spoof_cannot_return_unexecuted_reasoning() -> None
     assert mock_record.call_args.kwargs["success"] is False
 
 
-def test_run_collaboration_context_returns_reasoning_without_action_handlers() -> None:
+def test_run_collaboration_context_returns_core_reply_without_action_handlers() -> None:
     agent = EmployeeAgent("dep-1")
     pack = {
         "pack_id": "dep-1",
@@ -1318,7 +1318,7 @@ def test_run_collaboration_context_returns_reasoning_without_action_handlers() -
         "pack_dir": "/tmp/dep-1",
     }
     gate = {"ok": True, "risk_level": "low", "reason": "low"}
-    reasoning = {"reasoning": "上游建议：先保持接口兼容，再分阶段迁移。", "input": {}}
+    reasoning = {"reasoning": "", "input": {}, "system_prompt": "上游架构员工"}
     with (
         patch(
             "app.application.employee_runtime.agent.load_employee_pack_from_disk",
@@ -1345,6 +1345,18 @@ def test_run_collaboration_context_returns_reasoning_without_action_handlers() -
         patch("app.application.employee_runtime.agent.build_employee_context"),
         patch.object(EmployeeAgent, "_run_upstream_collaboration") as mock_upstream,
         patch.object(EmployeeAgent, "_perceive", return_value={"normalized_input": {}}),
+        patch.object(EmployeeAgent, "_build_agent_gate", return_value=lambda *args: {"ok": True}),
+        patch(
+            "app.application.agent_runtime.gateway.run_runtime_task",
+            return_value={
+                "ok": True,
+                "runtime": "xiaox",
+                "run_id": "original-context-run",
+                "exit_status": "completed",
+                "reply_completed": True,
+                "output": "上游建议：先保持接口兼容，再分阶段迁移。",
+            },
+        ) as mock_runtime,
         patch(
             "app.application.employee_runtime.agent._ex._memory_light",
             return_value={"session": {}},
@@ -1374,12 +1386,15 @@ def test_run_collaboration_context_returns_reasoning_without_action_handlers() -
     assert out["result"]["summary"] == "collaboration context"
     assert out["result"]["outputs"][0]["handler"] == "collaboration_context"
     assert out["result"]["outputs"][0]["output"] == "上游建议：先保持接口兼容，再分阶段迁移。"
+    assert out["result"]["outputs"][0]["run_id"] == "original-context-run"
+    assert mock_runtime.call_args.kwargs["completion_mode"] == "reply"
+    assert mock_runtime.call_args.kwargs["allowed_actions"] == []
     mock_upstream.assert_not_called()
     mock_actions.assert_not_called()
     mock_record.assert_called_once()
 
 
-def test_run_collaboration_context_cognition_error_degrades_to_context() -> None:
+def test_run_collaboration_context_preserves_core_failure() -> None:
     agent = EmployeeAgent("dep-1")
     pack = {
         "pack_id": "dep-1",
@@ -1388,7 +1403,7 @@ def test_run_collaboration_context_cognition_error_degrades_to_context() -> None
         "pack_dir": "/tmp/dep-1",
     }
     gate = {"ok": True, "risk_level": "low", "reason": "low"}
-    reasoning = {"reasoning": "", "error": "llm timeout", "input": {}}
+    reasoning = {"reasoning": "", "input": {}, "system_prompt": "上游架构员工"}
     with (
         patch(
             "app.application.employee_runtime.agent.load_employee_pack_from_disk",
@@ -1415,6 +1430,19 @@ def test_run_collaboration_context_cognition_error_degrades_to_context() -> None
         patch("app.application.employee_runtime.agent.build_employee_context"),
         patch.object(EmployeeAgent, "_run_upstream_collaboration") as mock_upstream,
         patch.object(EmployeeAgent, "_perceive", return_value={"normalized_input": {}}),
+        patch.object(EmployeeAgent, "_build_agent_gate", return_value=lambda *args: {"ok": True}),
+        patch(
+            "app.application.agent_runtime.gateway.run_runtime_task",
+            return_value={
+                "ok": False,
+                "runtime": "xiaox",
+                "run_id": "original-context-run",
+                "exit_status": "failed",
+                "error": "llm timeout",
+                "error_code": "model_unavailable",
+                "output": "",
+            },
+        ),
         patch(
             "app.application.employee_runtime.agent._ex._memory_light",
             return_value={"session": {}},
@@ -1441,12 +1469,12 @@ def test_run_collaboration_context_cognition_error_degrades_to_context() -> None
         )
 
     assert out["success"] is False
-    assert out["degraded"] is True
     assert out["result"]["summary"] == "collaboration context"
-    assert out["result"]["cognition_error"] == "llm timeout"
+    assert out["result"]["outputs"][0]["error"] == "llm timeout"
+    assert out["result"]["outputs"][0]["run_id"] == "original-context-run"
     assert out["result"]["outputs"][0]["handler"] == "collaboration_context"
     assert out["result"]["outputs"][0]["ok"] is False
-    assert "上游架构员工 协作上下文暂不可用" in out["result"]["outputs"][0]["output"]
+    assert out["result"]["outputs"][0]["output"] == ""
     mock_upstream.assert_not_called()
     mock_actions.assert_not_called()
     mock_record.assert_called_once()
@@ -1540,7 +1568,7 @@ def test_run_handler_fails_publishes_trigger() -> None:
     agent, pack, gate = _setup_shared_0()
     reasoning = {"reasoning": "thought", "input": {}, "memory": {}}
     actions_result = {
-        "outputs": [{"handler": "echo", "ok": False, "error": "boom"}],
+        "outputs": [{"handler": "agent", "ok": False, "error": "boom"}],
         "summary": "executed 1 handlers",
     }
     mock_publish = MagicMock()
@@ -1559,7 +1587,7 @@ def test_run_handler_fails_publishes_trigger() -> None:
         ),
         patch(
             "app.application.employee_runtime.agent._ex._handler_list",
-            return_value=["echo"],
+            return_value=["agent"],
         ),
         patch(
             "app.application.employee_runtime.agent.gate_action_or_block",
@@ -1601,7 +1629,7 @@ def test_run_handler_fails_publishes_trigger() -> None:
         out = agent.run("task", input_data={}, session_id="s1")
     assert out["success"] is False
     mock_record.assert_called_once_with(
-        "emp-1", success=False, task="task", summary="[echo] boom", execution_state=""
+        "emp-1", success=False, task="task", summary="[agent] boom", execution_state=""
     )
     mock_publish.assert_called_once()
     call_args = mock_publish.call_args.args

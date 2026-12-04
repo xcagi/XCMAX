@@ -34,7 +34,7 @@ def test_provenance_repair_only_rechecks_the_same_candidate(verifier, defect):
     rejected = copy.deepcopy(corrected)
     broken = rejected["goals"][1]
     if defect == "duplicate_id":
-        broken["goal_id"] = "first"
+        broken["goal_id"] = rejected["goals"][0]["goal_id"]
     elif defect == "unknown_source":
         broken["source_id"] = "nonexistent-source"
     else:
@@ -80,7 +80,7 @@ def test_repaired_report_retains_unmet_goal_and_every_gap(verifier):
     )
     corrected["uncovered_sources"] = ["尚未核对 second 的完整内容"]
     rejected = copy.deepcopy(corrected)
-    rejected["goals"][1]["goal_id"] = "first"
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     verifier.replies = [response(rejected), response(corrected)]
 
     report = verifier.verify()
@@ -109,8 +109,9 @@ def test_repair_cannot_change_substantive_judgments(verifier, mutation):
         feedback_disposition="blocking",
     )
     rejected["uncovered_sources"] = ["尚未核对 second 的完整内容"]
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     changed = copy.deepcopy(rejected)
-    changed["goals"][1]["goal_id"] = "second"
+    changed["goals"][1]["goal_id"] = goal("再查询second")["goal_id"]
     if mutation == "status":
         changed["goals"][1].update(status="satisfied", evidence_ids=["child-second"])
     elif mutation == "drop_goal":
@@ -152,7 +153,7 @@ def test_invalid_source_is_bounded_and_never_requests_task_compensation(verifier
 
 def test_provenance_repair_cannot_mask_an_invalid_business_receipt(verifier):
     rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = "first"
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     verifier.rows = verifier.rows[:1]
     verifier.replies = [response(rejected), response(_complete_review())]
 
@@ -167,6 +168,10 @@ def test_provenance_repair_cannot_mask_an_invalid_business_receipt(verifier):
 def test_repair_of_mixed_task_keeps_the_original_verified_write(verifier):
     verifier.run.message = "确认first，再给我三句说明"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze(
+        {"source": "确认first", "kind": "write"},
+        {"source": "再给我三句说明", "kind": "reply"},
+    )
     verifier.rows = [receipt("first", read_only=False)]
     verifier.output = "订单已确认。库存随订单更新。可查看原订单。"
     corrected = review(
@@ -187,7 +192,7 @@ def test_repair_of_mixed_task_keeps_the_original_verified_write(verifier):
 
 def test_report_repair_requires_the_original_retry_reservation(verifier):
     rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = "first"
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     verifier.replies = [response(rejected), response(_complete_review())]
 
     report = verify_runtime_goal(
@@ -203,6 +208,7 @@ def test_corrected_history_source_still_cannot_authorize_business(verifier):
     verifier.run.message = "查询first"
     verifier.run.metadata["_xiaox_history"] = [{"role": "user", "content": "再查询second"}]
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": "查询first", "kind": "read"})
     rejected = _complete_review()
     rejected["goals"][1]["source_id"] = "missing-source"
     corrected = copy.deepcopy(rejected)
@@ -219,7 +225,7 @@ def test_corrected_history_source_still_cannot_authorize_business(verifier):
 
 def test_settled_invalid_report_replays_before_one_reserved_correction(verifier):
     rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = "first"
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     settled = response(rejected)
     contract = verifier.run.metadata["runtime_goal_contract"]
     replay = {
@@ -273,6 +279,10 @@ def test_attachment_report_repair_retains_wire_block_references(verifier, defect
             }
         ],
     )
+    verifier.freeze(
+        {"source": "Summarize the shipment", "kind": "reply"},
+        {"source": "state the handling requirement", "kind": "reply"},
+    )
     verifier.rows = []
     verifier.output = "The shipment is fragile and must remain upright."
     corrected = review(
@@ -291,7 +301,7 @@ def test_attachment_report_repair_retains_wire_block_references(verifier, defect
         )
     rejected = copy.deepcopy(corrected)
     rejected["goals"][1]["goal_id" if defect == "duplicate_id" else "source_id"] = (
-        "first" if defect == "duplicate_id" else "missing-source"
+        rejected["goals"][0]["goal_id"] if defect == "duplicate_id" else "missing-source"
     )
     verifier.replies = [response(rejected), response(corrected)]
 
@@ -302,7 +312,7 @@ def test_attachment_report_repair_retains_wire_block_references(verifier, defect
     repair = payload["review_repair"]["review"]
     assert repair == rejected
     repaired_wire = copy.deepcopy(repair)
-    repaired_wire["goals"][1]["goal_id"] = "handling"
+    repaired_wire["goals"][1]["goal_id"] = corrected["goals"][1]["goal_id"]
     repaired_wire["goals"][1]["source_id"] = "request"
     assert Draft202012Validator(payload["output_schema"]).is_valid(repaired_wire)
     assert report["review"]["goals"][1]["file_citations"] == [
@@ -330,7 +340,7 @@ def _change_review_input(verifier, mutation):
 @pytest.mark.parametrize("mutation", ["receipt", "history", "answer"])
 def test_changed_host_evidence_aborts_report_repair(verifier, mutation):
     rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = "first"
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     verifier.replies = [response(rejected), response(_complete_review())]
 
     def change_after_request(_request):
@@ -349,7 +359,7 @@ def test_changed_host_evidence_aborts_report_repair(verifier, mutation):
 @pytest.mark.parametrize("mutation", ["receipt", "history", "answer"])
 def test_input_changed_during_retry_reservation_prevents_second_request(verifier, mutation):
     rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = "first"
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     verifier.replies = [response(rejected), response(_complete_review())]
     reservations = []
 
@@ -377,7 +387,7 @@ def test_input_changed_during_retry_reservation_prevents_second_request(verifier
 def test_identifier_repair_preserves_already_grounded_requirement(verifier, defect):
     rejected = _complete_review()
     if defect == "duplicate_id":
-        rejected["goals"][1]["goal_id"] = "first"
+        rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     else:
         rejected["goals"][1]["source_id"] = "missing-source"
     changed = _complete_review()
@@ -423,6 +433,10 @@ def test_file_schema_cannot_launder_authority_errors_through_format_retry(
             }
         ],
     )
+    requirements = [{"source": verifier.run.message, "kind": "reply"}]
+    if source_type == "objective":
+        requirements.append({"source": "查询first", "source_id": "objective", "kind": "read"})
+    verifier.freeze(*requirements)
     verifier.output = "The shipment is fragile and must remain upright."
     current = goal(verifier.run.message, goal_id="current", kind="reply", evidence_ids=["response"])
     current.update(
@@ -475,6 +489,15 @@ def test_three_successive_json_revisions_keep_the_public_draft_and_user_terms(ve
         verifier.run.message = change
         verifier.run.metadata["_xiaox_history"] = copy.deepcopy(history)
         verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+        verifier.freeze(
+            {"source": change, "kind": "reply"},
+            {"source": "Write in English", "source_id": "history:0:user", "kind": "reply"},
+            {
+                "source": "return JSON with subject and body keys",
+                "source_id": "history:0:user",
+                "kind": "reply",
+            },
+        )
         verifier.output = json.dumps(
             {
                 "subject": "Annual leave",

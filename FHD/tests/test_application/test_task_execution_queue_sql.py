@@ -201,14 +201,14 @@ def test_lost_queue_cas_does_not_publish_receipt_settlement(waiting_effect, monk
 
 @pytest.fixture
 def timed_child_ownership_drift(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+    from app.application.agent_runtime.verification_budget import (
         finish_child_time,
         start_child_time,
         time_budget_write,
     )
-    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
-    from app.application.agent_orchestrator.run_models import utc_now_iso
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
     from app.db.models.agent import AgentRunRecord
     from tests.test_application.test_task_dispatcher import (
         _admit_deferred_timed_child,

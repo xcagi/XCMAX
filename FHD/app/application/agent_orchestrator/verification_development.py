@@ -684,6 +684,31 @@ def _development_artifact(run, step, call, output, context, evidence) -> dict:
     )
 
 
+def _superseded_development_file(
+    run: Any, step: Any, call: Any, root: Path, expected: dict, observed: list, evidence: dict
+) -> bool:
+    """Recognize the earlier receipt when a later approved write owns the current bytes."""
+    from app.application.agent_orchestrator.result_verification import _accepted_report_valid
+
+    if run.status != "completed" or len(expected) != 1:
+        return False
+    [name] = expected
+    if evidence.get("files") != list(expected.values()):
+        return False
+    selected = _development_write_versions(run, root).get(name)
+    if selected is None:
+        return False
+    _, latest = selected
+    positions = {record.call_id: index for index, record in enumerate(run.tool_calls)}
+    return (
+        call.call_id in positions
+        and positions[latest.call_id] > positions[call.call_id]
+        and _accepted_report_valid(run, step, call)
+        and observed[0]["sha256"]
+        == latest.metadata["verification_contract"]["development"]["expected_sha256"]
+    )
+
+
 def verify_development(run: Any, step: Any, call: Any, output: dict, context: dict) -> dict:
     """Reopen actual Git, source/config and JUnit; a result bundle alone never passes."""
     from app.application.agent_orchestrator.verification_readback import _report
@@ -716,6 +741,21 @@ def verify_development(run: Any, step: Any, call: Any, output: dict, context: di
                 "size_bytes": len(_params(step.params)["content"].encode()),
             }
         observed = [development_file(root, name) for name in expected]
+        if (
+            tool in {"read_file", "write_file"}
+            and observed != list(expected.values())
+            and _superseded_development_file(run, step, call, root, expected, observed, evidence)
+        ):
+            artifact = _development_artifact(run, step, call, output, context, evidence)
+            return {
+                **artifact,
+                "checks": artifact["checks"]
+                + [
+                    check
+                    for check in call.metadata["verification"]["checks"]
+                    if check.get("source") == "development_readback"
+                ],
+            }
         if observed != list(expected.values()) or evidence.get("files") != observed:
             return _report(
                 "failed",
@@ -809,11 +849,13 @@ def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
     store = XiaoxBindingStore(repository)
     checked = set()
     for row in relevant:
-        if not receipt_verified(row):
-            continue  # The existing original-goal verifier rejects unfinished receipts.
-        child = repository.get(str(row.get("child_run_id") or ""))
-        if child is None:
-            raise ValueError("the original development SQL child is unavailable")
+        child_id = row.get("child_run_id")
+        child = repository.get(str(child_id)) if child_id else None
+        if child is None or child.status != "completed":
+            if receipt_verified(row):
+                raise ValueError("the original development SQL child is unavailable")
+            continue
+        # Check source and JUnit drift before model review.
         parent_id = str((child.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
         if not parent_id:
             raise ValueError("development evidence lost its original parent")
@@ -822,8 +864,7 @@ def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
         store._validate_goal(parent, binding.metadata)
         admitted = (binding.metadata.get("calls") or {}).get(row.get("call_id")) or {}
         if (
-            child.status != "completed"
-            or child.user_id != parent.user_id
+            child.user_id != parent.user_id
             or tenant_id_of_run(child) != tenant_id_of_run(parent)
             or mod_id_of_run(child) != mod_id_of_run(parent)
             or (child.metadata.get("task_context") or {}).get("task_id") != row.get("child_task_id")

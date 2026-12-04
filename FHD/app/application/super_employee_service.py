@@ -143,8 +143,6 @@ class SuperEmployeeService:
             ConversationPorts(
                 data_dir=lambda: Path(get_app_data_dir()),
                 workspace=lambda ctx: self._cli_workspace(ctx),
-                git=lambda cwd, *args, **kwargs: self._git(cwd, *args, **kwargs),
-                is_git_repo=lambda cwd: self._is_git_repo(cwd),
                 get_session=lambda key: self._session_get(key),
                 set_session=lambda key, value: self._session_set(key, value),
                 run_idle=lambda cmd, cwd, idle, cap: self._run_cli_idle(cmd, cwd, idle, cap),
@@ -205,8 +203,6 @@ class SuperEmployeeService:
                 task_reply=lambda task: self._para_task_status_reply(task),
                 fetch_task=lambda task: self._fetch_para_task(task),
                 direct_reply=lambda text: self._direct_reply_body(text),
-                should_reply=lambda text, ctx: self._should_reply_with_cli(text, ctx),
-                compose_reply=lambda text, ctx: self._compose_direct_chat_reply(text, ctx),
                 refresh=lambda row, task: self._refresh_dispatcher_row(row, task),
                 upsert_result=lambda **kwargs: self._upsert_result_messages(**kwargs),
                 write_rows=lambda rows: self._write_all_message_rows(rows),
@@ -300,6 +296,14 @@ class SuperEmployeeService:
     def invoke(
         self, *, user_id: int, message: str, context: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        from .super_employee.canonical import submit
+
+        return submit(self, user_id=user_id, message=message, context=context)
+
+    def _invoke_native(
+        self, *, user_id: int, message: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """One external attempt, called only inside the registered core tool handler."""
         ctx = dict(context) if isinstance(context, dict) else {}
         request_id = str(ctx.get("request_id") or uuid.uuid4().hex)
         with self._messages.dispatch_lock(user_id, request_id):
@@ -526,6 +530,27 @@ class SuperEmployeeService:
     async def invoke_stream(
         self, *, user_id: int, message: str, context: dict[str, Any] | None = None
     ) -> AsyncIterator[dict[str, Any]]:
+        """Project the same durable run; waiting for approval never starts a native CLI."""
+        from .super_employee.canonical import submit
+
+        result = await asyncio.to_thread(
+            submit, self, user_id=user_id, message=message, context=context, stream=True
+        )
+        if result.get("error_code") and not result.get("run_id"):
+            yield {"type": "error", **result}
+            return
+        state = str(result.get("execution_state") or "unknown")
+        yield {
+            "type": "status",
+            "text": state,
+            "run_id": result.get("run_id"),
+            "execution_state": state,
+        }
+        yield {"type": "done", "result": result}
+
+    async def _invoke_native_stream(
+        self, *, user_id: int, message: str, context: dict[str, Any] | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
         """LAN 模式下的流式直答：跳过 Para 派工，直接本地 CLI 执行并逐事件 yield。
 
         yield 事件格式：
@@ -547,7 +572,7 @@ class SuperEmployeeService:
                 previous = self._messages.read_dispatch_request(user_id, request_id)
             if previous and previous.get("dispatch_receipt"):
                 result = await asyncio.to_thread(
-                    self.invoke, user_id=user_id, message=text, context=ctx
+                    self._invoke_native, user_id=user_id, message=text, context=ctx
                 )
                 yield {"type": "done", "result": result}
                 return
@@ -762,9 +787,6 @@ class SuperEmployeeService:
 
     def _session_set(self, key: str, value: dict[str, Any]) -> None:
         return self._sessions.session_set(key, value)
-
-    def _ensure_session_workspace(self, key: str) -> tuple[str | None, str | None]:
-        return self._sessions.ensure_session_workspace(key)
 
     def _run_conversation_turn(self, cli_path: str, text: str, context: dict[str, Any]) -> str:
         return self._sessions.run_conversation_turn(cli_path, text, context)

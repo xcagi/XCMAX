@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 
 from scripts.dev.autonomy_operating_gate import evaluate
-from scripts.dev.autonomy_stability_evidence import RECOVERABLE, STAGES
+from scripts.dev.autonomy_stability_evidence import (
+    PROTOCOL_SCHEMA,
+    RECOVERABLE,
+    STAGES,
+    discover_stability_source,
+)
 
 SHA, ARTIFACT, DEPLOYMENT = "a" * 40, "b" * 64, "c" * 64
 KEY = b"synthetic-unit-fixture-audit-key-never-valid-in-production"
@@ -55,6 +60,13 @@ def fixture_records():
                 "task_id": identity,
                 "goal_sha256": hashlib.sha256(identity.encode()).hexdigest(),
                 "cohort": cohort,
+                "model_id": "fixture-model",
+                "input_sha256": hashlib.sha256(f"input-{identity}".encode()).hexdigest(),
+                "model_configuration_sha256": "1" * 64,
+                "tool_catalog_sha256": "2" * 64,
+                "authorization_policy_sha256": "3" * 64,
+                "operation_ids": [identity],
+                "expected_effects": {identity: [f"effect-{identity}"]},
             }
             actual = {k: v for k, v in plan.items() if k != "cohort"}
             actual.update(
@@ -88,6 +100,11 @@ def fixture_records():
                 verified_at=stamp(NOW - timedelta(minutes=1)),
                 status="PASS",
                 completion_verified=True,
+                delivery_verified=True,
+                business_readback_sha256=hashlib.sha256(
+                    f"readback-{identity}".encode()
+                ).hexdigest(),
+                delivery_receipt_sha256=hashlib.sha256(f"delivery-{identity}".encode()).hexdigest(),
                 recovered=True,
                 recovered_at=stamp(NOW - timedelta(minutes=20)),
                 parent_continued=True,
@@ -100,6 +117,9 @@ def fixture_records():
                     }
                 ],
             )
+            for kind in ("model", "tool", "authorization"):
+                digest = hashlib.sha256(f"{kind}-receipt-{identity}".encode()).hexdigest()
+                actual[f"{kind}_receipt_sha256"] = check[f"{kind}_receipt_sha256"] = digest
             planned.append(plan)
             execution.append(actual)
             verification.append(check)
@@ -173,9 +193,19 @@ def fixture_records():
                 receipt_id=f"receipt-{platform}-{stage}",
                 package_sha256=package,
                 status="PASS",
+                physical=True,
+                emulator=False,
+                signing="signed",
+                build_info_sha=SHA,
+                backend_sha=SHA,
+                ui_sha=SHA,
+                installed_artifact_sha256=package,
+                downloaded_artifact_sha256=package,
             )
     return {
-        "protocol": raw_record("protocol", frozen_at=frozen, captured_at=frozen, rounds=planned),
+        "protocol": raw_record(
+            "protocol", schema=PROTOCOL_SCHEMA, frozen_at=frozen, captured_at=frozen, rounds=planned
+        ),
         "execution": raw_record("execution", rounds=execution),
         "verification": raw_record("verification", rounds=verification),
         "continuity": continuity,
@@ -234,6 +264,80 @@ def verify(root, **kwargs):
     return evaluate(root, SHA, KEY, now=NOW, profile="agent-stability", **kwargs)
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        None,
+        "missing",
+        "other_sha",
+        "expired",
+        "ambiguous",
+        "incomplete_listing",
+        "fork",
+        "pull_request",
+        "rerun_old_artifact",
+        "unfinished",
+        "invalid_digest",
+    ],
+)
+def test_readonly_discovery_never_substitutes_an_old_or_unbound_artifact(mutation):
+    source = {
+        "id": 5,
+        "run_attempt": 2,
+        "repository": {"full_name": "xcagi/XCMAX"},
+        "head_repository": {"full_name": "xcagi/XCMAX"},
+        "head_sha": SHA,
+        "head_branch": "main",
+        "status": "completed",
+        "event": "schedule",
+        "run_started_at": stamp(NOW - timedelta(hours=1)),
+        "updated_at": stamp(NOW),
+    }
+    artifact = {
+        "name": "xcagi-independent-operating-evidence",
+        "expired": False,
+        "digest": "sha256:" + "e" * 64,
+        "created_at": stamp(NOW - timedelta(minutes=10)),
+        "workflow_run": {"id": 5, "head_sha": SHA, "head_branch": "main"},
+    }
+    rows = [artifact]
+    if mutation == "missing":
+        rows = []
+    elif mutation == "other_sha":
+        artifact["workflow_run"]["head_sha"] = "f" * 40
+    elif mutation == "expired":
+        # An older available artifact must not replace the latest expired one.
+        rows.insert(0, {**artifact, "created_at": stamp(NOW - timedelta(hours=2))})
+        artifact["expired"] = True
+    elif mutation == "ambiguous":
+        rows.append(dict(artifact))
+    elif mutation == "fork":
+        source["head_repository"]["full_name"] = "untrusted/fork"
+    elif mutation == "pull_request":
+        source["event"] = "pull_request"
+    elif mutation == "rerun_old_artifact":
+        source["run_started_at"] = stamp(NOW - timedelta(minutes=5))
+    elif mutation == "unfinished":
+        source["status"] = "in_progress"
+    elif mutation == "invalid_digest":
+        artifact["digest"] = ""
+
+    def api(route):
+        if route == "repos/xcagi/XCMAX/actions/runs/5":
+            return source
+        assert route.startswith("repos/xcagi/XCMAX/actions/artifacts?name=")
+        return {
+            "total_count": 1 if mutation == "incomplete_listing" else len(rows),
+            "artifacts": [] if mutation == "incomplete_listing" else rows,
+        }
+
+    if mutation is None:
+        assert discover_stability_source("xcagi/XCMAX", SHA, api) == 5
+    else:
+        with pytest.raises(ValueError):
+            discover_stability_source("xcagi/XCMAX", SHA, api)
+
+
 def test_fixture_only_demonstrates_parser_logic_and_missing_slo_stays_blocked(tmp_path):
     report = verify(write_bundle(tmp_path))
     assert report["status"] == "BLOCKED"
@@ -242,6 +346,129 @@ def test_fixture_only_demonstrates_parser_logic_and_missing_slo_stays_blocked(tm
     assert "levels" not in report
     assert "synthetic-campaign" not in json.dumps(report)
     assert "raw/" not in json.dumps(report)
+
+
+def test_recovery_after_original_task_finished_cannot_pass(tmp_path):
+    def change(data):
+        data["verification"]["rounds"][200]["recovered_at"] = stamp(NOW - timedelta(minutes=5))
+
+    report = verify(write_bundle(tmp_path, change))
+    assert report["checks"]["K03"] == "BLOCKED"
+
+
+def test_soak_fault_before_its_original_task_existed_cannot_pass(tmp_path):
+    def change(data):
+        continuity = data["continuity"]
+        continuity["accepted_task_ids"].append("later-task")
+        continuity["tasks"].append(
+            {
+                **continuity["tasks"][0],
+                "task_id": "later-task",
+                "ledger_receipt_id": "later-receipt",
+                "accepted_at": stamp(NOW - timedelta(minutes=30)),
+            }
+        )
+        continuity["faults"][0]["task_id"] = "later-task"
+
+    report = verify(write_bundle(tmp_path, change))
+    assert report["checks"]["K08"] == "BLOCKED"
+
+
+def recovery_observations(data):
+    for check in data["verification"]["rounds"]:
+        if check["run_id"].startswith("recovery-"):
+            check.update(
+                resumed_task_id=check["task_id"],
+                completed_step_ids_before_fault=["already-written"],
+                completed_step_ids_after_recovery=["already-written", "remaining-step"],
+            )
+
+
+def test_recovery_metrics_do_not_invent_zero_progress_loss_from_legacy_receipts(tmp_path):
+    report = verify(write_bundle(tmp_path))
+    metrics = report["metrics"]["K03"]["recovery_006"]
+    assert report["checks"]["K03"] == "PASS"  # The historical WG11 gate remains 99%.
+    assert metrics["target_status"] == "BLOCKED"
+    assert metrics["observed_success_percent"] == 100
+    assert metrics["identity_samples"] == metrics["progress_samples"] == 0
+    assert metrics["original_task_retention_percent"] is None
+    assert metrics["lost_completed_steps"] is None
+    assert metrics["duplicate_business_effects"] == 0
+
+
+def test_recovery_metrics_come_from_timed_independent_observations(tmp_path):
+    def change(data):
+        recovery_observations(data)
+        data["verification"]["rounds"][200]["recovered_at"] = stamp(NOW - timedelta(minutes=30))
+        data["verification"]["rounds"][201]["recovered_at"] = stamp(NOW - timedelta(minutes=10))
+
+    report = verify(write_bundle(tmp_path, change))
+    metrics = report["metrics"]["K03"]["recovery_006"]
+    assert metrics["target_status"] == "PASS"  # Synthetic arithmetic, not production evidence.
+    assert metrics["target_success_percent"] == 99.9
+    assert metrics["frozen_rounds"] == metrics["successful_recoveries"] == 100
+    assert metrics["duration_samples"] == metrics["identity_samples"] == 100
+    assert metrics["successful_recovery_seconds_mean"] == 1200
+    assert metrics["successful_recovery_seconds_p95"] == 1200
+    assert metrics["successful_recovery_seconds_max"] == 1800
+    assert metrics["original_task_retention_percent"] == 100
+    assert metrics["progress_samples"] == 100
+    assert metrics["lost_completed_steps"] == metrics["duplicate_business_effects"] == 0
+    assert report["status"] == "BLOCKED"  # Missing 30d SLO is still missing.
+
+
+@pytest.mark.parametrize("outcome", ["FAIL", "BLOCKED", "UNKNOWN"])
+def test_recovery_metrics_keep_every_failed_or_unknown_round_in_denominator(tmp_path, outcome):
+    def change(data):
+        recovery_observations(data)
+        data["verification"]["rounds"][200].update(status=outcome, completion_verified=False)
+
+    metrics = verify(write_bundle(tmp_path, change))["metrics"]["K03"]["recovery_006"]
+    assert metrics["frozen_rounds"] == 100
+    assert metrics["successful_recoveries"] == metrics["duration_samples"] == 99
+    assert metrics["observed_success_percent"] == 99
+    assert metrics["target_status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    "change,status,metric,value",
+    [
+        (
+            lambda row: row.update(resumed_task_id="replacement-task"),
+            "FAIL",
+            "original_task_retention_percent",
+            99,
+        ),
+        (
+            lambda row: row.update(completed_step_ids_after_recovery=[]),
+            "FAIL",
+            "lost_completed_steps",
+            1,
+        ),
+        (
+            lambda row: row.pop("completed_step_ids_before_fault"),
+            "BLOCKED",
+            "lost_completed_steps",
+            None,
+        ),
+        (
+            lambda row: row.update(effects=[]),
+            "BLOCKED",
+            "duplicate_business_effects",
+            None,
+        ),
+    ],
+)
+def test_recovery_target_rejects_identity_progress_or_effect_evidence_gaps(
+    tmp_path, change, status, metric, value
+):
+    def mutate(data):
+        recovery_observations(data)
+        change(data["verification"]["rounds"][200])
+
+    measurements = verify(write_bundle(tmp_path, mutate))["metrics"]["K03"]["recovery_006"]
+    assert measurements["target_status"] == status
+    assert measurements[metric] == value
 
 
 @pytest.mark.parametrize(
@@ -279,6 +506,30 @@ def test_exact_success_boundaries_count_unknown_in_fixed_denominator(
         (lambda d: d["execution"]["rounds"].pop(), "K01"),
         (lambda d: d["verification"]["rounds"].append(d["verification"]["rounds"][0]), "K01"),
         (lambda d: d["execution"]["rounds"][0].update(execution_mode="mock"), "K01"),
+        (lambda d: d["execution"]["rounds"][0].update(model_id="unfrozen-model"), "K01"),
+        (lambda d: d["execution"]["rounds"][0].update(model_configuration_sha256="0" * 64), "K01"),
+        (lambda d: d["verification"]["rounds"][0].update(tool_catalog_sha256="0" * 64), "K01"),
+        (lambda d: d["execution"]["rounds"][0].update(input_sha256="0" * 64), "K01"),
+        (lambda d: d["execution"]["rounds"][0].update(operation_ids=["unapproved"]), "K05"),
+        (lambda d: d["execution"]["rounds"][0].update(tool_receipt_sha256="0" * 64), "K01"),
+        (
+            lambda d: d["verification"]["rounds"][0].update(authorization_receipt_sha256="0" * 64),
+            "K05",
+        ),
+        (
+            lambda d: d["verification"]["rounds"][0].update(
+                business_readback_sha256=d["execution"]["rounds"][0]["tool_receipt_sha256"]
+            ),
+            "K05",
+        ),
+        (lambda d: d["verification"]["rounds"][0].pop("delivery_receipt_sha256"), "K06"),
+        (lambda d: d["verification"]["rounds"][0].update(delivery_verified=False), "K06"),
+        (
+            lambda d: d["protocol"]["rounds"][0]["expected_effects"].update(
+                {"basic-0": ["authorized-other-effect"]}
+            ),
+            "K05",
+        ),
         (lambda d: d["execution"]["rounds"][0].update(model_responses=0), "K01"),
         (lambda d: d["execution"]["rounds"][0].update(model_responses=True), "K01"),
         (lambda d: d["execution"]["rounds"][1].update(model_request_ids=["model-basic-0"]), "K01"),
@@ -343,6 +594,17 @@ def test_exact_success_boundaries_count_unknown_in_fixed_denominator(
         (lambda d: d["platforms"]["devices"][2].update(emulator=True), "K10"),
         (lambda d: d["platforms"]["devices"][3].update(signing="no-codesign"), "K10"),
         (lambda d: d["platforms"]["devices"][0].update(backend_sha="f" * 40), "K10"),
+        (lambda d: d["stages"]["android-business"].update(emulator=True), "K10"),
+        (
+            lambda d: d["stages"]["ios-installation"].update(installed_artifact_sha256="0" * 64),
+            "K10",
+        ),
+        (lambda d: d["stages"]["macos-business"].update(ui_sha="0" * 40), "K10"),
+        (lambda d: d["stages"]["windows-signature"].update(signing="unsigned"), "K10"),
+        (
+            lambda d: d["stages"]["windows-download"].update(downloaded_artifact_sha256="0" * 64),
+            "K10",
+        ),
     ],
 )
 def test_unverified_or_inconsistent_evidence_never_passes(tmp_path, change, gate):
@@ -359,6 +621,52 @@ def test_999_handoffs_do_not_meet_1000(tmp_path):
     report = verify(write_bundle(tmp_path, change))
     assert report["checks"]["K04"] == "BLOCKED"
     assert report["metrics"]["K04"]["planned"] == 999
+
+
+def test_historical_protocol_requires_new_collection_without_rewriting_originals(tmp_path):
+    write_bundle(tmp_path, lambda data: data["protocol"].pop("schema"))
+    original = (tmp_path / "raw/protocol.json").read_bytes()
+    report = verify(tmp_path)
+    assert all(report["checks"][f"K{i:02d}"] == "BLOCKED" for i in range(1, 7))
+    assert PROTOCOL_SCHEMA in report["blockers"]["K01"]
+    assert "preserve historical evidence" in report["blockers"]["K01"]
+    assert (tmp_path / "raw/protocol.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("reuse_as_readback", [False, True])
+def test_campaign_authorization_can_be_shared_but_cannot_replace_readback(
+    tmp_path, reuse_as_readback
+):
+    def change(data):
+        for record in ("execution", "verification"):
+            for row in data[record]["rounds"]:
+                row["authorization_receipt_sha256"] = "4" * 64
+        if reuse_as_readback:
+            data["verification"]["rounds"][0]["business_readback_sha256"] = "4" * 64
+
+    report = verify(write_bundle(tmp_path, change))
+    assert (report["checks"]["K05"] == "PASS") is (not reuse_as_readback)
+
+
+@pytest.mark.parametrize("outside", ["before_acceptance", "after_terminal"])
+def test_soak_fault_must_recover_within_its_own_task_lifetime(tmp_path, outside):
+    def change(data):
+        # This task exists in the signed inventory, but not when its fault is
+        # claimed. The long-lived unrelated task keeps the global window valid.
+        task = dict(data["continuity"]["tasks"][0])
+        task.update(task_id="short-task", ledger_receipt_id="short-task-ledger")
+        if outside == "before_acceptance":
+            task["accepted_at"] = stamp(NOW - timedelta(minutes=30))
+        else:
+            task["updated_at"] = stamp(NOW - timedelta(minutes=30))
+        data["continuity"]["tasks"].append(task)
+        data["continuity"]["accepted_task_ids"].append("short-task")
+        data["continuity"]["faults"][0]["task_id"] = "short-task"
+
+    report = verify(write_bundle(tmp_path, change))
+    assert report["checks"]["K07"] == "PASS"
+    assert report["checks"]["K08"] == "BLOCKED"
+    assert "task ledger" in report["blockers"]["K08"]
 
 
 @pytest.mark.parametrize(

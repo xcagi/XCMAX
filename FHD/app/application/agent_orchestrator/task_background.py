@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, cast
 from app.application.agent_orchestrator.artifact_attachment import (
     ArtifactAttachmentMixin,
 )
-from app.application.agent_orchestrator.budget import apply_ai_budget_metadata
 from app.application.agent_orchestrator.run_lifecycle import (
     RunLifecycleMixin,
     requires_retry_reconciliation,
@@ -16,6 +15,7 @@ from app.application.agent_orchestrator.run_lifecycle import (
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
+from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
 
 _WORKER_EXECUTION_FAILED = "worker_execution_failed"
 _WORKER_LEASE_EXPIRED = "worker_lease_expired"
@@ -320,7 +320,7 @@ class BackgroundTaskExecutionMixin:
         *,
         recovered: bool = False,
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
+        run = getattr(self._repo, "get_for_execution", self._repo.get)(run_id)
         if run is None:
             return None
         if requires_retry_reconciliation(run):
@@ -346,7 +346,10 @@ class BackgroundTaskExecutionMixin:
             return cast("AgentRun | None", self._repo.save(run))
         if self._apply_requested_control(run):
             return cast("AgentRun | None", self._repo.get(run_id))
-        from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+        from app.application.agent_runtime.verification_budget import (
+            prepare_child_time,
+            time_budget_write,
+        )
 
         dispatch = run.metadata.get("dispatch")
         dispatch = dict(dispatch) if isinstance(dispatch, dict) else {}

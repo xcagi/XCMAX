@@ -36,6 +36,17 @@ def test_named_quote_answer_stops_at_write_approval():
     assert continued.steps[1].status == "waiting_user"
     assert continued.steps[1].params == {**params, "customer_name": "客户甲"}
     assert continued.tool_calls == []
+    observed = [
+        event.data for event in continued.events if event.event_type == "observation.recorded"
+    ]
+    assert len(observed) == 1
+    assert observed[0]["source"] == "user"
+    assert observed[0]["run_id"] == run.run_id
+    assert observed[0]["owner_id"] == "owner"
+    assert observed[0]["knowledge_kind"] == "fact"
+    assert observed[0]["payload"]["target_node_id"] == "quote"
+    assert observed[0]["payload"]["fields"] == ["customer_name"]
+    assert not observed[0].get("business_effect_verified")
 
 
 def test_unit_confirmation_keeps_a_complete_sales_order():

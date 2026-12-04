@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.db.models.user import Session as HostSession
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -64,6 +65,14 @@ def _shared_scope_uid_zero_2(case_value_1, case_value_2):
         patch(case_value_2, return_value=0),
     ):
         yield None
+
+
+@pytest.fixture
+def mobile_admin(trusted_actor):
+    actor = trusted_actor(user_id=5, role="admin")
+    with actor.factory.begin() as db:
+        db.get(HostSession, actor.session_row_id).account_kind = "admin"
+    return actor
 
 
 @pytest.fixture
@@ -1235,42 +1244,36 @@ class TestMobileAdminCursorSuperEmployeeInvoke:
         assert result.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_value_error(self, m):
-        with _shared_scope_case_0(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.CursorSuperEmployeeService",
-        ) as svc_cls:
+    async def test_value_error(self, m, mobile_admin):
+        with patch.object(m, "CursorSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.side_effect = ValueError("bad")
             result = await m.mobile_admin_cursor_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_recoverable_error(self, m):
+    async def test_recoverable_error(self, m, mobile_admin):
         err_class = _err_class(m)
-        with _shared_scope_case_0(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.CursorSuperEmployeeService",
-        ) as svc_cls:
+        with patch.object(m, "CursorSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.side_effect = err_class("fail")
             result = await m.mobile_admin_cursor_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result.status_code == 500
 
     @pytest.mark.asyncio
-    async def test_success(self, m):
-        with _shared_scope_case_0(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.CursorSuperEmployeeService",
-        ) as svc_cls:
+    async def test_success(self, m, mobile_admin):
+        with patch.object(m, "CursorSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.return_value = {"result": "ok"}
             result = await m.mobile_admin_cursor_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result is not None
 
@@ -2568,40 +2571,43 @@ class TestMobileRelayBindAccount:
 
 class TestMobileRelayCreateTaskSuccess:
     @pytest.mark.asyncio
-    async def test_success(self, m):
+    async def test_success(self, m, mobile_admin):
         body = SimpleNamespace(relay_id="r1", kind="test", payload={"a": 1})
         task = {"task_id": "t1", "status": "pending"}
         with (
-            patch.object(m, "_mobile_user_identity", return_value=(5, "u")),
             patch("app.fastapi_routes.mobile_api_extensions.MobileRelayService") as svc_cls,
         ):
             svc_cls.return_value.create_task.return_value = task
-            result = await m.mobile_relay_create_task(body=body, user=_user(uid=5))
+            result = await m.mobile_relay_create_task(
+                body=body, request=mobile_admin.request, user=_user(uid=5)
+            )
         assert result is not None
 
     @pytest.mark.asyncio
-    async def test_recoverable_error(self, m):
+    async def test_recoverable_error(self, m, mobile_admin):
         err_class = _err_class(m)
         body = SimpleNamespace(relay_id="r1", kind="test", payload={})
         with (
-            patch.object(m, "_mobile_user_identity", return_value=(5, "u")),
             patch("app.fastapi_routes.mobile_api_extensions.MobileRelayService") as svc_cls,
         ):
             svc_cls.return_value.create_task.side_effect = err_class("fail")
-            result = await m.mobile_relay_create_task(body=body, user=_user(uid=5))
+            result = await m.mobile_relay_create_task(
+                body=body, request=mobile_admin.request, user=_user(uid=5)
+            )
         assert result.status_code == 500
 
 
 class TestMobileRelayTaskStatusSuccess:
     @pytest.mark.asyncio
-    async def test_success(self, m):
+    async def test_success(self, m, mobile_admin):
         task = {"task_id": "t1", "status": "done"}
         with (
-            patch.object(m, "_mobile_user_identity", return_value=(5, "u")),
             patch("app.fastapi_routes.mobile_api_extensions.MobileRelayService") as svc_cls,
         ):
             svc_cls.return_value.get_task.return_value = task
-            result = await m.mobile_relay_task_status(task_id="t1", user=_user(uid=5))
+            result = await m.mobile_relay_task_status(
+                task_id="t1", request=mobile_admin.request, user=_user(uid=5)
+            )
         assert result is not None
 
 
@@ -3491,3 +3497,18 @@ class TestMobileModItemsDictBranches:
         ):
             result = m._mobile_mod_items()
         assert len(result) == 100
+
+
+@pytest.mark.parametrize("enterprise", [False, True])
+def test_migrated_management_manifest_keeps_mobile_plane(m, monkeypatch, enterprise):
+    from app.mod_sdk import product_plane
+
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: enterprise)
+    monkeypatch.delenv("XCAGI_ADMIN_MODS_ROOT", raising=False)
+    monkeypatch.delenv("XCAGI_ADMIN_MODS_DIR", raising=False)
+    result = m._admin_employee_manifest("top-architect")
+    if enterprise:
+        assert result == {}
+    else:
+        assert result["id"] == "top-architect"
+        assert result["name"]

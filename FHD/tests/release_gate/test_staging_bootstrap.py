@@ -30,6 +30,7 @@ MODSTORE_DEPLOY_TIER=production
 FHD_DEPLOY_TIER=production
 XCAGI_NEURO_BUS_DEDUP=0
 XCAGI_DATA_DIR=/var/lib/xcagi
+XCAGI_ADMIN_MODS_ROOT=/opt/fhd-full/mods_admin
 MODEL_NAME=existing-platform-model
 XCAGI_GIT_SHA=old-production-identity
 """
@@ -66,8 +67,10 @@ def test_existing_production_values_are_replaced_and_runtime_is_isolated():
     )
     assert value["XCAGI_NEURO_BUS_DEDUP"] == "1"
     assert value["XCAGI_API_PORT"] == "5101"
-    assert value["XCAGI_DATA_DIR"] == value["XCAGI_DESKTOP_DATA_DIR"] == "/var/lib/xcagi-staging"
-    assert value["UPLOAD_FOLDER"] == "/var/lib/xcagi-staging/uploads"
+    data_root = Path("/var/lib/xcagi-staging").resolve()
+    assert value["XCAGI_DATA_DIR"] == value["XCAGI_DESKTOP_DATA_DIR"] == str(data_root)
+    assert value["UPLOAD_FOLDER"] == str(data_root / "uploads")
+    assert value["XCAGI_ADMIN_MODS_ROOT"] == "/opt/fhd-staging/mods_admin"
     assert value["MODEL_NAME"] == "existing-platform-model"
     assert value["XCAGI_GIT_SHA"] == ""
 

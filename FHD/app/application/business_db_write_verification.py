@@ -10,6 +10,224 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.domain.shared_services.tools_workflow_common import _result_record_id as _nested_id
 
 
+def verify_independent_business_read(step, output: dict, context: dict) -> dict:
+    """Re-read the original query through read ports, never the tool dispatcher.
+
+    The comparison includes pagination/counts and the full returned data, so an
+    omitted record or fabricated empty answer cannot pass merely by validating
+    individual returned IDs. A changed database needs a fresh observation.
+    """
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.verification_readback import _report
+    from app.domain.shared_services.auth_service import get_auth_service
+    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+    from app.infrastructure.auth.business_scope_gate import check_owned_business_permission
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.utils.json_safe import json_safe
+
+    params = dict(step.params)
+    entity = str(params.get("entity") if step.tool_id == "business_db" else step.tool_id or "")
+    permission = {
+        "customers": "customer.view",
+        "products": "product.view",
+        "materials": "material.view",
+        "shipment_records": "shipment.view",
+        "sales": "tool.sales.query",
+    }.get(entity)
+    if permission is None:
+        return _report("inconclusive", "result_verifier_unavailable", "business_readback")
+    # Re-authorize with the same live gate the executor used for this read.
+    # The owned-business enterprise SKU check is only required for product
+    # reads; applying it to every entity made a successful customer read look
+    # unverified and blocked the original run.
+    actor = _bound_actor(context)
+    if entity == "products":
+        tenant = check_owned_business_permission(actor, permission)
+    else:
+        if permission not in get_auth_service().get_user_permissions(actor):
+            return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
+        raw_tenant = getattr(actor, "tenant_id", None)
+        if type(raw_tenant) is not int or raw_tenant <= 0:
+            return _report("failed", "result_scope_mismatch", "task_scope")
+        tenant = raw_tenant
+    if str(tenant) != str(context.get("tenant_id") or ""):
+        return _report("failed", "result_scope_mismatch", "task_scope")
+    with tenant_scope(tenant):
+        if step.tool_id == "business_db" and params.get("id") is not None:
+            from app.db.session import get_db
+
+            model, _, _ = _model_config(entity)
+            if type(params["id"]) is not int or params["id"] <= 0:
+                return _report("failed", "result_read_query_invalid", "business_readback")
+            with get_db() as db:
+                record = (
+                    db.query(model)
+                    .filter(model.tenant_id == tenant, model.id == params["id"])
+                    .first()
+                )
+                data = (
+                    [
+                        {
+                            column.name: getattr(record, column.name)
+                            for column in model.__table__.columns
+                        }
+                    ]
+                    if record
+                    else []
+                )
+            expected = {"success": True, "data": json_safe(data)}
+        elif entity == "customers":
+            from app.application import get_customer_app_service
+
+            service = get_customer_app_service()
+            if "id" in params or "customer_id" in params:
+                value = str(
+                    params.get("id")
+                    if params.get("id") is not None
+                    else params.get("customer_id") or ""
+                )
+                if not value.isdecimal() or int(value) <= 0:
+                    return _report("failed", "result_read_query_invalid", "business_readback")
+                raw = service.get_by_id(int(value))
+                expected = {
+                    "success": bool(raw.get("success")),
+                    "data": raw.get("data"),
+                    "raw": raw,
+                }
+            else:
+                keyword = str(
+                    params.get("keyword")
+                    or (params.get("query") if step.tool_id == "business_db" else "")
+                    or params.get("unit_name")
+                    or params.get("customer_name")
+                    or params.get("name")
+                    or ""
+                ).strip()
+                raw = service.get_all(keyword=keyword, page=1, per_page=20)
+                expected = {
+                    "success": bool(raw.get("success")),
+                    "data": raw.get("data", []),
+                    "total": raw.get("total"),
+                    "raw": raw,
+                }
+        elif entity == "products":
+            from app.domain.shared_services.tools_workflow_erp_master import TRIVIAL_MEASURE_UNITS
+            from app.services import get_products_service
+
+            explicit = str(params.get("unit") or params.get("measure_unit") or "").strip()
+            legacy = str(params.get("unit_name") or "").strip()
+            unit = explicit or (legacy if legacy in TRIVIAL_MEASURE_UNITS else "")
+            model_number = (
+                str(params.get("model_number") or params.get("product_code") or "").strip().upper()
+            )
+            keyword = str(
+                params.get("keyword")
+                or (params.get("query") if step.tool_id == "business_db" else "")
+                or params.get("product_name")
+                or params.get("name")
+                or model_number
+                or ""
+            ).strip()
+            raw = get_products_service().get_products(
+                unit_name=unit or None,
+                model_number=model_number or None,
+                keyword=keyword or None,
+                page=1,
+                per_page=20,
+            )
+            expected = {
+                "success": bool(raw.get("success")),
+                "data": raw.get("data", []),
+                "raw": raw,
+            }
+        elif entity == "sales":
+            from app.application.sales_app_service import SalesAppService
+
+            expected = SalesAppService().query(
+                status=params.get("status"),
+                customer_id=params.get("customer_id"),
+                customer_name=params.get("customer_name"),
+                keyword=str(params.get("keyword") or params.get("search") or "").strip() or None,
+                page=int(params.get("page") or 1),
+                per_page=int(params.get("per_page") or 20),
+                start_date=params.get("start_date"),
+                end_date=params.get("end_date"),
+                payment_state=params.get("payment_state"),
+                min_amount_exclusive=params.get("min_amount_exclusive"),
+                region=params.get("region"),
+            )
+        elif entity == "materials":
+            from app.application import get_material_application_service
+
+            expected = get_material_application_service().get_all_materials(
+                search=str(
+                    params.get("search")
+                    or params.get("keyword")
+                    or (params.get("query") if step.tool_id == "business_db" else "")
+                    or ""
+                ).strip(),
+                category=str(params.get("category") or "").strip() or None,
+                page=int(params.get("page") or 1),
+                per_page=int(params.get("per_page") or 20),
+            )
+        else:
+            from app.bootstrap import get_shipment_application_service_core
+
+            expected = {
+                "success": True,
+                "data": get_shipment_application_service_core().get_shipment_records(
+                    str(params.get("unit") or params.get("unit_name") or "").strip() or None
+                ),
+            }
+    expected = json_safe(expected)
+    if expected.get("success") is not True:
+        return _report("inconclusive", "result_source_unavailable", "business_readback")
+    # A receipt is consumed as a complete evidence object by the goal verifier.
+    # Checking only its data rows would let an executor attach an unobserved
+    # summary/facts field and borrow the rows' independent verification status.
+    # The official read ports may also echo a service envelope as "raw"; that
+    # envelope is not a business fact. Its absence cannot invent records, but
+    # a present envelope must match the independent source, and any other
+    # executor-authored field is still rejected.
+    observed = json_safe(output)
+    # success+data are the published read contract. Official ports may also
+    # echo total/raw; when the tool includes those fields they must match the
+    # independent source, but omitting them cannot invent or drop rows because
+    # the complete data list is still compared.
+    required_keys = ("success", "data")
+    unexpected = sorted(set(observed) - set(expected))
+    required_match = all(key in observed for key in required_keys) and canonical_hash(
+        {key: observed[key] for key in required_keys}
+    ) == canonical_hash({key: expected[key] for key in required_keys})
+    optional_mismatch = any(
+        key in observed and observed[key] != expected.get(key)
+        for key in expected
+        if key not in required_keys
+    )
+    full_match = canonical_hash(observed) == canonical_hash(expected)
+    matches = required_match and not optional_mismatch and not unexpected
+    return _report(
+        "verified" if matches else "inconclusive",
+        "result_verified"
+        if matches
+        else "result_unverified_fields"
+        if unexpected
+        else "result_readback_changed",
+        "business_readback",
+        tenant_id=str(tenant),
+        entity=entity,
+        query_sha256=canonical_hash(step.params),
+        observed_sha256=canonical_hash(observed),
+        current_sha256=canonical_hash(expected),
+        verification_scope="complete_returned_result",
+        verified_fields=(
+            sorted(expected) if full_match and matches else sorted(required_keys) if matches else []
+        ),
+        unexpected_fields=unexpected,
+        business_fact_verified=matches,
+    )
+
+
 def _normalized_fields(payload: dict[str, Any]) -> dict[str, Any]:
     nested = payload.get("changes")
     if not isinstance(nested, dict):

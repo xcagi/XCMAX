@@ -514,6 +514,37 @@ class TestShipmentOrdersRouterBranches:
             unit_name="Co", products=self._products(), date=None
         )
 
+    def test_generate_registers_run_artifact(self, tmp_path, monkeypatch):
+        from openpyxl import Workbook
+
+        out_dir = tmp_path / "tenants" / "7" / "shipment_outputs"
+        out_dir.mkdir(parents=True)
+        target = out_dir / "发货单_26-12-00002A.xlsx"
+        book = Workbook()
+        book.active.append(["model_number", "quantity_tins"])
+        book.save(target)
+        book.close()
+        svc = self._svc()
+        svc.generate_shipment_document.return_value = {"success": True, "file_path": str(target)}
+        monkeypatch.setattr(
+            "app.utils.path_io.path_utils.get_shipment_output_dir", lambda: str(out_dir)
+        )
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.artifact_files.get_app_data_dir",
+            lambda: str(tmp_path),
+        )
+        with patch("app.bootstrap.get_shipment_application_service_core", return_value=svc):
+            result = _registered_router_shipment_orders(
+                "generate",
+                {"unit_name": "Co", "products": self._products()},
+                {"run_id": "run_test", "tenant_id": 7},
+                "admin",
+                "",
+            )
+        artifact = result["artifacts"][0]
+        assert artifact["artifact_type"] == "file"
+        assert artifact["uri"] == f"/api/agent/runs/run_test/artifacts/{artifact['artifact_id']}"
+
     def test_generate_missing_unit_name(self):
         result = _registered_router_shipment_orders(
             "generate", {"products": [{"id": 1}]}, {}, "admin", ""

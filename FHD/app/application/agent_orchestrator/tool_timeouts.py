@@ -29,4 +29,9 @@ def tool_timeout_seconds(
 ) -> float:
     """ELT 批次启动后由隔离进程逐文件分配预算。"""
     base = default if default and default > 0 else DEFAULT_TOOL_TIMEOUT_SECONDS
-    return max(base, 90.0) if (tool_id, action) in _BATCH_ACTIONS else base
+    if (tool_id, action) not in _BATCH_ACTIONS:
+        return base
+    files = (params or {}).get("file_paths") or []
+    count = len(files) if isinstance(files, list) else 1
+    # A batch call opens every file in turn; 90s only covers a handful.
+    return max(base, 90.0, 90.0 + 15.0 * max(0, count - 1))

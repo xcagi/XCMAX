@@ -74,14 +74,47 @@ def _reopen(env):
     set_task_execution_repository_for_tests(env["queue"])
 
 
-def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client):
+@pytest.mark.parametrize("status", ["succeeded", "timed_out"])
+def test_late_approval_rejection_preserves_a_canonical_terminal_run(contract_client, status):
+    from app.application.agent_orchestrator.cross_module_chain import reject_cross_module_task
+    from app.application.agent_orchestrator.run_models import AgentRun
+
+    env = contract_client
+    run = AgentRun(str(env["user_id"]), "原任务已结束", status=status)
+    run.metadata["runtime_context"] = {"tenant_id": "1", "task_id": f"terminal-{status}"}
+    env["runs"].save(run)
+    before = env["runs"].get(run.run_id).to_dict()
+    result = reject_cross_module_task(run.run_id, "迟到的审批拒绝")
+    assert result.to_dict() == before
+    assert env["runs"].get(run.run_id).to_dict() == before
+    assert env["queue"].get(run.run_id) is None
+
+
+def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client, monkeypatch):
+    from app.application.agent_orchestrator import cross_module_chain as chain
+    from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
+    from app.db.models.agent import AgentRunRecord
+
     env = contract_client
     task_id = "contract-bound-import"
+    import_products = chain.import_products
+    writes = []
+
+    def import_after_durable_start(db, rows):
+        claim = capture_worker_claim()
+        assert claim is not None
+        assert db.get(AgentRunRecord, claim[0]).status == "running"
+        writes.append(claim[0])
+        return import_products(db, rows)
+
+    monkeypatch.setattr(chain, "import_products", import_after_durable_start)
     created, original = _completed(env, task_id)
     checkpoint = original.metadata["runtime_context"]["cross_module_checkpoint"]
     _reopen(env)
     run = env["runs"].get(original.run_id)
     assert run.to_dict() == original.to_dict()
+    starts = [event for event in run.events if event.event_type == "run.started"]
+    assert len(starts) == 1 and starts[0].data["execution_count"] == 1
     execution = env["queue"].get(run.run_id)
     assert (execution.task_id, execution.user_id, execution.tenant_id) == (
         task_id,
@@ -137,6 +170,7 @@ def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client
     with env["factory"]() as db:
         assert db.query(env["approval_model"]).count() == 1
         assert db.get(env["approval_model"], _approval_id(created)).status == "approved"
+    assert writes == [original.run_id]
 
 
 @pytest.mark.parametrize("fault", ["deleted", "corrupted"])
@@ -225,6 +259,7 @@ def test_approval_handoff_rechecks_permission_before_first_elt_write(contract_cl
             return
         current = env["queue"].get(run_id)
         assert current.state == "running" and current.execution_count == 1
+        assert env["runs"].get(run_id).status == "running"
         assert _product_models(env) == []
         with env["factory"].begin() as db:
             role = db.query(Role).filter_by(name="admin").one()
@@ -250,4 +285,58 @@ def test_approval_handoff_rechecks_permission_before_first_elt_write(contract_cl
         preview = db.get(EltRun, _task_body(env, task_id)["params"]["run_id"])
         assert preview.status == "preview_ready" and preview.executed_rows == 0
         assert not json.loads(preview.receipt_json).get("rows_written")
+        assert db.get(TaskLifecycleRecord, ("cross_module_import", "1", run_id)) is None
+
+
+@pytest.mark.parametrize("fault", ["run_changed", "lease_replaced"])
+def test_cross_module_requires_original_claim_and_running_cas_before_first_effect(
+    contract_client, monkeypatch, fault
+):
+    from app.application.agent_orchestrator.worker_repository import (
+        ClaimedRunRepository,
+        WorkerLeaseLost,
+    )
+    from app.db.models.agent import AgentTaskExecutionRecord
+
+    env = contract_client
+    created = _post_task(env, "contract-start-fence", _models("FENCED")[:2])
+    run_id = created["data"]["run_id"]
+    save = ClaimedRunRepository.save_if_unchanged
+    injected = []
+
+    def change_before_start(repository, candidate, previous):
+        if (
+            candidate.run_id == run_id
+            and previous.status == "queued"
+            and candidate.status == "running"
+        ):
+            assert _product_models(env) == []
+            if fault == "run_changed":
+                concurrent = env["runs"].get(run_id)
+                concurrent.add_event("test.concurrent_observation", "same original run changed")
+                env["runs"].save(concurrent)
+            else:
+                with env["factory"].begin() as db:
+                    db.query(AgentTaskExecutionRecord).filter_by(run_id=run_id).update(
+                        {"lease_expires_at": "2000-01-01T00:00:00+00:00"}
+                    )
+                replacement = env["queue"].claim(
+                    "replacement-worker", lease_seconds=60, run_id=run_id
+                )
+                assert replacement is not None and replacement.execution_count == 2
+            injected.append(run_id)
+        return save(repository, candidate, previous)
+
+    monkeypatch.setattr(ClaimedRunRepository, "save_if_unchanged", change_before_start)
+    with pytest.raises(WorkerLeaseLost):
+        env["client"].post(
+            f"/api/approval/requests/{_approval_id(created)}/approve", json={"opinion": "同意"}
+        )
+    assert injected == [run_id] and _product_models(env) == []
+    original = env["runs"].get(run_id)
+    assert original.status == "queued"
+    assert not any(event.event_type == "run.started" for event in original.events)
+    with env["factory"]() as db:
+        preview = db.get(EltRun, _task_body(env, "contract-start-fence")["params"]["run_id"])
+        assert preview.status == "preview_ready" and preview.executed_rows == 0
         assert db.get(TaskLifecycleRecord, ("cross_module_import", "1", run_id)) is None

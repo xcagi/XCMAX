@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentRun, AgentTaskSummary } from '@/api/agentRuns'
-import { activeRunIdOfTask, conversationIdOfTask, groupAgentRunsIntoTasks, taskSummariesToTaskItems } from './agentTaskWorkspaceModel'
+import type { TaskItem } from '@/composables/useChatPersistence'
+import { activeRunIdOfTask, conversationIdOfTask, groupAgentRunsIntoTasks, retainTaskHistory, taskSummariesToTaskItems } from './agentTaskWorkspaceModel'
 
 function run(overrides: Partial<AgentRun> = {}): AgentRun {
   return {
@@ -30,6 +31,24 @@ function run(overrides: Partial<AgentRun> = {}): AgentRun {
 }
 
 describe('groupAgentRunsIntoTasks', () => {
+  it('retains every ongoing or uncertain task while limiting only terminal history', () => {
+    const tasks: TaskItem[] = [
+      { id: 'running', status: 'running', updatedAt: 1 },
+      { id: 'success', status: 'success', updatedAt: 9 },
+      { id: 'paused', status: 'paused', updatedAt: 3 },
+      { id: 'failed', status: 'failed', updatedAt: 5 },
+      { id: 'uncertain', status: 'blocked', updatedAt: 0 },
+      { id: 'cancelled', status: 'cancelled', updatedAt: 4 },
+    ].map(task => ({ type: 'agent', title: task.id, source: 'agent', startedAt: 2, ...task } as TaskItem))
+    const originalOrder = tasks.map(task => task.id)
+    expect(retainTaskHistory(tasks, 4).map(task => task.id)).toEqual(['paused', 'uncertain', 'running', 'success'])
+    expect(retainTaskHistory(tasks, 1).map(task => task.id)).toEqual(['paused', 'uncertain', 'running'])
+    expect(retainTaskHistory(tasks, -1).map(task => task.id)).toEqual(['paused', 'uncertain', 'running'])
+    expect(retainTaskHistory(tasks, 10).map(task => task.id)).toEqual(['paused', 'uncertain', 'running', 'success', 'failed', 'cancelled'])
+    expect(tasks.map(task => task.id)).toEqual(originalOrder)
+    expect(retainTaskHistory([], 4)).toEqual([])
+  })
+
   it('groups multiple runs in one conversation into one durable task', () => {
     const first = run()
     const second = run({
@@ -103,6 +122,17 @@ describe('groupAgentRunsIntoTasks', () => {
 
     expect(task.status).toBe('success')
     expect(task.progress).toBeUndefined()
+  })
+
+  it('carries the current run dimensions without turning a waiting input into approval', () => {
+    const phases = { execution_status: 'completed', approval_status: 'approved', verification_status: 'failed', delivery_status: 'withheld' }
+    const [task] = groupAgentRunsIntoTasks([run({ ...phases, status: 'blocked' })])
+    expect(task.payload?.stateDimensions).toEqual(phases)
+    expect(task.payload?.capabilities).toMatchObject({ approve: false })
+    const [waiting] = groupAgentRunsIntoTasks([run({ status: 'waiting_user' })])
+    expect(waiting.payload?.capabilities).toMatchObject({ approve: false })
+    const [approval] = groupAgentRunsIntoTasks([run({ status: 'waiting_user', approval_status: 'pending' })])
+    expect(approval.payload?.capabilities).toMatchObject({ approve: true })
   })
 
   it('maps every runtime lifecycle state to a stable task state and stage', () => {
@@ -321,5 +351,34 @@ describe('groupAgentRunsIntoTasks', () => {
 
     expect(task.progress).toBe(42)
     expect(task.payload?.serverBacked).toBe(true)
+  })
+
+  it('orders independent server task snapshots by their own update without inferring completion', () => {
+    const base = { user_id: '7', source: 'agent', task_type: 'agent', attempt: 1, run_count: 1 }
+    const tasks = taskSummariesToTaskItems([
+      { ...base, task_id: 'older', title: '较早结果', status: 'completed', updated_at: '2026-08-10T08:00:00Z' },
+      { ...base, task_id: 'newer', title: '待核对结果', status: 'unknown', updated_at: '2026-08-10T09:00:00Z' },
+    ])
+    expect(tasks.map(task => [task.id, task.status])).toEqual([
+      ['agent_task_newer', 'blocked'], ['agent_task_older', 'success'],
+    ])
+    expect(tasks[0].payload?.rawRunStatus).toBe('unknown')
+    expect(tasks[0].payload?.stateDimensions).toEqual({
+      execution_status: 'unknown', approval_status: 'unknown', verification_status: 'unknown', delivery_status: 'unknown',
+    })
+  })
+
+  it('keeps task files from a lightweight snapshot that has no run payload', () => {
+    const artifact = {
+      artifact_id: 'xlsx_1', artifact_type: 'file', name: '发货单.xlsx',
+      uri: '/api/agent/runs/run-child/artifacts/xlsx_1',
+      metadata: { run_id: 'run-child', sha256: 'a'.repeat(64) },
+    }
+    const [task] = taskSummariesToTaskItems([{
+      task_id: 'task-files', user_id: '7', title: '生成发货单', source: 'agent', task_type: 'agent',
+      status: 'completed', attempt: 1, run_count: 1, active_run_id: 'run-parent',
+      metadata: { business_result: { summary: '发货单已生成' }, artifacts: [artifact] },
+    }])
+    expect(task.payload?.artifacts).toEqual([artifact])
   })
 })

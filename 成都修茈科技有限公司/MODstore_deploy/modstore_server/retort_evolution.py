@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from contextlib import contextmanager, nullcontext
@@ -89,7 +90,10 @@ def create_run(
         raise ValueError("改进任务只能使用已绑定的共享产品仓库")
     source = customer_feedback or training_candidate or {}
     lifecycle = (source.get("growthbook") or {}).get("lifecycle") or {}
-    from modstore_server.retort_experiment_surfaces import surface_identity, surface_lock_name
+    from modstore_server.retort_experiment_surfaces import (
+        surface_identity,
+        surface_lock_name,
+    )
 
     surface_lock = (
         run_lock(str(uuid5(NAMESPACE_URL, surface_lock_name(lifecycle))))
@@ -165,6 +169,76 @@ def create_run(
         return row.id
 
 
+def _verify_host_replanning_sources(protocol):
+    # Reuse the installed host's original SQL reader. A service without that
+    # reader/source remains blocked; a static dataset digest is not a readback.
+    from app.application.replanning_evolution import verify_replanning_protocol_sources
+
+    verify_replanning_protocol_sources(protocol)
+
+
+def _run_host_replanning_tick():
+    from app.application.replanning_evolution import run_replanning_candidate_tick
+    from app.infrastructure.neuro_learning import get_learning_store
+
+    return run_replanning_candidate_tick(
+        store=get_learning_store(), max_seconds=60, max_candidates=1
+    )
+
+
+def _optimize_host_replanning(request_id, configured, source_sha):
+    """Consume the original host SQL attempt; never start a second GEPA path."""
+    from modstore_server.retort_github_workspace import _load, _save
+
+    _, effects = _load(request_id)
+    if source := effects.get("training_candidate"):
+        # A submitted candidate already freezes its own replacement and source.
+        # Global RSI configuration cannot replace it with a different surface.
+        return {
+            "engine": "gepa",
+            "surface": source["surface"],
+            "status": "awaiting_source_change_approval",
+            "automatically_applied": False,
+        }
+
+    _verify_host_replanning_sources(configured)
+    module = load_repository_module("retort_engine.evolution_optimizer")
+    seed = module.replanning_seed(configured, source_sha=source_sha)
+    identity = hashlib.sha256(
+        json.dumps(
+            {"protocol": configured, "seed": seed},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+    observed = _run_host_replanning_tick()
+    if observed.get("candidate_id") != identity or observed.get("stage") not in {
+        "candidate_for_review",
+        "no_verified_improvement",
+    }:
+        return {
+            "engine": "gepa",
+            "surface": "replanning_strategy",
+            "status": "blocked",
+            "reason": observed.get("reason", "original_host_attempt_unavailable"),
+            "automatically_applied": False,
+        }
+    result = observed["result"]
+    _verify_host_replanning_sources(configured)
+    _save(
+        request_id,
+        replanning_optimization={
+            "candidate_id": identity,
+            "stage": "measured",
+            "protocol": configured,
+            "result": result,
+        },
+    )
+    return result
+
+
 class ComponentPorts:
     def __init__(self, request_id):
         self.request_id = request_id
@@ -232,7 +306,16 @@ class ComponentPorts:
                 "status": "awaiting_measured_baseline",
                 "automatically_applied": False,
             }
+        surface = None
         try:
+            configured = json.loads(Path(path).read_bytes())
+            surface = configured.get("surface")
+            if surface == "replanning_strategy":
+                # The existing authorization binds this exact source patch and
+                # measured proposal. Host checks/permissions are never components.
+                return _optimize_host_replanning(
+                    self.request_id, configured, protocol["source_sha"]
+                )
             module = load_repository_module("retort_engine.evolution_optimizer")
             return module.optimize_protocol(
                 Path(path), seed={"plan": plan["public_body"]}, reflection_lm=reflect
@@ -243,6 +326,7 @@ class ComponentPorts:
             return {
                 "engine": "gepa",
                 "status": "experiment_failed",
+                **({"surface": surface} if surface == "replanning_strategy" else {}),
                 "error_type": type(exc).__name__,
                 "automatically_applied": False,
             }
@@ -252,6 +336,16 @@ class ComponentPorts:
         from modstore_server.retort_github_workspace import begin_dispatch
         from modstore_server.xiaoc_life_evolution import check_dispatch as check_life_dispatch
 
+        if (state.get("optimization") or {}).get("surface") == "replanning_strategy":
+            from modstore_server.retort_github_workspace import _load
+
+            _, effects = _load(self.request_id)
+            if effects.get("training_candidate"):
+                raise ValueError("replanning dispatch cannot replace a frozen training candidate")
+            attempt = effects.get("replanning_optimization") or {}
+            if attempt.get("stage") != "measured" or attempt.get("result") != state["optimization"]:
+                raise ValueError("replanning dispatch lacks its measured original attempt")
+            _verify_host_replanning_sources(attempt["protocol"])
         check_dispatch(self.request_id, state)
         check_life_dispatch(self.request_id, state)
         return begin_dispatch(self.request_id, state)
@@ -268,10 +362,35 @@ class ComponentPorts:
 
     def delivery(self, state):
         from modstore_server.retort_delivery import collect_delivery
+        from modstore_server.retort_training_candidates import (
+            verify_host_training_source,
+        )
 
-        return collect_delivery(state)
+        result = collect_delivery(state)
+        if result.get("status") == "deployment_verified":
+            try:
+                source = verify_host_training_source(self.request_id, result.get("release_sha"))
+            except ValueError:
+                return {
+                    "status": "waiting_delivery",
+                    "reason": "training_host_release_source_changed",
+                }
+            if source is not None:
+                result["host_decomposition_source"] = source
+        return result
 
     def impact(self, state):
+        if (state.get("optimization") or {}).get("surface") == "replanning_strategy":
+            # A host source release is not a GrowthBook employee exposure. Keep
+            # the original workflow waiting for the independently signed host
+            # acceptance originals instead of converting replay scores to lift.
+            return {
+                "status": "waiting_customer_impact",
+                "reason": "independent_host_replanning_acceptance_required",
+                "source": "autonomy_operating_gate:replanning-evolution",
+                "release_sha": state.get("delivery", {}).get("release_sha"),
+                "verified_at": None,
+            }
         from modstore_server.retort_customer_feedback import read_impact
         from modstore_server.retort_training_candidates import read_training_impact
         from modstore_server.workflow_customer_feedback import customer_refund_impact
@@ -306,6 +425,13 @@ class ComponentPorts:
         return result
 
     def remember(self, state):
+        if (state.get("optimization") or {}).get("surface") == "replanning_strategy" and state.get(
+            "impact", {}
+        ).get("status") not in {
+            "customer_impact_verified",
+            "customer_impact_rejected",
+        }:
+            raise ValueError("independent host replanning impact is required before success memory")
         rejected = state.get("impact", {}).get("status") == "customer_impact_rejected"
         knowledge = {
             "request_id": self.request_id,
@@ -328,7 +454,11 @@ class ComponentPorts:
             row = db.get(RetortEvolutionRun, self.request_id)
             row.knowledge_json = json_dumps(knowledge)
             db.commit()
-        return {"request_id": self.request_id, "recorded": True, "evidence_verified": True}
+        return {
+            "request_id": self.request_id,
+            "recorded": True,
+            "evidence_verified": True,
+        }
 
 
 def advance_run(request_id, *, approval=None, ports=None):
@@ -403,7 +533,10 @@ def advance_run(request_id, *, approval=None, ports=None):
 
 
 def _snapshot(state):
-    return {**state.values, "pending": [i.value for task in state.tasks for i in task.interrupts]}
+    return {
+        **state.values,
+        "pending": [i.value for task in state.tasks for i in task.interrupts],
+    }
 
 
 def _project(request_id, snapshot, error=""):
@@ -419,7 +552,10 @@ def _project(request_id, snapshot, error=""):
                 # transaction's durable request to revisit the impact tail.
                 status=(
                     case(
-                        (RetortEvolutionRun.status == "impact_recheck", "impact_recheck"),
+                        (
+                            RetortEvolutionRun.status == "impact_recheck",
+                            "impact_recheck",
+                        ),
                         else_=status,
                     )
                     if status == "completed"
@@ -459,7 +595,9 @@ def tick():
     request_customer_refund_rechecks()
     # Completed training runs still need the original impact/compensation tail
     # when real post-rollout observations trip the existing stop-loss guard.
-    from modstore_server.retort_training_candidates import request_postpromotion_regression_rechecks
+    from modstore_server.retort_training_candidates import (
+        request_postpromotion_regression_rechecks,
+    )
 
     request_postpromotion_regression_rechecks()
     with get_session_factory()() as db:

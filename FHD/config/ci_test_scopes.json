@@ -58,6 +58,7 @@
         "FHD/app/fastapi_routes/workspace_prefs_routes.py",
         "FHD/app/fastapi_routes/xcmax_admin.py",
         "FHD/app/infrastructure/auth/dependencies.py",
+        "FHD/app/infrastructure/auth/tenant_context.py",
         "FHD/app/security/secrets_redactor.py",
         "FHD/tests/fixtures/goal_verification_task.py",
         "FHD/tests/fixtures/xiaox_goal_review.py",
@@ -447,7 +448,8 @@
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/mac_control_dispatch_api.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_evolution.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_experiment_surfaces.py",
-        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_github_workspace.py"
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_github_workspace.py",
+        "成都修茈科技有限公司/MODstore_deploy/*"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_llm*.py",
@@ -719,6 +721,8 @@
         "FHD/scripts/deploy/fhd-apply-release.sh",
         "FHD/scripts/deploy/fhd-bootstrap-staging-cvm.sh",
         "FHD/scripts/deploy/fhd-install-online-update-cron.sh",
+        "FHD/scripts/deploy/fhd-pack-release.sh",
+        "FHD/scripts/deploy/lib/staging_environment.py",
         "FHD/scripts/deploy/online_update_daemon.py",
         "FHD/scripts/dev/autonomy_stability_evidence.py",
         "FHD/scripts/observability/verify_production_slo_window.py",
@@ -1420,6 +1424,7 @@
       "FHD/tests/test_routes/test_trial_session_authorization.py",
       "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py",
       "FHD/tests/test_ci/test_para_pr_integration.py",
+      "FHD/tests/test_ci/test_integration_receipt.py",
       "FHD/tests/test_ci/test_ai_self_heal_sla.py",
       "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
       "FHD/tests/test_dev/test_push_preflight.py",
@@ -1427,6 +1432,11 @@
     ],
     "postgresql": [
       "FHD/tests/test_application/test_approval_persistence.py"
+    ]
+  },
+  "exact_paths": {
+    "FHD/app/application/agent_orchestrator/decomposition_quality.py": [
+      "tests/test_application/test_run_trace_quality.py"
     ]
   }
 }

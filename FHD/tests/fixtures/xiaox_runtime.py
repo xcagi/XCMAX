@@ -21,36 +21,76 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_goal_review,
     validate_runtime_goal,
 )
+from app.domain.task_lifecycle.goal_review_models import review_obligations
 from app.infrastructure.xiaox import XiaoxTransportConfig
 from app.infrastructure.xiaox.binding import (
     XiaoxBinding,
     XiaoxBindingError,
+    XiaoxBindingStore,
     XiaoxGrant,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory, official_inventory_requirements
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 
 class Store:
     """In-process substitute only for the durable, separately tested bridge API."""
 
-    def __init__(self, *, rows=None, metadata=None):
+    def __init__(self, *, rows=None, metadata=None, goal_kind="read", requirements=None):
         self.run = AgentRun(user_id="71", message="整理销售数据", run_id="run-runtime")
         self.rows = copy.deepcopy(rows or [])
         self.log = []
         self.auth_error = None
         self.child = None
         self._child_references = {}
-        self.review_kind = "read"
+        self.review_kind = goal_kind
         self.review_missing = False
         self.reviews = []
+        self._binding_exists = metadata is not None
         contract = build_goal_contract(self.run)
         self.run.metadata.update(
             runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
         )
+        self.run.metadata["xiaox_runtime"] = {"generation": 0}
+        self.declare_goals(requirements, kind=goal_kind)
         self.repository = SimpleNamespace(get=self.get_run)
         if metadata is not None:
-            self.run.metadata["xiaox_runtime"] = copy.deepcopy(metadata)
+            original_calls = self.run.metadata["xiaox_runtime"]["model_requests"]
+            self.run.metadata["xiaox_runtime"].update(copy.deepcopy(metadata))
+            self.run.metadata["xiaox_runtime"]["model_requests"] = {
+                **original_calls,
+                **copy.deepcopy(metadata.get("model_requests") or {}),
+            }
+
+    def declare_goals(self, requirements=None, *, kind=None):
+        """Declare a fresh test input before simulated business/SDK history exists."""
+        metadata = self.run.metadata["xiaox_runtime"]
+        assert not metadata.get("calls") and not metadata.get("thread_id")
+        assert not any(e.event_type == "runtime.xiaox.started" for e in self.run.events)
+        self.run.llm_calls.clear()
+        self.run.events[:] = [
+            e
+            for e in self.run.events
+            if not e.event_type.startswith(("runtime.goal.", "runtime.model."))
+        ]
+        metadata.pop("model_requests", None)
+        self.run.metadata.pop("runtime_goal_inventory_task", None)
+        request = (self.run.metadata.get("runtime_goal_contract") or {}).get("request") or {}
+        contract = build_goal_contract(
+            self.run,
+            attachments=request.get("attachments"),
+            context_evidence=request.get("context_evidence"),
+        )
+        self.run.metadata.update(
+            runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
+        )
+        if kind is not None:
+            self.review_kind = kind
+        return freeze_inventory(
+            self.run,
+            requirements or official_inventory_requirements(self.run, kind=self.review_kind),
+        )
 
     def get_run(self, run_id):
         if run_id == self.run.run_id or self.child is not None:
@@ -79,7 +119,7 @@ class Store:
         return copy.deepcopy(self._child_references[run_id])
 
     def reconcile_active_time(self, run_id):
-        from app.application.agent_orchestrator.budget import fold_runtime_time
+        from app.application.agent_runtime.verification_budget import fold_runtime_time
 
         return self.update(
             run_id, lambda run, metadata: fold_runtime_time(self.repository, run, metadata)
@@ -87,7 +127,7 @@ class Store:
 
     def get(self, run_id):
         assert run_id == self.run.run_id
-        if "xiaox_runtime" not in self.run.metadata:
+        if not self._binding_exists or "xiaox_runtime" not in self.run.metadata:
             raise XiaoxBindingError("binding_missing", "no binding yet")
         return XiaoxBinding(copy.deepcopy(self.run))
 
@@ -107,6 +147,7 @@ class Store:
             "runtime_config": runtime_config,
             "revoked": False,
         }
+        self._binding_exists = True
         return XiaoxGrant(self.get(run_id), "mcp-token", "model-token")
 
     def authenticate(self, token, audience="mcp"):
@@ -121,16 +162,40 @@ class Store:
         return self.get(run_id)
 
     def _validate_current(self, run, metadata, generation):
-        assert metadata["generation"] == generation
-        validate_runtime_goal(run)
+        if metadata["generation"] != generation:
+            raise XiaoxBindingError("token_invalid", "原运行授权已被更新")
+        # Match the host's first-admission exception; existing evidence still
+        # requires its original goal, including after that goal was removed.
+        if (
+            run.metadata.get("runtime_goal_contract")
+            or metadata.get("calls")
+            or run.metadata.get("runtime_goal_digest")
+        ):
+            validate_runtime_goal(run)
         if self.auth_error:
             raise XiaoxBindingError(self.auth_error, "authority revoked")
 
-    def update(self, run_id, fn):
+    record_runtime_event = XiaoxBindingStore.record_runtime_event
+    begin_runtime_attempt = XiaoxBindingStore.begin_runtime_attempt
+
+    def update(self, run_id, fn, *, generation=None, guard=None):
         current = copy.deepcopy(self.run)
+        if generation is not None:
+            self._validate_current(current, current.metadata["xiaox_runtime"], generation)
+        if guard is not None:
+            guard(None, current, current.metadata["xiaox_runtime"], True)
         fn(current, current.metadata["xiaox_runtime"])
         self.run = current
         return self.get(run_id)
+
+    def publication_error_in_session(
+        self, _db, run, metadata, *, generation=None, credential_current=None
+    ):
+        try:
+            self._validate_current(run, metadata, generation)
+        except XiaoxBindingError as exc:
+            return exc
+        return None
 
     def receipt_snapshot(self, _run_id):
         rows = copy.deepcopy(self.rows)
@@ -209,7 +274,20 @@ class Transport:
         self.inputs.append(text if goal_feedback is None else goal_feedback)
         self.schemas.append(output_schema)
         self.active.set()
-        for item in self.events:
+        # Native turn/start returns a fresh identity for each host feedback turn.
+        # Preserve deliberately foreign identities used by negative tests.
+        prior_turns = self.store.run.metadata["xiaox_runtime"].get("lifecycle", {}).get("turns", {})
+        sequence = len(prior_turns) + 1
+        turn_id = "turn-one" if sequence == 1 else f"turn-{sequence}"
+        for original in self.events:
+            item = copy.deepcopy(original)
+            if item.get("turn_id") == "turn-one":
+                item["turn_id"] = turn_id
+                payload = item.get("payload") or {}
+                if payload.get("turnId") == "turn-one":
+                    payload["turnId"] = turn_id
+                if (payload.get("turn") or {}).get("id") == "turn-one":
+                    payload["turn"]["id"] = turn_id
             yield item
         if self.error:
             raise self.error
@@ -265,14 +343,14 @@ def setup_runtime(tmp_path, monkeypatch):
             else {
                 "goals": [
                     {
-                        "goal_id": "original",
-                        "source_id": "request",
-                        "source": binding.run.message,
-                        "kind": store.review_kind,
+                        **{key: item[key] for key in ("goal_id", "source_id", "source", "kind")},
                         "status": "unmet" if store.review_missing else "satisfied",
-                        "evidence_ids": ["response"] if store.review_kind == "reply" else ids,
+                        "evidence_ids": ["response"]
+                        if item["kind"] in {"reply", "constraint"}
+                        else ids,
                         "reason": "Controlled semantic fixture; host validates original receipts",
                     }
+                    for item in review_obligations(contract, goal_answers(binding.run))
                 ],
                 "violations": [],
                 "uncovered_sources": [],
@@ -307,8 +385,6 @@ def setup_runtime(tmp_path, monkeypatch):
 
     def invoke(store, transport, **kwargs):
         stores[store.run.run_id] = store
-        if kwargs.get("completion_mode") == "reply":
-            store.review_kind = "reply"
         return runtime.run_xiaox_agent(
             run_id=store.run.run_id,
             task=store.run.message,
@@ -357,6 +433,20 @@ def receipt(
             "verified": verified,
             "success": success,
             "tool_calls": [call.to_dict()] if status == "completed" else [],
+            # 只读查询的原始核验回执：宿主编译检查冻结输出契约，不代表业务写效果。
+            "verification": {
+                "accepted": True,
+                "status": "not_required",
+                "code": "read_only_output_contract_checked",
+                "checks": [
+                    {
+                        "check_id": "output_schema",
+                        "status": "passed",
+                        "source": "host_tool_contract",
+                        "evidence": {"schema_sha256": "0" * 64},
+                    }
+                ],
+            },
         },
     }
 

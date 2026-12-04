@@ -145,7 +145,7 @@ RSYNC_EXCLUDES=(
   --exclude 'routing_policies/.online_update_state.json'
 )
 
-for item in app XCAGI alembic alembic.ini config mods xcagi_common resources requirements-base.txt requirements.txt pyproject.toml; do
+for item in app XCAGI alembic alembic.ini config mods mods_admin xcagi_common resources requirements-base.txt requirements.txt pyproject.toml; do
   src="$FHD_ROOT/$item"
   if [[ -e "$src" ]]; then
     rsync -a "${RSYNC_EXCLUDES[@]}" "$src" "$STAGING/"

@@ -14,6 +14,8 @@ import pytest
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import gateway
+from app.application.agent_runtime.model_feedback import RoutingScope
+from app.infrastructure.llm.model_router import RoutingRequest
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
     QUALIFICATION_CHECKS,
@@ -82,7 +84,9 @@ def setup_gateway(trusted_actor, tmp_path, monkeypatch):
         from app.application.agent_runtime.goal_admission import prepare_runtime_goal
 
         if not grant.binding.run.metadata.get("runtime_goal_contract"):
-            goal = prepare_runtime_goal(grant.binding, history=kwargs.get("history"))
+            goal = prepare_runtime_goal(
+                grant.binding, history=kwargs.get("history"), repository=store.repository
+            )
             assert not goal.question
 
             def bind_goal(parent, metadata):
@@ -254,7 +258,13 @@ def test_account_configuration_is_resolved_only_after_trusted_identity(setup_gat
     assert denied["ok"] is False
     configure.assert_not_called()
     result = asyncio.run(state.invoke(settings=None))
-    configure.assert_called_once_with(str(state.actor.user_id), previous=None)
+    configure.assert_called_once_with(
+        str(state.actor.user_id),
+        previous=None,
+        task_routing=True,
+        routing_request=RoutingRequest(message="请解释库存含义"),
+        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
+    )
     parent = state.repository.get(result["run_id"])
     assert parent.metadata["runtime_route"] == state.settings.route.runtime_identity()
 
@@ -285,8 +295,119 @@ def test_account_resume_refreshes_only_the_original_public_route(setup_gateway, 
     )
     assert resumed["run_id"] == original["run_id"]
     configure.assert_called_once_with(
-        str(state.actor.user_id), previous=state.settings.route.runtime_identity()
+        str(state.actor.user_id),
+        previous=state.settings.route.runtime_identity(),
+        task_routing=True,
+        routing_request=RoutingRequest(message="请解释库存含义"),
+        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
     )
+
+
+def test_deployed_policy_only_changes_new_tasks_and_survives_sql_reopen(setup_gateway, monkeypatch):
+    from app.application.agent_runtime import instructions
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    state = setup_gateway
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_terminal_metrics.observed_source_sha",
+        lambda: "a" * 40,
+    )
+    original_strategy = instructions.REPLANNING_STRATEGY_PROMPT
+    original = asyncio.run(state.invoke())
+    repository = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
+    parent = repository.get(original["run_id"])
+    frozen = parent.metadata["runtime_decomposition_policy"]
+    prompt = state.calls[-1]["system_prompt"]
+    assert parent.metadata["runtime_decomposition_policy_digest"] == canonical_digest(frozen)
+    assert parent.metadata["_xiaox_developer_instructions"] == prompt
+    assert parent.metadata["runtime_developer_instruction_digest"] == canonical_digest(prompt)
+    assert parent.metadata["runtime_replanning_strategy_digest"] == canonical_digest(
+        original_strategy
+    )
+    assert parent.metadata["runtime_planning_source_sha"] == "a" * 40
+    candidate = copy.deepcopy(frozen)
+    candidate["recommendations"]["granularity"] = (
+        "candidate-specific independently reviewed guidance"
+    )
+    monkeypatch.setattr(instructions, "DECOMPOSITION_POLICY", json.dumps(candidate))
+    monkeypatch.setattr(instructions, "REPLANNING_STRATEGY_PROMPT", "new replanning candidate")
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_terminal_metrics.observed_source_sha",
+        lambda: "b" * 40,
+    )
+    resumed = asyncio.run(
+        state.invoke(
+            run_id=original["run_id"], runtime_context={**state.context, "turn_id": "policy-resume"}
+        )
+    )
+    assert resumed["run_id"] == original["run_id"]
+    assert state.calls[-1]["system_prompt"] == prompt
+    assert repository.get(original["run_id"]).metadata["runtime_decomposition_policy"] == frozen
+    resumed_parent = repository.get(original["run_id"])
+    assert resumed_parent.metadata["runtime_replanning_strategy_digest"] == canonical_digest(
+        original_strategy
+    )
+    assert resumed_parent.metadata["runtime_planning_source_sha"] == "a" * 40
+    fresh = asyncio.run(
+        state.invoke(runtime_context={**state.context, "turn_id": "new-policy-task"})
+    )
+    assert fresh["run_id"] != original["run_id"]
+    assert repository.get(fresh["run_id"]).metadata["runtime_decomposition_policy"] == candidate
+    assert candidate["recommendations"]["granularity"] in state.calls[-1]["system_prompt"]
+    fresh_parent = repository.get(fresh["run_id"])
+    assert fresh_parent.metadata["runtime_replanning_strategy_digest"] == canonical_digest(
+        "new replanning candidate"
+    )
+    assert fresh_parent.metadata["runtime_planning_source_sha"] == "b" * 40
+    assert "new replanning candidate" in state.calls[-1]["system_prompt"]
+
+
+def test_legacy_task_without_policy_does_not_adopt_current_candidate(monkeypatch):
+    from app.application.agent_runtime import instructions
+
+    original = AgentRun(user_id="legacy", message="original")
+    expected = instructions.goal_instructions("original server instructions")
+    monkeypatch.setattr(instructions, "DECOMPOSITION_POLICY", "invalid candidate")
+    assert (
+        gateway._frozen_developer_instructions(original, "original server instructions") == expected
+    )
+
+
+@pytest.mark.parametrize("field", ["runtime_decomposition_policy", "_xiaox_developer_instructions"])
+def test_changed_frozen_policy_or_instructions_block_before_runtime(setup_gateway, field):
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    result = asyncio.run(setup_gateway.invoke())
+    parent = setup_gateway.repository.get(result["run_id"])
+    if field == "runtime_decomposition_policy":
+        parent.metadata[field]["prompt"] = "unreviewed replacement"
+    else:
+        parent.metadata[field] = "unreviewed replacement"
+    with pytest.raises(XiaoxBindingError, match="分解策略或运行指令已变化"):
+        gateway._frozen_developer_instructions(parent, "可信服务器员工说明")
+
+
+@pytest.mark.parametrize(
+    "mutation", ["authority", "duplicate", "nonfinite", "unknown", "oversized"]
+)
+def test_policy_bundle_rejects_authority_fields_and_ambiguous_values(mutation):
+    from app.application.agent_runtime import instructions
+
+    bundle = instructions.parse_decomposition_policy(instructions.DECOMPOSITION_POLICY)
+    if mutation == "authority":
+        bundle["recommendations"]["approved"] = True
+    elif mutation == "unknown":
+        bundle["budget"] = 100000
+    elif mutation == "nonfinite":
+        bundle["prompt"] = float("nan")
+    elif mutation == "oversized":
+        bundle["prompt"] = "a" * 8001
+    else:
+        bundle = instructions.DECOMPOSITION_POLICY.replace(
+            '"protocol":', '"protocol":"forged","protocol":', 1
+        )
+    with pytest.raises(ValueError):
+        instructions.parse_decomposition_policy(bundle)
 
 
 @pytest.mark.parametrize(
@@ -406,7 +527,14 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
     monkeypatch.setattr(gateway, "get_account_runtime_settings", configure)
     staged = asyncio.run(state.invoke(settings=None, start_paused=True))
     assert staged["execution_state"] == "paused"
-    configure.assert_called_once_with(str(state.actor.user_id), previous=None, qualify=False)
+    configure.assert_called_once_with(
+        str(state.actor.user_id),
+        previous=None,
+        qualify=False,
+        task_routing=True,
+        routing_request=RoutingRequest(message="请解释库存含义"),
+        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
+    )
     parent = state.repository.get(staged["run_id"])
     original = state.settings.route.runtime_identity()
     assert parent.metadata["runtime_route"] == original
@@ -429,7 +557,13 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
             runtime_context={**state.context, "turn_id": "start-paused-task"},
         )
     )
-    configure.assert_called_with(str(state.actor.user_id), previous=original)
+    configure.assert_called_with(
+        str(state.actor.user_id),
+        previous=original,
+        task_routing=True,
+        routing_request=RoutingRequest(message="请解释库存含义"),
+        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
+    )
     assert resumed["error_code"] == "runtime_policy_blocked"
     assert resumed["run_id"] == parent.run_id
     assert state.calls == state.servers == []  # Missing qualification still blocks execution.
@@ -441,7 +575,13 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
             runtime_context={**state.context, "turn_id": "start-after-qualified"},
         )
     )
-    configure.assert_called_with(str(state.actor.user_id), previous=original)
+    configure.assert_called_with(
+        str(state.actor.user_id),
+        previous=original,
+        task_routing=True,
+        routing_request=RoutingRequest(message="请解释库存含义"),
+        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
+    )
     assert started["run_id"] == parent.run_id and len(state.calls) == 1
     assert state.calls[0]["runtime_config"]["route_identity"] == original["route_identity"]
 
@@ -747,13 +887,18 @@ def test_legacy_request_identity_blocks_replay_before_qualification(setup_gatewa
     options = {"start_paused": True, "completion_mode": "auto"}
     staged = asyncio.run(state.invoke(**options))
     assert staged["run_id"].startswith("run_codex_")
-    old = state.repository.get(staged["run_id"])
+    previous = state.repository.get(staged["run_id"])
+    old = copy.deepcopy(previous)
     old.intent = "codex.runtime"
     old.metadata["runtime_type"] = "codex"
     old.metadata["codex_runtime"] = old.metadata.pop("xiaox_runtime")
     old.final_output["codex_result"] = old.final_output.pop("xiaox_result")
-    state.repository.save(old)
+    assert state.repository.save_if_unchanged(old, previous)
     snapshot = state.repository.get(old.run_id).to_dict()
+    assert "xiaox_runtime" not in snapshot["metadata"]
+    assert "xiaox_result" not in snapshot["final_output"]
+    assert snapshot["metadata"]["codex_runtime"] == previous.metadata["xiaox_runtime"]
+    assert snapshot["final_output"]["codex_result"] == previous.final_output["xiaox_result"]
     unavailable = Mock(side_effect=AssertionError("legacy replay must not qualify"))
     monkeypatch.setattr(gateway, "runtime_settings", unavailable)
     monkeypatch.setattr(gateway, "get_account_runtime_settings", unavailable)

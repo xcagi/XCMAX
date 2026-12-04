@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 
 import pytest
@@ -12,6 +13,7 @@ from app.application.agent_orchestrator.run_lifecycle import RunLifecycleMixin
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
 
 @pytest.fixture(params=["memory", "sqlite"])
@@ -160,3 +162,87 @@ def test_approval_rejection_is_a_terminal_decision_without_execution(repository,
     assert result.metadata["approval_decision"]["decision"] == "rejected"
     assert not result.tool_calls
     assert state_history(result) == ["waiting_user", "rejected"]
+
+
+@pytest.mark.parametrize("authority", ["missing", "replacement"])
+@pytest.mark.parametrize("loss_at", ["execution", "control"])
+def test_execution_lease_loss_never_writes_or_releases_original_scope(
+    repository, monkeypatch, authority, loss_at
+):
+    service = Lifecycle(repository)
+    run = repository.save(AgentRun("owner", "lost original execution", status="queued"))
+    controls, released, authoritative = [], [], []
+    failure = WorkerLeaseLost("original execution changed")
+
+    def lose_authority():
+        if authority == "missing":
+            repository.clear()
+        else:
+            current = repository.get(run.run_id)
+            current.status, current.error = "failed", "new owner failure"
+            current.metadata["execution"] = {"state": "active", "owner_id": "replacement"}
+            repository.save(current)
+            authoritative.append(repository.get(run.run_id).to_dict())
+        raise failure
+
+    def execute(run, **_):
+        run.status, run.error = "failed", "stale owner failure"
+        if loss_at == "execution":
+            lose_authority()
+
+    def apply_control(run):
+        controls.append(run.run_id)
+        if loss_at == "control":
+            lose_authority()
+        return False
+
+    monkeypatch.setattr(service, "_execute_ready_steps", execute)
+    monkeypatch.setattr(service, "_apply_requested_control", apply_control)
+    monkeypatch.setattr(
+        service, "_release_browser_run_resources", RunLifecycleMixin._release_browser_run_resources
+    )
+    monkeypatch.setattr(
+        "app.application.tools.mcp.registry.release_run_browser_sessions",
+        lambda scope: released.append(scope),
+    )
+    with pytest.raises(WorkerLeaseLost) as caught:
+        service._execute_with_durable_lease(run, runtime_context={})
+    current = repository.get(run.run_id)
+    assert (current.to_dict() if current else None) == (authoritative[0] if authoritative else None)
+    assert caught.value is failure
+    assert controls == ([] if loss_at == "execution" else [run.run_id])
+    assert released == []
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+def test_other_execution_errors_keep_control_idle_and_resource_cleanup(
+    repository, monkeypatch, error_type
+):
+    service = Lifecycle(repository)
+    run = repository.save(AgentRun("owner", "owned execution cleanup", status="queued"))
+    controls, released = [], []
+    failure = error_type("owned execution failed")
+
+    def execute(run, **_):
+        run.status, run.error = "failed", "original failure"
+        raise failure
+
+    monkeypatch.setattr(service, "_execute_ready_steps", execute)
+    monkeypatch.setattr(
+        service, "_apply_requested_control", lambda run: controls.append(run.run_id)
+    )
+    monkeypatch.setattr(
+        service, "_release_browser_run_resources", RunLifecycleMixin._release_browser_run_resources
+    )
+    monkeypatch.setattr(
+        "app.application.tools.mcp.registry.release_run_browser_sessions",
+        lambda scope: released.append(scope),
+    )
+    with pytest.raises(error_type) as caught:
+        service._execute_with_durable_lease(run, runtime_context={})
+    current = repository.get(run.run_id)
+    assert caught.value is failure
+    assert controls == [run.run_id]
+    assert [scope["run_id"] for scope in released] == [run.run_id]
+    assert current.status == "failed" and current.error == "original failure"
+    assert current.metadata["execution"]["state"] == "idle"

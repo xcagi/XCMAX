@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -219,7 +220,7 @@ class TestAppendAutonomyAudit:
         )
         assert row["metadata"] == {"key": "value", "nested": {"num": 42}}
         # 验证 SQLite 中存储的是 JSON 字符串
-        with sqlite3.connect(_db_path()) as conn:
+        with closing(sqlite3.connect(_db_path())) as conn:
             raw = conn.execute(
                 "SELECT metadata_json FROM autonomy_audit_log WHERE action_id = ?",
                 ("meta-dict",),
@@ -458,7 +459,7 @@ class TestListAutonomyAudit:
 
     def test_corrupted_metadata_json_falls_back_to_empty_dict(self):
         # 直接 INSERT 一条 metadata_json 损坏的记录（trigger 仅阻止 UPDATE/DELETE，不阻止 INSERT）
-        with sqlite3.connect(_db_path()) as conn:
+        with closing(sqlite3.connect(_db_path())) as conn:
             conn.execute(
                 "INSERT INTO autonomy_audit_log (action_id, action, risk_level, decision, "
                 "timestamp, outcome, event_type, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -473,6 +474,7 @@ class TestListAutonomyAudit:
                     "not-valid-json{",
                 ),
             )
+            conn.commit()
         rows = list_autonomy_audit(limit=10, action_id="corrupt-meta-2")
         assert len(rows) == 1
         assert rows[0]["metadata"] == {}
@@ -576,7 +578,7 @@ class TestLatestActionEvent:
 
     def test_corrupted_metadata_json_falls_back_to_empty_dict(self):
         # 直接 INSERT 一条 metadata_json 损坏的记录触发 json.loads 异常分支
-        with sqlite3.connect(_db_path()) as conn:
+        with closing(sqlite3.connect(_db_path())) as conn:
             conn.execute(
                 "INSERT INTO autonomy_audit_log (action_id, action, risk_level, decision, "
                 "timestamp, outcome, event_type, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -591,6 +593,7 @@ class TestLatestActionEvent:
                     "not-valid-json{",
                 ),
             )
+            conn.commit()
         result = latest_action_event("corrupt_action")
         assert result is not None
         assert result["metadata"] == {}
@@ -651,7 +654,7 @@ class TestSummarizeAutonomyAudit:
 
     def test_observed_days_with_invalid_first_ts_returns_zero(self):
         # 直接插入一条 first_ts 损坏的记录到 autonomy_audit_log
-        with sqlite3.connect(_db_path()) as conn:
+        with closing(sqlite3.connect(_db_path())) as conn:
             conn.execute(
                 "INSERT INTO autonomy_audit_log (action_id, action, risk_level, decision, "
                 "timestamp, outcome, event_type, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -666,6 +669,7 @@ class TestSummarizeAutonomyAudit:
                     "{}",
                 ),
             )
+            conn.commit()
         summary = summarize_autonomy_audit(days=1)
         # observed_days 在 first_ts 解析失败时应为 0.0
         assert summary["observed_days"] == 0.0

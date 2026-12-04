@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from contextvars import copy_context
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from app.application.tool_execution_deadline import (
     invocation_deadline,
@@ -264,6 +264,7 @@ def run_employee_agent_loop(
     runtime_context: dict[str, Any] | None = None,
     on_event: Callable[[dict[str, Any]], Any] | None = None,
     settings: RuntimeSettings | None = None,
+    completion_mode: Literal["auto", "reply"] = "auto",
 ) -> dict[str, Any]:
     """Delegate the sole model/tool loop to Xiaox without a native fallback."""
     from app.application.agent_runtime.gateway import run_runtime_task
@@ -287,7 +288,7 @@ def run_employee_agent_loop(
             runtime_context=_employee_runtime_context(employee_id, runtime_context, workspace_root),
             history=history,
             input_data=input_data,
-            completion_mode="auto",
+            completion_mode=completion_mode,
             allowed_actions=allowed_actions,
             gate=runtime_gate,
             on_event=on_event,
@@ -307,6 +308,7 @@ def run_agent_handler(
     runtime_context: dict[str, Any] | None = None,
     on_event: Callable[[dict[str, Any]], Any] | None = None,
     settings: RuntimeSettings | None = None,
+    completion_mode: Literal["auto", "reply"] = "auto",
 ) -> dict[str, Any]:
     """委托固定 Xiaox Runtime 执行 agent handler。
 
@@ -338,6 +340,7 @@ def run_agent_handler(
         runtime_context=runtime_context,
         on_event=on_event,
         settings=settings,
+        completion_mode=completion_mode,
     )
 
 

@@ -109,70 +109,11 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
         reopened.authenticate(state.token)
 
 
-@pytest.mark.parametrize(
-    ("gate", "after_grant"),
-    [
-        ("paused", False),
-        ("waiting_auth", False),
-        ("waiting_approval", False),
-        ("unknown", False),
-        ("waiting_approval", True),
-    ],
-)
-def test_clarification_answer_does_not_consume_an_independent_gate(
-    goal_runtime, monkeypatch, gate, after_grant
-):
-    state = goal_runtime
-    state.script = lambda _binding, _text: state.bridge.invoke(
-        state.token, "request_input", {"question": "请确认产品名称。"}
-    )["question"]
-    waiting = asyncio.run(state.invoke())
-    parent = state.repository.get(waiting["run_id"])
-    if gate in {"waiting_auth", "unknown"}:
-        parent.status = "queued"
-        state.repository.save(parent)
-        if gate == "unknown":
-            parent.status = "running"
-            state.repository.save(parent)
-    if after_grant:
-        create = XiaoxBindingStore.create
-
-        def gate_after_grant(store, *args, **kwargs):
-            grant = create(store, *args, **kwargs)
-            latest = state.repository.get(parent.run_id)
-            latest.status = gate
-            state.repository.save(latest)
-            return grant
-
-        monkeypatch.setattr(XiaoxBindingStore, "create", gate_after_grant)
-    else:
-        parent.status = gate
-        state.repository.save(parent)
-    question = copy.deepcopy(parent.metadata["xiaox_runtime"]["waiting_input"])
-    contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
-
-    result = asyncio.run(
-        state.invoke(
-            run_id=parent.run_id,
-            task="first",
-            answer_to_waiting_input=True,
-            runtime_context={**state.actor.context, "turn_id": "answer-with-independent-gate"},
-        )
-    )
-
-    saved = state.repository.get(parent.run_id)
-    assert not result["ok"] and not result["business_completed"]
-    assert saved.status == gate
-    assert saved.metadata["xiaox_runtime"]["waiting_input"] == question
-    assert saved.metadata["runtime_goal_contract"] == contract
-    assert goal_answers(saved) == []
-    assert len(state.transports) == 1 and state.receipts == state.model_requests == []
-
-
 def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime):
     state = goal_runtime
     state.actions = []
     state.reply = "库存表示当前持有的货物数量。"
+    state.inventory_kind = "reply"
     state.review = lambda prompt: fixture_goal_review(prompt, kind="reply")
     result = asyncio.run(state.invoke(task="库存是什么意思？", completion_mode="business"))
     assert result["reply_completed"] is True and result["business_completed"] is False
@@ -351,6 +292,7 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         return "原客户已创建并通过独立读回核验。"
 
     state.script = script
+    state.inventory_kind = "write"
     state.review = lambda prompt: fixture_goal_review(
         prompt, kind="write", status="unmet" if failure == "goal_unmet" else "satisfied"
     )
@@ -510,6 +452,13 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
             "status": "completed",
             "success": True,
             "verified": True,
+            "verification": {
+                "status": "verified",
+                "accepted": True,
+                "checks": [
+                    {"status": "passed", "source": "tool", "evidence": {"effect_committed": True}}
+                ],
+            },
         },
     }
     for row in (read, write):
@@ -543,6 +492,8 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
         }
         parent.final_output["xiaox_result"] = {
             "exit_status": "goal_verification_required",
+            "execution_state": "blocked",
+            "retryable": True,
             "business_receipts": [read, write],
             "failure_stage": "goal_verification",
             "failure_kind": "goal_verification_required",
@@ -558,3 +509,123 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
         assert after["failure_kind"] == "goal_verification_required"
         assert after["failure_reason"] == "仍有原始目标未完成"
         assert after["model_request_attempts"] == 4 and after["active_seconds"] == 12.0
+        assert after["retryable"] is True
+
+        parent.final_output["xiaox_result"]["retryable"] = False
+        frozen = copy.deepcopy(parent.to_dict())
+        assert project_receipt_state(parent, [read, write]) is None
+        changed_read = copy.deepcopy(read)
+        changed_read["state"] = "unknown"
+        changed_read["receipt"].update(status="unknown", outcome="unknown")
+        uncertain = project_receipt_state(parent, [changed_read, write])
+        assert uncertain is not None and uncertain.status == "blocked"
+        assert uncertain.final_output["xiaox_result"]["execution_state"] == "unknown"
+        assert uncertain.final_output["xiaox_result"]["reconciliation_required"] is True
+        assert parent.to_dict() == frozen
+
+
+@pytest.mark.parametrize(
+    ("gate", "after_grant"),
+    [
+        ("paused", False),
+        ("waiting_auth", False),
+        ("waiting_approval", False),
+        ("unknown", False),
+        ("waiting_approval", True),
+        ("waiting_auth", True),
+    ],
+)
+def test_clarification_answer_does_not_consume_an_independent_gate(
+    goal_runtime, monkeypatch, gate, after_grant
+):
+    state = goal_runtime
+    state.script = lambda _binding, _text: state.bridge.invoke(
+        state.token, "request_input", {"question": "请确认产品名称。"}
+    )["question"]
+    waiting = asyncio.run(state.invoke())
+    parent = state.repository.get(waiting["run_id"])
+    if gate in {"waiting_auth", "unknown"}:
+        parent.status = "queued"
+        state.repository.save(parent)
+        if gate == "unknown":
+            parent.status = "running"
+            state.repository.save(parent)
+    if after_grant:
+        create = XiaoxBindingStore.create
+
+        def gate_after_grant(store, *args, **kwargs):
+            grant = create(store, *args, **kwargs)
+            latest = state.repository.get(parent.run_id)
+            latest.status = gate
+            state.repository.save(latest)
+            return grant
+
+        monkeypatch.setattr(XiaoxBindingStore, "create", gate_after_grant)
+    else:
+        parent.status = gate
+        state.repository.save(parent)
+    question = copy.deepcopy(parent.metadata["xiaox_runtime"]["waiting_input"])
+    contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
+
+    result = asyncio.run(
+        state.invoke(
+            run_id=parent.run_id,
+            task="first",
+            answer_to_waiting_input=True,
+            runtime_context={**state.actor.context, "turn_id": "answer-with-independent-gate"},
+        )
+    )
+
+    saved = state.repository.get(parent.run_id)
+    assert not result["ok"] and not result["business_completed"]
+    assert saved.status == gate
+    assert saved.metadata["xiaox_runtime"]["waiting_input"] == question
+    assert saved.metadata["runtime_goal_contract"] == contract
+    assert goal_answers(saved) == []
+    assert len(state.transports) == 1 and state.receipts == state.model_requests == []
+
+
+@pytest.mark.parametrize("gate", ["waiting_approval", "waiting_auth"])
+def test_independent_gate_after_answer_commit_prevents_synchronous_continuation(
+    goal_runtime, monkeypatch, gate
+):
+    state = goal_runtime
+    state.script = lambda _binding, _text: state.bridge.invoke(
+        state.token, "request_input", {"question": "请确认产品名称。"}
+    )["question"]
+    waiting = asyncio.run(state.invoke())
+    original = state.repository.get(waiting["run_id"])
+    contract = copy.deepcopy(original.metadata["runtime_goal_contract"])
+    update = XiaoxBindingStore.update
+    gated = []
+
+    def update_then_gate(store, run_id, mutation, **kwargs):
+        binding = update(store, run_id, mutation, **kwargs)
+        if run_id == original.run_id and not gated and goal_answers(binding.run):
+            previous = state.repository.get(run_id)
+            current = copy.deepcopy(previous)
+            current.status = gate
+            assert state.repository.save_if_unchanged(current, previous)
+            gated.append(state.repository.get(run_id))
+        return binding
+
+    monkeypatch.setattr(XiaoxBindingStore, "update", update_then_gate)
+    result = asyncio.run(
+        state.invoke(
+            run_id=original.run_id,
+            task="first",
+            answer_to_waiting_input=True,
+            runtime_context={**state.actor.context, "turn_id": "gate-after-original-answer"},
+        )
+    )
+
+    saved = state.repository.get(original.run_id)
+    assert len(gated) == 1
+    assert not result["ok"] and not result["business_completed"]
+    assert saved.status == result["execution_state"] == gate
+    assert saved.metadata["runtime_goal_contract"] == contract
+    assert goal_answers(saved) == goal_answers(gated[0])
+    assert goal_answers(saved)[0]["answer"] == "first"
+    assert not saved.metadata["xiaox_runtime"].get("waiting_input")
+    assert not any(event.event_type == "runtime.continuation.queued" for event in saved.events)
+    assert len(state.transports) == 1 and state.receipts == state.model_requests == []

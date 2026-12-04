@@ -2,12 +2,16 @@
 
 from copy import deepcopy
 
+import pytest
+
+from app.infrastructure.xiaox.binding import XiaoxBindingError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_plan_revisions import _failed_native_child
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
+from tests.test_application.test_xiaox_tools import official_customers_output
 
 
-def test_cross_tool_revision_reaches_new_registered_tool(bridge_setup, monkeypatch):
+def test_cross_tool_revision_cannot_expand_frozen_child_scope(bridge_setup, monkeypatch):
     setup = bridge_setup
     child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
     described = setup.bridge.invoke(
@@ -22,12 +26,11 @@ def test_cross_tool_revision_reaches_new_registered_tool(bridge_setup, monkeypat
     )
     args["revision"]["contracts"]["lookup"]["output_schema"] = deepcopy(described["output_schema"])
     args["schema_digests"]["lookup"] = described["schema_digest"]
-    setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
-    result = setup.bridge.orchestrator.execute_dispatched_run(child.run_id)
-    assert result.status == "completed", [
-        (s.node_id, s.status, s.output.get("error_code"), s.error) for s in result.steps
-    ]
-    assert dispatched == ["unavailable", "lookup", "refine"]
+    with pytest.raises(XiaoxBindingError) as error:
+        setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
+    assert error.value.code == "subtask_action_denied"
+    assert setup.store.repository.get(child.run_id).metadata["plan"] == child.metadata["plan"]
+    assert dispatched == ["unavailable"] and not notifications
 
 
 def test_initial_scoped_tool_keeps_its_authorized_schema_binding(bridge_setup, monkeypatch):
@@ -36,7 +39,7 @@ def test_initial_scoped_tool_keeps_its_authorized_schema_binding(bridge_setup, m
 
     def dispatch(tool, action, params):
         dispatched.append((tool, action, params["entity"]))
-        return {"success": True, "data": [{"unit_name": "existing-customer"}]}
+        return official_customers_output(setup.actor, params["keyword"])
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -51,7 +54,7 @@ def test_initial_scoped_tool_keeps_its_authorized_schema_binding(bridge_setup, m
             "tool_id": "business_db",
             "action": "read",
             "call_id": "original-scoped-query",
-            "params": {"entity": "customers"},
+            "params": {"entity": "customers", "keyword": "lookup"},
             "schema_digest": described["schema_digest"],
         },
     )

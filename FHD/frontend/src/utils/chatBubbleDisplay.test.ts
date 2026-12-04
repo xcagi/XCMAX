@@ -5,6 +5,7 @@ import {
   extractToolInvocationChips,
   formatToolInvocationChip,
   hasVisibleChatBubbleBody,
+  plainTextFromMessageContent,
   stripPlannerDisplayMarkers,
   stripToolInvocationLeaks,
   tryParseToolInvocationJson,
@@ -76,5 +77,17 @@ describe('chatBubbleDisplay', () => {
     const raw = '结果【正在调用工具:excel.read】完成'
     expect(stripPlannerDisplayMarkers(raw)).not.toContain('【正在调用工具')
     expect(stripPlannerDisplayMarkers(raw)).toContain('结果')
+  })
+
+  it('formats plainTextFromMessageContent and tool_id chips', () => {
+    expect(plainTextFromMessageContent('  **hi**  ')).toContain('hi')
+    expect(formatToolInvocationChip({ tool_id: 'excel_read', action: 'read' })).toEqual({
+      label: expect.any(String),
+      detail: '读取',
+    })
+    expect(formatToolInvocationChip({ tool: 'excel_read' })).toEqual({
+      label: expect.any(String),
+    })
+    expect(formatToolInvocationChip({})).toEqual({ label: '工具调用' })
   })
 })

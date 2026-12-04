@@ -256,3 +256,88 @@ def test_cancelled_task_cannot_admit_or_observe_late_results(trusted_actor):
     assert error.value.code == "cancelled"
     assert store.get(run.run_id).metadata["tool_invocation_count"] == 1
     assert "tool_observation_history" not in store.get(run.run_id).metadata
+
+
+def test_legacy_sql_observation_digests_survive_restart_without_resetting_limits(trusted_actor):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
+
+    actor = trusted_actor()
+    store, run, grant = make_binding(actor)
+    generation = grant.binding.metadata["generation"]
+    store.claim_call(
+        run.run_id,
+        "original-pending-read",
+        tool_id="customers",
+        action="query",
+        params={},
+        read_only=True,
+        cost_units=2,
+        generation=generation,
+    )
+    legacy = [canonical_digest(["legacy-observation", index]) for index in range(2)]
+
+    def persist_old_format(current, metadata):
+        metadata.update(
+            tool_observation_history=list(legacy),
+            tool_observation_answers=canonical_digest(goal_answers(current)),
+            tool_invocation_count=5,
+            model_requests={"settled-before-upgrade": {"state": "completed", "cost_units": 7}},
+        )
+        current.metadata["ai_cost_units_total"] = 7
+
+    store.update(run.run_id, persist_old_format)
+    before = store.get(run.run_id)
+    assert before.run.metadata["reserved_cost_units"] == 2
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    _observe(reopened, run, grant, 0)
+    after = reopened.get(run.run_id)
+    assert after.metadata["tool_observation_history"][:2] == legacy
+    assert len(after.metadata["tool_observation_history"]) == 3
+    assert isinstance(after.metadata["tool_observation_history"][-1], dict)
+    assert after.metadata["tool_invocation_count"] == 6
+    assert "tool_call_limit" not in after.metadata
+    assert after.metadata["calls"] == before.metadata["calls"]
+    assert after.metadata["model_requests"] == before.metadata["model_requests"]
+    assert after.run.metadata["reserved_cost_units"] == 2
+    assert after.run.metadata["ai_cost_units_total"] == 7
+
+    # Legacy digests cannot supply invented events, but fresh repeated facts
+    # must still trip the new detector after the normal four observations.
+    for index in range(1, 4):
+        _observe(reopened, run, grant, index)
+    stopped = reopened.get(run.run_id)
+    assert stopped.metadata["tool_call_limit"]["signal"] == "repeating_action_observation"
+    assert stopped.metadata["tool_observation_history"][:2] == legacy
+    assert stopped.metadata["tool_invocation_count"] == 9
+    assert stopped.metadata["calls"] == before.metadata["calls"]
+    assert stopped.metadata["model_requests"] == before.metadata["model_requests"]
+    assert stopped.run.metadata["reserved_cost_units"] == 2
+    assert stopped.run.metadata["ai_cost_units_total"] == 7
+    with pytest.raises(XiaoxBindingError) as error:
+        _observe(reopened, run, grant, 4)
+    assert error.value.code == "tool_loop_detected"
+    assert reopened.get(run.run_id).metadata["tool_invocation_count"] == 9
+
+
+@pytest.mark.parametrize("reason", ["tool_loop_detected", "tool_call_budget_exhausted"])
+def test_legacy_history_never_clears_an_existing_sql_stop(trusted_actor, reason):
+    actor = trusted_actor()
+    store, run, grant = make_binding(actor)
+    legacy = ["a" * 64]
+    limit = {"reason": reason, "used_tool_calls": 17}
+    store.update(
+        run.run_id,
+        lambda current, metadata: metadata.update(
+            tool_observation_history=list(legacy),
+            tool_invocation_count=17,
+            tool_call_limit=dict(limit),
+        ),
+    )
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    with pytest.raises(XiaoxBindingError) as error:
+        _observe(reopened, run, grant, 0)
+    assert error.value.code == reason
+    saved = reopened.get(run.run_id)
+    assert saved.metadata["tool_observation_history"] == legacy
+    assert saved.metadata["tool_call_limit"] == limit
+    assert saved.metadata["tool_invocation_count"] == 17

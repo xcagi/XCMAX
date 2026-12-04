@@ -58,7 +58,9 @@ describe('ChatInputToolbar', () => {
   it('shows manual/auto choices when approval toggled on', async () => {
     const wrapper = mountToolbar()
     await wrapper.find('#approvalModeBtn').trigger('click')
-    expect(wrapper.find('.approval-mode__choices').exists()).toBe(true)
+    expect(wrapper.findAll('.approval-mode__choice').map(choice => choice.text())).toEqual([
+      'chat.approvalManual', 'chat.approvalAuto',
+    ])
     expect(wrapper.find('#approvalModeBtn').attributes('aria-pressed')).toBe('true')
   })
 

@@ -152,7 +152,7 @@ def test_uncertain_relay_create_never_falls_back(tmp_path: Path):
 
     svc._mobile_relay_service = Relay
     svc._super_employee_service = forbidden
-    result = svc._invoke_super_employee_task(
+    result = svc._create_super_employee_relay_task(
         employee_id="codex-super-employee",
         task="原工单",
         input_data={"work_order_id": "wo1"},

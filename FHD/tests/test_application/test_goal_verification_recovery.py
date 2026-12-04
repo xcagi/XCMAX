@@ -54,6 +54,12 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
         if fault.startswith("queued_")
         else f"创建客户 {name}"
     )
+    state.inventory_kind = "reply" if reply_only else "write"
+    if fault.startswith("queued_") and not reply_only:
+        state.inventory_requirements = [
+            {"source": f"创建客户 {name}", "kind": "write"},
+            {"source": "解释其业务用途", "kind": "reply"},
+        ]
     if "process_loss" in fault:
         finish = xiaox_runtime.finish_verification
 
@@ -152,16 +158,10 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
             raise httpx.ReadTimeout("injected response loss after request admission")
         value = fixture_goal_review(prompt, kind="reply" if reply_only else "write")
         if fault.endswith("_after_needs_work"):
-            value["goals"].append(
-                {
-                    "goal_id": "missing-explanation",
-                    "source_id": "request",
-                    "source": prompt["original_request"]["text"],
-                    "kind": "reply",
-                    "status": "unmet",
-                    "evidence_ids": [],
-                    "reason": "The original business purpose still needs explaining.",
-                }
+            value["goals"][1].update(
+                status="unmet",
+                evidence_ids=[],
+                reason="The original business purpose still needs explaining.",
             )
         # Metering completes in the real gateway, but the local verifier sees
         # its own deadline elapse before accepting the response. No wall sleep.
@@ -651,7 +651,7 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
     if exhausted == "attempts":
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     else:
-        from app.application.agent_orchestrator.budget import record_runtime_time
+        from app.application.agent_runtime.verification_budget import record_runtime_time
 
         runtime = state.crash_run.metadata["xiaox_runtime"]
         limit = runtime["runtime_config"]["max_active_seconds"]
@@ -710,11 +710,18 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
             )
         damaged_child = child.to_dict()
     elif tamper == "intent":
+        import json
+
+        from app.db.models.agent import AgentRunRecord
+
         call["params"]["unit_name"] = "a-different-business-intent"
         call["fingerprint"] = canonical_digest(
             {key: call[key] for key in ("tool_id", "action", "params")}
         )
-        state.repository.save(parent)
+        with state.actor.factory.begin() as db:
+            db.get(AgentRunRecord, parent.run_id).payload_json = json.dumps(
+                parent.to_dict(), ensure_ascii=False
+            )
     else:
         with state.actor.factory.begin() as db:
             book = SessionBook(db)

@@ -24,6 +24,7 @@ from app.application.agent_orchestrator.tool_spec import invalidate_tool_specs_c
 from app.application.tool_execution_deadline import invocation_deadline
 from app.application.tools.mcp import registry
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 from tests.test_application.test_tool_process_cleanup import assert_owner_exit_reaps_workers
 from tests.test_infrastructure.test_mcp_persistent_sessions import _SERVER
 
@@ -223,6 +224,12 @@ def test_dynamic_children_share_the_original_sql_parent_and_real_worker_generati
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)
+    store.update(
+        parent.run_id,
+        lambda run, _metadata: freeze_inventory(
+            run, [{"source": "Click the observed save button once", "kind": "write"}]
+        ),
+    )
     bridge = XiaoxToolBridge(store, AgentOrchestrator(repository=repository))
 
     def invoke(action, params, identity):

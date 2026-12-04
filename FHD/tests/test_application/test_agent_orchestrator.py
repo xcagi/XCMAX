@@ -7,7 +7,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolated_agent_usage_ledger(tmp_path, monkeypatch):
+def _isolated_agent_usage_ledger(tmp_path, monkeypatch, request):
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
     # These formal graph/event tests mock dispatch in this interpreter; the real spawned
@@ -16,20 +16,16 @@ def _isolated_agent_usage_ledger(tmp_path, monkeypatch):
         "app.application.agent_orchestrator.orchestrator.AgentToolExecutor",
         lambda: SimpleNamespace(execute=AgentToolExecutor().execute),
     )
-    # These orchestration tests use synthetic, unauthenticated actors and a
-    # mocked dispatcher. Real authorization and tenant isolation are tested in
-    # test_product_exists_readonly_contract and test_owned_business_tool_isolation.
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
-        lambda *_args: (None, None),
-    )
-    # Synthetic actors have no live account catalogue. Preserve the exact
-    # registered schemas at this mocked-dispatch boundary; real scoped schema
-    # and revocation checks remain in test_approval_scope_binding.
-    monkeypatch.setattr(
-        "app.application.capability_catalog.authorized_tool_specs",
-        lambda _context, *, include_aiopen=False, specs=None: specs or {},
-    )
+    if "trusted_actor" not in request.fixturenames:
+        # Synthetic dispatch fixtures have no persisted principal or account grants.
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
+            lambda *_args: (None, None),
+        )
+        monkeypatch.setattr(
+            "app.application.capability_catalog.authorized_tool_specs",
+            lambda _context, *, include_aiopen=False, specs=None: specs or {},
+        )
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "model_usage_ledger.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)
@@ -139,7 +135,9 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
             runtime_context={"source": "test"},
         )
 
-    assert run.status == "completed"
+    # Synthetic rows carry no owned independent proof; preserve the tool receipt.
+    assert run.status == "blocked"
+    assert run.final_output["verification"]["accepted"] is False
     assert run.intent == "business_db_read"
     assert len(run.steps) == 1
     assert run.steps[0].status == "completed"
@@ -152,8 +150,8 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
     assert run.tool_calls[0].cost_units == 1
     assert run.metadata["tool_call_count"] == 1
     assert run.metadata["cost_units_total"] == 1
-    assert run.final_output["cost_units_total"] == 1
-    assert run.final_output["node_outputs"][run.steps[0].node_id]["success"] is True
+    assert run.steps[0].output["data"] == [{"model_number": "XG-5003"}]
+    assert run.metadata["verification"]["accepted"] is False
     assert repo.get(run.run_id) is not None
 
     mock_execute.assert_called_once()
@@ -167,11 +165,13 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
     assert "run.created" in event_types
     assert "planner.completed" in event_types
     assert "tool.started" in event_types
-    assert "tool.completed" in event_types
-    assert "run.completed" in event_types
-    completed_event = next(event for event in run.events if event.event_type == "tool.completed")
+    assert "tool.completed" not in event_types
+    assert len([event for event in run.events if event.event_type.startswith("verification.")]) == 1
+    assert "run.completed" not in event_types
+    completed_event = next(
+        event for event in run.events if event.event_type.startswith("verification.")
+    )
     assert completed_event.data["call_id"] == run.tool_calls[0].call_id
-    assert completed_event.data["cost_units"] == 1
 
 
 def test_agent_tool_executor_restores_durable_purchase_tenant_scope():
@@ -321,6 +321,8 @@ def test_agent_tool_executor_preserves_opaque_dataset_tenant_key():
 def test_agent_orchestrator_waits_for_user_on_medium_risk_step():
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.task_models import task_from_run
+    from app.application.agent_orchestrator.unified_task import task_capabilities
 
     repo = InMemoryAgentRunRepository()
     with (
@@ -341,6 +343,9 @@ def test_agent_orchestrator_waits_for_user_on_medium_risk_step():
     assert run.steps[0].risk == "medium"
     assert mock_execute.call_count == 0
     assert "step.waiting_user" in [event.event_type for event in run.events]
+    assert run.to_dict()["approval_status"] == "pending"
+    assert task_from_run(run).to_dict()["attention_state"] == "approval_required"
+    assert task_capabilities(run)["approve"] is True
 
 
 def test_approved_write_without_source_evidence_stays_blocked():

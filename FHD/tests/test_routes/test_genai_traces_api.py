@@ -57,13 +57,23 @@ def client(tmp_path: Path, monkeypatch):
     trace_store.reset_trace_store()
     app = FastAPI()
     app.include_router(router)
-    admin = type("U", (), {"role": "admin", "username": "root"})()
+    admin = type("U", (), {"role": "admin", "tier": "admin", "tenant_id": None})()
     app.dependency_overrides[get_logged_in_user] = lambda: admin
     yield TestClient(app)
     trace_store.reset_trace_store()
 
 
 class TestListTraces:
+    def test_tenant_admin_cannot_read_unattributed_platform_traces(self, client):
+        admin = type("U", (), {"role": "admin", "tier": "admin", "tenant_id": 42})()
+        client.app.dependency_overrides[get_logged_in_user] = lambda: admin
+        assert client.get("/api/admin/genai/traces").json()["data"]["items"] == []
+
+    def test_missing_tenant_admin_is_not_a_global_observer(self, client):
+        admin = type("U", (), {"role": "admin", "username": "unscoped"})()
+        client.app.dependency_overrides[get_logged_in_user] = lambda: admin
+        assert client.get("/api/admin/genai/traces").json()["data"]["items"] == []
+
     def test_admin_gets_items(self, client: TestClient):
         resp = client.get("/api/admin/genai/traces")
         assert resp.status_code == 200

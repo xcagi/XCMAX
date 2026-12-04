@@ -8,10 +8,14 @@ and this parser prove consistency, not the physical truth of an invented record.
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
+from math import ceil
 from pathlib import Path
+from statistics import mean
 from tempfile import TemporaryDirectory
+from typing import Callable
 
 from scripts.dev.autonomy_operating_gate import (
     STABILITY_CHECKS,
@@ -29,6 +33,81 @@ RECOVERABLE = {"process_crash", "network_loss", "timeout", "late_receipt", "dupl
 KINDS = {"protocol", "execution", "verification", "continuity", "service", "platforms"}
 IDENTITY = ("source_sha", "environment", "release_artifact_sha256", "deployment_receipt_sha256")
 STAGES = {"signature", "installation", "download", "business", "upgrade", "rollback"}
+PROTOCOL_SCHEMA = "xcagi.agent_stability_protocol/v2"
+FROZEN_DIGESTS = (
+    "goal_sha256",
+    "input_sha256",
+    "model_configuration_sha256",
+    "tool_catalog_sha256",
+    "authorization_policy_sha256",
+)
+
+
+def discover_stability_source(repository: str, source_sha: str, api: Callable[[str], dict]) -> int:
+    """Find an existing signed bundle; never create evidence or select an older pass."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not re.fullmatch(
+        r"[0-9a-f]{40}", source_sha
+    ):
+        raise ValueError("invalid evidence repository/source identity")
+    name = "xcagi-independent-operating-evidence"
+    artifacts, total = [], None
+    for page in range(1, 101):
+        listing = api(f"repos/{repository}/actions/artifacts?name={name}&per_page=100&page={page}")
+        count, rows = listing.get("total_count"), listing.get("artifacts")
+        if (
+            type(count) is not int
+            or not 0 <= count <= 10000
+            or not isinstance(rows, list)
+            or any(not isinstance(row, dict) for row in rows)
+            or (total is not None and total != count)
+        ):
+            raise ValueError("independent artifact inventory incomplete or changing")
+        total = count
+        artifacts.extend(rows)
+        if len(artifacts) == total:
+            break
+        if not rows or len(artifacts) > total:
+            raise ValueError("independent artifact inventory incomplete or changing")
+    else:
+        raise ValueError("independent artifact inventory exceeds bounded discovery")
+    candidates = [
+        row
+        for row in artifacts
+        if row.get("name") == name
+        and isinstance(row.get("workflow_run"), dict)
+        and row["workflow_run"].get("head_sha") == source_sha
+        and row["workflow_run"].get("head_branch") == "main"
+    ]
+    if not candidates:
+        raise ValueError("no independently signed original bundle for this source SHA")
+    candidate = max(candidates, key=lambda row: _stamp(row.get("created_at")))
+    run_id = candidate["workflow_run"].get("id")
+    if (
+        type(run_id) is not int
+        or run_id <= 0
+        or candidate.get("expired") is not False
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(candidate.get("digest", "")))
+        or sum(row["workflow_run"].get("id") == run_id for row in candidates) != 1
+    ):
+        raise ValueError("latest independent artifact is expired, ambiguous or unbound")
+    run = api(f"repos/{repository}/actions/runs/{run_id}")
+    if not (
+        type(run.get("id")) is int
+        and run["id"] == run_id
+        and run.get("repository", {}).get("full_name") == repository
+        and run.get("head_repository", {}).get("full_name") == repository
+        and run.get("head_branch") == "main"
+        and run.get("head_sha") == source_sha
+        and run.get("status") == "completed"
+        and run.get("event") in {"push", "workflow_dispatch", "schedule"}
+        and type(run.get("run_attempt")) is int
+        and run["run_attempt"] >= 1
+        and _stamp(run.get("run_started_at"))
+        <= _stamp(candidate.get("created_at"))
+        <= _stamp(run.get("updated_at"))
+    ):
+        raise ValueError("latest independent artifact source/attempt provenance mismatch")
+    return run_id
 
 
 def _strings(value: object, name: str, *, empty: bool = False) -> set[str]:
@@ -119,6 +198,10 @@ class Bundle:
 
 def _campaign(data: dict[str, dict], now: datetime) -> list[tuple[dict, dict, dict]]:
     protocol, execution, verification = (data[k] for k in ("protocol", "execution", "verification"))
+    if protocol.get("schema") != PROTOCOL_SCHEMA:
+        raise ValueError(
+            f"requires {PROTOCOL_SCHEMA}; collect new frozen originals, preserve historical evidence"
+        )
     frozen = _stamp(protocol.get("frozen_at"))
     registered = _stamp(protocol.get("captured_at"))
     if frozen > registered:
@@ -133,6 +216,8 @@ def _campaign(data: dict[str, dict], now: datetime) -> list[tuple[dict, dict, di
     if {r["receipt_id"] for r in executed.values()} & {r["receipt_id"] for r in verified.values()}:
         raise ValueError("execution receipt reused as independent verification")
     result = []
+    receipt_digests: set[str] = set()
+    authorization_digests: set[str] = set()
     event_ids: dict[str, set[str]] = {
         key: set()
         for key in (
@@ -145,13 +230,19 @@ def _campaign(data: dict[str, dict], now: datetime) -> list[tuple[dict, dict, di
     }
     for run_id, plan in planned.items():
         actual, check = executed[run_id], verified[run_id]
-        if plan.get("cohort") not in COHORTS or not _digest(plan.get("goal_sha256")):
-            raise ValueError("round lacks frozen cohort/goal")
+        if plan.get("cohort") not in COHORTS or not all(
+            _digest(plan.get(key)) for key in FROZEN_DIGESTS
+        ):
+            raise ValueError("round lacks frozen input/goal/model/tool/authorization fingerprints")
         _text(plan.get("task_id"), "task_id")
         if any(
-            row.get(k) != plan[k] for row in (actual, check) for k in ("task_id", "goal_sha256")
+            row.get(k) != plan[k] for row in (actual, check) for k in ("task_id", *FROZEN_DIGESTS)
         ):
-            raise ValueError("round task identity or frozen goal changed")
+            raise ValueError("round identity or frozen input/configuration/authorization changed")
+        if plan["cohort"] in {"basic", "complex"}:
+            model = _text(plan.get("model_id"), "frozen model identity")
+            if any(row.get("model_id") != model for row in (actual, check)):
+                raise ValueError("round model differs from the frozen model cohort")
         if (
             not registered
             <= _stamp(actual.get("started_at"))
@@ -186,7 +277,48 @@ def _campaign(data: dict[str, dict], now: datetime) -> list[tuple[dict, dict, di
             and type(check["completion_verified"]) is not bool
         ):
             raise ValueError("completion verification must be a boolean or unknown")
-        _strings(actual.get("operation_ids"), "business operation", empty=True)
+        operations = _strings(plan.get("operation_ids"), "frozen business operations", empty=True)
+        if _strings(actual.get("operation_ids"), "business operation", empty=True) != operations:
+            raise ValueError("business intents differ from the frozen authorization")
+        expected_effects = plan.get("expected_effects")
+        if not isinstance(expected_effects, dict) or set(expected_effects) != operations:
+            raise ValueError("frozen authorization lacks expected business effects")
+        for effect_ids in expected_effects.values():
+            _strings(effect_ids, "frozen expected effects", empty=True)
+        # The independent collector validates original source bytes before
+        # signing. These bindings prevent swapping receipts after preregistration.
+        for field, required in (
+            ("model_receipt_sha256", bool(actual.get("model_request_ids"))),
+            ("tool_receipt_sha256", bool(actual.get("tool_call_ids"))),
+            ("authorization_receipt_sha256", bool(operations)),
+        ):
+            if required:
+                digest = actual.get(field)
+                if (
+                    not _digest(digest)
+                    or check.get(field) != digest
+                    or digest in receipt_digests
+                    or (field != "authorization_receipt_sha256" and digest in authorization_digests)
+                ):
+                    raise ValueError("missing, reused or independently unbound execution receipt")
+                (
+                    authorization_digests
+                    if field == "authorization_receipt_sha256"
+                    else receipt_digests
+                ).add(digest)
+        for field, required in (
+            ("business_readback_sha256", bool(operations)),
+            ("delivery_receipt_sha256", actual["claimed_complete"]),
+        ):
+            if required:
+                digest = check.get(field)
+                if (
+                    not _digest(digest)
+                    or digest in receipt_digests
+                    or digest in authorization_digests
+                ):
+                    raise ValueError("missing or reused independent business/delivery receipt")
+                receipt_digests.add(digest)
         result.append((plan, actual, check))
     return result
 
@@ -260,7 +392,7 @@ def _trials(rounds: list[tuple[dict, dict, dict]], cohort: str, metrics: dict) -
                 check.get("recovered") is not True
                 or not _stamp(actual["injected_at"])
                 <= _stamp(check.get("recovered_at"))
-                <= _stamp(check["verified_at"])
+                <= _stamp(actual["finished_at"])
             ):
                 raise ValueError("successful recovery lacks independent timed recovery")
         else:
@@ -291,13 +423,71 @@ def _trials(rounds: list[tuple[dict, dict, dict]], cohort: str, metrics: dict) -
                 raise ValueError("handoff false lock or unverified parent continuation")
     if cohort == "recovery" and fault_types != RECOVERABLE:
         raise ValueError("recoverable fault matrix incomplete")
+    if cohort == "recovery":
+        metrics["recovery_006"] = _recovery_metrics(selected)
     if 100 * passed < percent * len(selected):
         raise ValueError(f"{cohort}: {passed}/{len(selected)} below {percent}%")
 
 
+def _recovery_metrics(rounds: list[tuple[dict, dict, dict]]) -> dict:
+    """Quantify original independent receipts; absent observations remain unknown.
+
+    The 006 target is separate from WG11's existing 99% gate. These are sample
+    measurements, never proof of production deployment or long-run reliability.
+    """
+    passed = [(actual, check) for _, actual, check in rounds if check["status"] == "PASS"]
+    durations = sorted(
+        (_stamp(check["recovered_at"]) - _stamp(actual["injected_at"])).total_seconds()
+        for actual, check in passed
+    )
+    identities, progress = [], []
+    for plan, _, check in rounds:
+        if "resumed_task_id" in check:
+            identities.append(_text(check["resumed_task_id"], "resumed task") == plan["task_id"])
+        before, after = "completed_step_ids_before_fault", "completed_step_ids_after_recovery"
+        if before in check and after in check:
+            progress.append(
+                len(
+                    _strings(check[before], "original completed steps", empty=True)
+                    - _strings(check[after], "recovered completed steps", empty=True)
+                )
+            )
+    retained = sum(identities)
+    lost = sum(progress) if len(progress) == len(rounds) else None
+    try:
+        _effects(rounds, {})
+        duplicate_effects = 0
+    except (ValueError, KeyError, TypeError):
+        duplicate_effects = None
+    result = {
+        "frozen_rounds": len(rounds),
+        "successful_recoveries": len(passed),
+        "observed_success_percent": 100 * len(passed) / len(rounds) if rounds else None,
+        "target_success_percent": 99.9,
+        "duration_samples": len(durations),
+        "successful_recovery_seconds_mean": mean(durations) if durations else None,
+        "successful_recovery_seconds_p95": durations[ceil(0.95 * len(durations)) - 1]
+        if durations
+        else None,
+        "successful_recovery_seconds_max": max(durations) if durations else None,
+        "identity_samples": len(identities),
+        "original_task_retention_percent": 100 * retained / len(identities) if identities else None,
+        "progress_samples": len(progress),
+        "lost_completed_steps": lost,
+        "duplicate_business_effects": duplicate_effects,
+    }
+    if 1000 * len(passed) < 999 * len(rounds) or retained < len(identities) or any(progress):
+        result["target_status"] = "FAIL"
+    elif not rounds or len(identities) != len(rounds) or lost is None or duplicate_effects is None:
+        result["target_status"] = "BLOCKED"
+    else:
+        result["target_status"] = "PASS"
+    return result
+
+
 def _effects(rounds: list[tuple[dict, dict, dict]], metrics: dict) -> None:
     operations, effects = set(), set()
-    for _, actual, check in rounds:
+    for plan, actual, check in rounds:
         expected = _strings(actual["operation_ids"], "business operation", empty=True)
         rows = check.get("effects")
         if not isinstance(rows, list) or any(not isinstance(x, dict) for x in rows):
@@ -310,6 +500,8 @@ def _effects(rounds: list[tuple[dict, dict, dict]], metrics: dict) -> None:
             desired = _strings(
                 effect.get("expected_effect_ids"), "authorized expected effects", empty=True
             )
+            if desired != set(plan["expected_effects"][effect["operation_id"]]):
+                raise ValueError("business verification rewrote the frozen authorized effects")
             found = _strings(effect.get("actual_effect_ids"), "actual effects", empty=True)
             if desired != found or effects & found:
                 raise ValueError("duplicate, missing or unauthorized business effect")
@@ -326,9 +518,11 @@ def _completion(rounds: list[tuple[dict, dict, dict]], metrics: dict) -> None:
         if check.get("completion_verified") is None or check["status"] == "UNKNOWN":
             raise ValueError("unknown verification cannot prove zero false completion")
         if actual["claimed_complete"] and (
-            check["status"] != "PASS" or check.get("completion_verified") is not True
+            check["status"] != "PASS"
+            or check.get("completion_verified") is not True
+            or check.get("delivery_verified") is not True
         ):
-            raise ValueError("completion claimed without independent completion")
+            raise ValueError("completion claimed without independent completion and delivery")
     if not claims:
         raise ValueError("no completion claims independently checked")
 
@@ -390,13 +584,14 @@ def _soak(data: dict, seconds: int, now: datetime, metrics: dict) -> None:
             raise ValueError("72h actual recoverable fault matrix incomplete")
         _strings([fault.get("receipt_id") for fault in faults], "soak fault receipt")
         for fault in faults:
+            task = tasks.get(fault.get("task_id"))
             if (
-                fault.get("task_id") not in tasks
+                task is None
                 or fault.get("recovered") is not True
-                or not start
+                or not max(start, _stamp(task["accepted_at"]))
                 <= _stamp(fault.get("injected_at"))
                 <= _stamp(fault.get("recovered_at"))
-                <= end
+                <= min(end, _stamp(task["updated_at"]))
             ):
                 raise ValueError("72h fault recovery outside observation or task ledger")
 
@@ -471,9 +666,23 @@ def _platforms(bundle: Bundle, data: dict, metrics: dict) -> None:
                 or record.get("device_id") != device["device_id"]
                 or record.get("package_sha256") != package
                 or record.get("status") != "PASS"
+                or record.get("physical") is not True
+                or record.get("emulator") is not False
+                or (stage == "signature" and record.get("signing") != "signed")
+                or (stage == "download" and record.get("downloaded_artifact_sha256") != package)
+                or (
+                    stage in {"installation", "business", "upgrade", "rollback"}
+                    and (
+                        any(
+                            record.get(key) != bundle.payload["source_sha"]
+                            for key in ("build_info_sha", "backend_sha", "ui_sha")
+                        )
+                        or record.get("installed_artifact_sha256") != package
+                    )
+                )
             ):
                 raise ValueError(
-                    "device receipt is duplicated, failed or belongs to another stage/device/artifact"
+                    "device receipt lacks physical/source/artifact binding or is duplicated/failed"
                 )
             used_receipts.add(receipt_id)
     metrics.update(physical_devices=len(devices), verified_stages=len(used_receipts))

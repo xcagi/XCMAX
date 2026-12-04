@@ -81,11 +81,8 @@
 import { ref } from 'vue'
 import { ElIcon } from 'element-plus'
 import { CircleCheck, Document, Loading, Paperclip } from '@element-plus/icons-vue'
-import { useI18n } from 'vue-i18n'
 import { useApprovalMode } from '@/composables/useApprovalMode'
 import { CHAT_WORD_ATTACHMENT_SUFFIX, intakeAcceptAttribute } from '@/utils/documentIntake'
-
-useI18n()
 
 const approvalMode = useApprovalMode()
 

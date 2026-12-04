@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
 from pathlib import Path
@@ -23,12 +24,12 @@ from opentelemetry.sdk._logs.export import (
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import (
-    BatchSpanProcessor,
     SimpleSpanProcessor,
     SpanExporter,
     SpanExportResult,
 )
 
+from app.infrastructure.llm.trace_delivery import BufferedSpanProcessor, delivery_policy
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -37,10 +38,13 @@ logger = logging.getLogger(__name__)
 class _JsonlExporter(LogRecordExporter):
     """The only product-specific sink: preserve the existing queryable JSONL shape."""
 
-    def __init__(self, base_dir: Path, cleanup: Callable[[], None]) -> None:
+    def __init__(
+        self, base_dir: Path, cleanup: Callable[[], None], observed: Callable[[int, bool], None]
+    ) -> None:
         self.base_dir = base_dir
         self.cleanup = cleanup
         self._day: date | None = None
+        self.observed = observed
 
     def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
         try:
@@ -54,8 +58,10 @@ class _JsonlExporter(LogRecordExporter):
                 for record in batch:
                     stream.write(str(record.log_record.body) + "\n")
         except RECOVERABLE_ERRORS:
+            self.observed(len(batch), False)
             logger.warning("genai trace flush failed", exc_info=True)
             return LogRecordExportResult.FAILURE
+        self.observed(len(batch), True)
         return LogRecordExportResult.SUCCESS
 
     def shutdown(self) -> None:
@@ -145,7 +151,11 @@ class TraceStore:
         self._closed = False
         self._log_provider: LoggerProvider | None = None
         self._provider: TracerProvider | None = None
-        self._otlp_processor: BatchSpanProcessor | None = None
+        self._otlp_processor: BufferedSpanProcessor | None = None
+        self._resource: Resource | None = None
+        self._local_lock = threading.Lock()
+        self._local_queued = self._local_written = self._local_failed = 0
+        self._local_last_write = self._local_pending_since = 0.0
 
     # ---- 写入 ----
 
@@ -167,20 +177,33 @@ class TraceStore:
     def _record_local(self, span_dict: dict[str, Any]) -> None:
         with self._lock:
             if self._log_provider is not None:
+                with self._local_lock:
+                    if self._local_queued == self._local_written + self._local_failed:
+                        self._local_pending_since = time.time()
+                    self._local_queued += 1
                 # An immutable body keeps queued records independent of later mutations.
                 self._log_provider.get_logger("xcagi.genai").emit(
                     body=json.dumps(span_dict, ensure_ascii=False, default=str)
                 )
+
+    def _local_result(self, count: int, success: bool) -> None:
+        with self._local_lock:
+            if success:
+                self._local_written += count
+                self._local_last_write = time.time()
+            else:
+                self._local_failed += count
 
     def start(self) -> None:
         with self._lock:
             if self._provider is not None:
                 return
             resource = Resource.create({"service.name": "xcagi.genai"})
+            self._resource = resource
             self._log_provider = LoggerProvider(resource=resource)
             self._log_provider.add_log_record_processor(
                 BatchLogRecordProcessor(
-                    _JsonlExporter(self._base_dir, self.cleanup_expired),
+                    _JsonlExporter(self._base_dir, self.cleanup_expired, self._local_result),
                     max_queue_size=2000,
                     max_export_batch_size=self._max_batch,
                     schedule_delay_millis=1000,
@@ -191,14 +214,16 @@ class TraceStore:
                 SimpleSpanProcessor(_LocalSpanExporter(self._record_local))
             )
             self._closed = False
-            endpoint = (os.environ.get("XCAGI_OTLP_ENDPOINT") or "").strip()
-            if endpoint:
+            policy = delivery_policy()
+            if policy["authorized"]:
+                endpoint = policy["endpoint"]
                 try:
-                    self._otlp_processor = BatchSpanProcessor(
+                    self._otlp_processor = BufferedSpanProcessor(
+                        self._base_dir,
+                        endpoint,
                         self._get_otlp_exporter(endpoint),
-                        max_queue_size=2000,
-                        max_export_batch_size=self._max_batch,
-                        schedule_delay_millis=1000,
+                        self._readable_span,
+                        self._max_batch,
                     )
                     self._provider.add_span_processor(self._otlp_processor)
                 except BOUNDARY_ERRORS:
@@ -234,6 +259,26 @@ class TraceStore:
             if target is not None and not target.force_flush(timeout_millis=5000):
                 logger.warning("genai trace flush deadline exceeded")
 
+    def delivery_health(self) -> dict[str, Any]:
+        """Bounded transport status; never promote telemetry into task evidence."""
+        policy = delivery_policy()
+        result = {key: value for key, value in policy.items() if key != "endpoint"}
+        result.update(local_enabled=not self._closed, pending=0, dropped=0)
+        if self._otlp_processor is not None:
+            result.update(self._otlp_processor.delivery.health())
+        with self._local_lock:
+            pending = max(0, self._local_queued - self._local_written - self._local_failed)
+            result.update(
+                local_queued=self._local_queued,
+                local_persisted=self._local_written,
+                local_failed=self._local_failed,
+                local_pending=pending,
+                last_local_success=self._local_last_write,
+            )
+            if self._local_failed or pending and time.time() - self._local_pending_since > 30:
+                result["error"] = "local_trace_loss_or_stale_queue"
+        return result
+
     # ---- 保留期 ----
 
     def cleanup_expired(self) -> None:
@@ -257,6 +302,7 @@ class TraceStore:
         trace_id: str | None = None,
         model: str | None = None,
         status: str | None = None,
+        tenant_id: str | None = None,
         since: float | None = None,
         until: float | None = None,
         has_guardrail_block: bool | None = None,
@@ -274,6 +320,7 @@ class TraceStore:
                                     trace_id=trace_id,
                                     model=model,
                                     status=status,
+                                    tenant_id=tenant_id,
                                     since=since,
                                     until=until,
                                     has_guardrail_block=has_guardrail_block,
@@ -297,12 +344,15 @@ class TraceStore:
         trace_id: str | None,
         model: str | None,
         status: str | None,
+        tenant_id: str | None = None,
         since: float | None,
         until: float | None,
         has_guardrail_block: bool | None,
     ) -> bool:
         attrs = item.get("attributes") or {}
         if not isinstance(attrs, dict):
+            return False
+        if tenant_id is not None and str(attrs.get("xcagi.tenant_id") or "") != tenant_id:
             return False
         if trace_id and item.get("trace_id") != trace_id:
             return False
@@ -374,7 +424,7 @@ class TraceStore:
                 name=span_dict.get("name") or "chat",
                 context=span_context,
                 parent=parent,
-                resource=self.tracer_provider.resource,
+                resource=self._resource,
                 instrumentation_scope=InstrumentationScope("xcagi.genai"),
                 kind=trace.SpanKind.CLIENT,
                 start_time=started,
@@ -397,10 +447,7 @@ class TraceStore:
     def _get_otlp_exporter(self, endpoint: str) -> SpanExporter:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-        url = endpoint.rstrip("/")
-        if not url.endswith("/v1/traces"):
-            url += "/v1/traces"
-        return OTLPSpanExporter(endpoint=url, timeout=5)
+        return OTLPSpanExporter(endpoint=endpoint, timeout=5)
 
 
 def _otel_attributes(attributes: dict[str, Any]) -> BoundedAttributes:
@@ -449,3 +496,17 @@ def reset_trace_store() -> None:
         if _store is not None:
             _store.stop()
         _store = None
+
+
+def maintain_trace_delivery() -> dict[str, Any]:
+    """Called by the existing dispatcher observer, including when no run is active."""
+    from app.infrastructure.llm.genai_telemetry import trace_enabled
+    from app.infrastructure.observability.metrics import observe_trace_delivery
+
+    if not trace_enabled():
+        return {"local_enabled": False, "reason": "disabled"}
+    store = get_trace_store()
+    store.flush()
+    status = store.delivery_health()
+    observe_trace_delivery(status)
+    return status

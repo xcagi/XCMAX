@@ -676,6 +676,7 @@ def test_xiaox_business_database_read_uses_original_authorized_child(
     dynamic_chat_runtime, monkeypatch, local_tools
 ):
     from app.application.ai_chat_app_service import AIChatApplicationService
+    from app.application.facades.tools_facade import execute_registered_workflow_tool
     from app.infrastructure.tenant_scope import tenant_scope
 
     state = dynamic_chat_runtime
@@ -689,7 +690,7 @@ def test_xiaox_business_database_read_uses_original_authorized_child(
     ]
     state.review = lambda prompt: fixture_goal_review(prompt, kind="read")
     state.reply = "查询结果为空。"
-    dispatch = Mock(return_value={"success": True, "data": [], "total": 0})
+    dispatch = Mock(wraps=execute_registered_workflow_tool)
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )

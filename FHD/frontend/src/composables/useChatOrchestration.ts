@@ -309,7 +309,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   let observedTurn: { turn: ActiveChatTurn; controller: AbortController; message: ChatMessage; checkingReceipt: boolean;
     sessionId: string; revision?: number; isCurrent: () => boolean; retryAt: number; failures: number;
     stream?: AuthenticatedEventStream; reconnectTimer?: number; lastEventId?: string;
-    events: AgentRunEvent[]; seenEvents: Set<string> } | undefined
+    events: AgentRunEvent[]; seenEvents: Set<string>; resyncing: boolean } | undefined
 
   function stopTurnObservation() {
     observedTurn?.controller.abort()
@@ -358,7 +358,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     const observation = { turn, controller, message, checkingReceipt: false, sessionId: scope.sessionId,
       revision: options.revision, isCurrent: () => scope.isCurrent() && options.isCurrent?.() !== false, retryAt: 0, failures: 0,
       events: [] as AgentRunEvent[], seenEvents: new Set<string>(), stream: undefined as AuthenticatedEventStream | undefined,
-      reconnectTimer: undefined as number | undefined, lastEventId: undefined as string | undefined }
+      reconnectTimer: undefined as number | undefined, lastEventId: undefined as string | undefined, resyncing: false }
     observedTurn = observation
     const isCurrent = () => observedTurn === observation && observation.isCurrent() && messages.value.includes(message)
     const connectRunEvents = () => {
@@ -367,7 +367,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       const stream = new AuthenticatedEventStream(url)
       observation.stream = stream
       const reconnect = () => {
-        if (!isCurrent() || observation.stream !== stream) return
+        if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
         stream.close()
         observation.stream = undefined
         void agentTaskRuntime.refreshTasks().catch(() => undefined)
@@ -377,7 +377,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         }, 1500)
       }
       const handle = (raw: Event) => {
-        if (!isCurrent()) return
+        if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
         let event: AgentRunEvent
         try { event = JSON.parse((raw as MessageEvent).data) as AgentRunEvent } catch { return }
         if (event.run_id !== turn.runId || !event.event_id || observation.seenEvents.has(event.event_id)) return
@@ -406,6 +406,32 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         'runtime.model.completed', 'runtime.model.failed', 'runtime.model.failure',
         'runtime.goal.verification.started', 'runtime.goal.verified', 'runtime.xiaox.finished',
         'run.state_changed']) stream.addEventListener(name, handle)
+      stream.addEventListener('stream.resync_required', (raw: Event) => {
+        if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
+        let signal: Record<string, unknown>
+        try { signal = asRecord(JSON.parse((raw as MessageEvent).data)) } catch { return }
+        if (signal.run_id !== turn.runId || signal.resync_required !== true) return
+        observation.resyncing = true
+        stream.close()
+        void (async () => {
+          try {
+            const snapshot = (await agentRunsApi.getRun(turn.runId, controller.signal))?.data
+            if (!isCurrent() || controller.signal.aborted || snapshot?.run_id !== turn.runId || !Array.isArray(snapshot.events)) return
+            if (snapshot.events.some(event => event.run_id !== turn.runId || !event.event_id)) return
+            const baseline = asArray<AgentRunEvent>(snapshot.events).filter(event => event.run_id === turn.runId && event.event_id)
+            observation.events = baseline
+            observation.seenEvents = new Set(baseline.map(event => event.event_id))
+            observation.lastEventId = baseline.at(-1)?.event_id
+            message.agentRunTrace = buildAgentRunTraceFromEvents(baseline, turn.runId)
+            void agentTaskRuntime.refreshTasks().catch(() => undefined)
+          } catch (error) {
+            if (error instanceof ApiError && [401, 403].includes(error.status) && isCurrent()) stopTurnObservation()
+          } finally {
+            observation.resyncing = false
+            reconnect()
+          }
+        })()
+      })
       stream.addEventListener('stream.closed', reconnect)
       stream.addEventListener('stream.unauthorized', () => { if (isCurrent()) stopTurnObservation() })
       stream.onerror = reconnect
@@ -556,7 +582,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     chatSessionActivity.forSession(observation.sessionId).setStatus('review')
   }, { flush: 'post' })
   watch([sessionId, chatIdentity], stopTurnObservation, { flush: 'sync' })
-  onDeactivated(stopTurnObservation)
+  onDeactivated(() => { localViewRevision++; stopTurnObservation() })
   onBeforeUnmount(stopTurnObservation)
   const canonicalTaskBridge = useCanonicalChatTaskBridge({
     sessionId,
@@ -700,13 +726,16 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   const taskTableItems = computed(() => (currentTask.value ? getTaskTableItems(currentTask.value) : []))
   const taskOrderNumber = computed(() => getTaskOrderNumber(currentTask.value))
 
-  // 审批模式：自动档时，出现待审批卡片即自动确认（审批工作台仍由后端留记录）。
+  // 自动审批沿用已登记的工作流入口。待确认的运行步骤保留手动确认。
   const { state: approvalModeState } = useApprovalMode()
+  const autoApprovalActive = computed(() => approvalModeState.enabled && approvalModeState.mode === 'auto')
   watch(
     [messages, isLoading],
     ([list, loading]) => {
-      if (loading || isRecalling.value || !approvalModeState.enabled || approvalModeState.mode !== 'auto') return
+      if (loading || isRecalling.value || !autoApprovalActive.value) return
       const card = list.find(msg => msg.role === 'ai' && !msg.runtimeContinuation?.runId && msg.approvalCard?.status === 'pending'
+        && !msg.approvalCard.run_id && !msg.approvalCard.agent_run_id
+        && !msg.approvalCard.approval_required && msg.approvalCard.confirm_mode !== 'approval'
         && !msg.approvalCard.submitting && !msg.approvalCard.error
         && !msg.approvalCard.approval_path && !msg.approvalCard.approval_request_ids?.length)?.approvalCard
       if (card) void confirmWorkflowFromCard(approvalCardId(card))
@@ -823,7 +852,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
    * 避免「自动」只自动点了确认卡、又把人拦在审批工作台。
    */
   async function approveChatRequestIfAutomatic(payload: Record<string, unknown>, isCurrent: () => boolean) {
-    if (!approvalModeState.enabled || approvalModeState.mode !== 'auto') return
+    if (!autoApprovalActive.value) return
     const envelope = asRecord(payload.data)
     if (asString(envelope.action).trim() !== 'approval_pending') return
     const targetNos = new Set(
@@ -839,7 +868,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       if (String(request.status || '') !== 'pending') continue
       if (Number(request.applicant_id) !== userId) continue
       if (String(request.business_type || '') !== 'workflow_tool') continue
-      if (!isCurrent()) return
+      if (!isCurrent() || !autoApprovalActive.value) return
       await approvalApi.approve(Number(request.id), userId, '自动审批模式：确认本轮 AI 工作流写入')
       if (!isCurrent()) return
     }
@@ -865,8 +894,10 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       let runHandled = false
       if (runId) {
         try {
+          const trace = approvalMessage?.agentRunTrace
+          const expectedStepId = trace?.run_id === runId ? trace.pending_approval?.stepId : undefined
           const receipt = action === 'confirm'
-            ? await approveRunWithFreshGrant(runId, { isCurrent, runtimeContext: { source: 'chat_approval_card' } })
+            ? await approveRunWithFreshGrant(runId, { isCurrent, expectedStepId, runtimeContext: { source: 'chat_approval_card' } })
             : await agentRunsApi.cancelRun(runId)
           if (!isCurrent() || !receipt) return
           if (!receipt.success || receipt.data?.run_id !== runId) throw new Error(receipt.message || '未收到原任务的操作回执，请核对后重试')

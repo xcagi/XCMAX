@@ -20,9 +20,29 @@ describe('useApprovalMode', () => {
     expect(state.enabled).toBe(true)
   })
 
-  it('setMode switches to auto', () => {
+  it('setMode switches between manual and auto', () => {
     const { state, setMode } = useApprovalMode()
     setMode('auto')
     expect(state.mode).toBe('auto')
+    setMode('manual')
+    expect(state.mode).toBe('manual')
+  })
+
+  it('maps the retired full mode to policy-limited auto on fresh module load', async () => {
+    localStorage.setItem('xcagi_approval_mode', JSON.stringify({ enabled: true, mode: 'full' }))
+    const { vi } = await import('vitest')
+    vi.resetModules()
+    const mod = await import('./useApprovalMode')
+    expect(mod.useApprovalMode().state).toEqual({ enabled: true, mode: 'auto' })
+
+    localStorage.setItem('xcagi_approval_mode', JSON.stringify({ enabled: false, mode: 'auto' }))
+    vi.resetModules()
+    const modAuto = await import('./useApprovalMode')
+    expect(modAuto.useApprovalMode().state).toEqual({ enabled: false, mode: 'auto' })
+
+    localStorage.setItem('xcagi_approval_mode', '{invalid-json')
+    vi.resetModules()
+    const modFallback = await import('./useApprovalMode')
+    expect(modFallback.useApprovalMode().state).toEqual({ enabled: false, mode: 'manual' })
   })
 })

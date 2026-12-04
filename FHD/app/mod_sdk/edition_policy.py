@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -202,19 +203,42 @@ def _archive_retired_bundled_mods(root: Path) -> list[dict[str, str]]:
 
 
 def _seed_bundled_employee_packs(bundle: Path, root: Path) -> list[dict[str, str]]:
-    """Seed missing official employee packs from the read-only desktop bundle."""
+    """Seed bundled employee packs except management/control-plane ones.
+
+    企业客户桌面只预装执行平面员工（Office 办公包 + 宿主基础）；管理端/平台
+    编制员工（``duty_roster`` 的 areas/departments）不预装，按需从商店安装。
+    """
     source_root = bundle / "_employees"
     if not source_root.is_dir():
         return []
+
+    from app.mod_sdk.product_plane import is_control_plane_employee
 
     destination_root = root / "_employees"
     destination_root.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, str]] = []
     for source in sorted(source_root.iterdir(), key=lambda path: path.name):
-        if not source.is_dir() or not (source / "manifest.json").is_file():
+        manifest_path = source / "manifest.json"
+        if not source.is_dir() or not manifest_path.is_file():
             continue
         pack_id = source.name
         result_id = f"_employees/{pack_id}"
+        try:
+            with manifest_path.open(encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+        if pack_id != "user-customer-service-officer" and is_control_plane_employee(
+            pack_id, manifest if isinstance(manifest, dict) else {}
+        ):
+            results.append(
+                {
+                    "mod_id": result_id,
+                    "status": "not_preselected",
+                    "message": "management employee pack is installed on demand",
+                }
+            )
+            continue
         destination = destination_root / pack_id
         if destination.is_dir():
             results.append({"mod_id": result_id, "status": "skipped", "message": "already present"})

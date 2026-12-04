@@ -312,6 +312,48 @@ def verify_closed_loop(payload: dict[str, Any], *, db: Session | None = None) ->
         }
 
 
+def verify_agent_closed_loop_read(
+    step: Any, output: dict[str, Any], context: dict[str, Any]
+) -> dict:
+    """Independently re-read the complete sales observation, without replaying a command."""
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.verification_readback import _report
+    from app.application.agent_orchestrator.verification_transactions import _transaction_read_scope
+    from app.utils.json_safe import json_safe
+
+    source = "sales_closed_loop_sql"
+    payload = step.params.get("payload")
+    if not isinstance(payload, dict) or any(
+        not isinstance(payload.get(name), dict) for name in ("invoice", "payment_allocation")
+    ):
+        return _report("inconclusive", "sales_receipt_identity_missing", source)
+    required = {"tool.sales.query"}
+    if payload["invoice"].get("requested") or payload["payment_allocation"].get("requested"):
+        required.add("tool.finance.ledger_query")
+    with _transaction_read_scope(context, required, "sales") as (db, tenant):
+        current = json_safe(verify_closed_loop(payload, db=db))
+    if current.get("success") is not True:
+        return _report("failed", "sales_authority_mismatch", source)
+    observed = json_safe(output)
+    matched = canonical_hash(current) == canonical_hash(observed)
+    return _report(
+        "verified" if matched else "inconclusive",
+        "result_verified" if matched else "sales_readback_mismatch",
+        source,
+        tenant_id=str(tenant),
+        order_id=current["order_id"],
+        transaction_fingerprint=current["transaction_fingerprint"],
+        scope="current_sales_closed_loop_state",
+        verification_scope="complete_returned_result",
+        verified_fields=sorted(current) if matched else [],
+        query_sha256=canonical_hash(step.params),
+        observed_sha256=canonical_hash(observed),
+        current_sha256=canonical_hash(current),
+        business_fact_verified=matched,
+        attribution="not_inferred",
+    )
+
+
 def verify_agent_closed_loop(
     step: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:

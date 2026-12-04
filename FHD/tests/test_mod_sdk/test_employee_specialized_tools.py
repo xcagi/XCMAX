@@ -21,9 +21,7 @@ import pytest
 
 from app.mod_sdk import employee_specialized_tools as est
 
-# ---------------------------------------------------------------------------
 # 通用 fake：可断言的 _run_cmd / httpx
-# ---------------------------------------------------------------------------
 
 
 class _FakeRunCmd:
@@ -113,9 +111,7 @@ def _install_httpx(monkeypatch, responder):
     return _Mod
 
 
-# ---------------------------------------------------------------------------
 # _ok / _err 基础构造
-# ---------------------------------------------------------------------------
 
 
 def test_ok_truncates_summary_and_merges_extra():
@@ -133,9 +129,7 @@ def test_err_truncates_error_and_merges_extra():
     assert out["requires_confirm"] is True
 
 
-# ---------------------------------------------------------------------------
 # _run_cmd（真实 subprocess——用真实命令验证编解码与异常分支）
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -168,9 +162,7 @@ async def test_run_cmd_timeout_branch():
     assert "timeout after 1s" in r["stderr"]
 
 
-# ---------------------------------------------------------------------------
 # _api_call（真实 httpx 分支：未安装 / 成功 JSON / 非 JSON / 异常）
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -230,9 +222,7 @@ async def test_api_call_exception_branch(monkeypatch):
     assert "connect failed" not in str(r)
 
 
-# ---------------------------------------------------------------------------
 # 质量工具：参数构造 + 分支
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -328,9 +318,7 @@ async def test_script_running_quality_tools(monkeypatch, tool, script_substr):
     assert r["passed"] is True
 
 
-# ---------------------------------------------------------------------------
 # Git 工具
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -386,9 +374,7 @@ async def test_git_branch(monkeypatch):
     assert "feat/x" in r["summary"]
 
 
-# ---------------------------------------------------------------------------
 # 部署工具：confirm gate + 参数校验
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -441,9 +427,7 @@ async def test_trigger_gh_workflow_runs_with_ref(monkeypatch):
     assert fake.calls[0]["args"] == ["gh", "workflow", "run", "ci.yml", "--ref", "dev"]
 
 
-# ---------------------------------------------------------------------------
 # 基础设施工具
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -532,9 +516,7 @@ async def test_tail_logs_reads_last_n(monkeypatch, tmp_path):
     assert r["lines"] == ["line7", "line8", "line9"]
 
 
-# ---------------------------------------------------------------------------
 # mod / 员工包工具：真实文件系统
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -630,9 +612,7 @@ async def test_validate_employee_pack_bad_json(monkeypatch, tmp_path):
     assert r["ok"] is False and "解析失败" in r["error"]
 
 
-# ---------------------------------------------------------------------------
 # 文档工具
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -706,9 +686,7 @@ async def test_list_scripts_no_dir(monkeypatch, tmp_path):
     assert r["scripts"] == []
 
 
-# ---------------------------------------------------------------------------
 # 平台工具：duty_roster 解析（含递归 subzones）
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -783,9 +761,7 @@ async def test_employee_status_id_from_ctx(monkeypatch):
     assert "ctx-emp" in captured["path"]
 
 
-# ---------------------------------------------------------------------------
 # API 直通工具：断言路径与查询参数
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -833,9 +809,7 @@ async def test_check_transactions_passes_limit(monkeypatch):
     assert captured["params"] == {"limit": 7}
 
 
-# ---------------------------------------------------------------------------
 # Craft 工具
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -899,9 +873,7 @@ async def test_sandbox_python_safe_code_runs(monkeypatch):
     assert "print(40 + 2)" in fake.calls[0]["args"][2]
 
 
-# ---------------------------------------------------------------------------
 # 前端工具：package.json / npm 缺失分支
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -946,9 +918,7 @@ async def test_frontend_test_runs_npm(monkeypatch, tmp_path):
     assert r["passed"] is True
 
 
-# ---------------------------------------------------------------------------
 # 移动端工具
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -981,9 +951,7 @@ async def test_android_gradle_runs(monkeypatch, tmp_path):
     assert r["passed"] is True
 
 
-# ---------------------------------------------------------------------------
 # 代码修改工具：write_file / patch_file
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1100,9 +1068,7 @@ async def test_patch_file_success(monkeypatch, tmp_path):
     assert not list(tmp_path.glob(".tmp-patch-*.diff"))
 
 
-# ---------------------------------------------------------------------------
 # _code_write_tools / _check_write_gate
-# ---------------------------------------------------------------------------
 
 
 def test_code_write_tools_contains_write_and_patch():
@@ -1129,9 +1095,7 @@ async def test_check_write_gate_exception_blocks(monkeypatch):
     assert "gate 检查异常" in verdict["reason"]
 
 
-# ---------------------------------------------------------------------------
 # LLM provider helper 纯函数
-# ---------------------------------------------------------------------------
 
 
 def test_mask_secret():
@@ -1194,9 +1158,7 @@ def test_detect_provider_name():
     assert est._detect_provider_name(no_detect, {}) is False
 
 
-# ---------------------------------------------------------------------------
 # tool_read_llm_env_config
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1222,9 +1184,7 @@ async def test_read_llm_env_config_masks_secrets(monkeypatch, tmp_path):
     assert "openai" in r["supported_providers"]
 
 
-# ---------------------------------------------------------------------------
 # tool_list_configured_providers
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1252,9 +1212,7 @@ async def test_list_configured_providers_filters_unconfigured(monkeypatch):
     assert ol["api_key"] == "(无需)"
 
 
-# ---------------------------------------------------------------------------
 # tool_test_llm_key_health
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1351,9 +1309,7 @@ async def test_test_llm_key_health_ollama_no_auth(monkeypatch):
     assert "Authorization" not in captured["headers"]
 
 
-# ---------------------------------------------------------------------------
 # tool_query_provider_usage
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1434,9 +1390,7 @@ async def test_query_provider_usage_non_json_body(monkeypatch):
     assert finding["body"] == "plain text body"
 
 
-# ---------------------------------------------------------------------------
 # tool_compare_model_prices（纯逻辑：过滤 + 排序 + free 标注）
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1479,9 +1433,7 @@ async def test_compare_model_prices_empty_filter():
     assert r["free_models"] == []
 
 
-# ---------------------------------------------------------------------------
 # tool_query_local_token_usage
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1577,9 +1529,7 @@ async def test_query_local_token_usage_import_error(monkeypatch):
     assert r["ok"] is False and "无法导入 billing" in r["error"]
 
 
-# ---------------------------------------------------------------------------
 # 调度入口 handle_specialized
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1673,9 +1623,7 @@ async def test_handle_specialized_write_gate_passes(monkeypatch, tmp_path):
     assert (tmp_path / "ok.txt").read_text() == "data"
 
 
-# ---------------------------------------------------------------------------
 # 注册表一致性
-# ---------------------------------------------------------------------------
 
 
 def test_get_employee_tools_known_and_unknown():
@@ -1715,9 +1663,7 @@ def test_all_registry_tools_callable():
         assert callable(fn), name
 
 
-# ---------------------------------------------------------------------------
 # cursor / codex / trae usage：真实文件系统 + 子进程/httpx 注入
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1976,9 +1922,7 @@ async def test_query_trae_usage_argv_config(monkeypatch, tmp_path):
     assert r["config"]["argv"] == {"locale": "zh-cn"}
 
 
-# ---------------------------------------------------------------------------
 # sqlite-backed 数据源（cursor local DB / codex goals / trae state.vscdb）
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -2268,3 +2212,32 @@ async def test_query_local_token_usage_group_by_provider(monkeypatch):
     assert r["groups"]["b.ai"]["calls"] == 2
     assert r["groups"]["b.ai"]["total_tokens"] == 30
     assert r["groups"]["openai"]["calls"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enterprise", [False, True])
+async def test_management_pack_tools_keep_plane_admission(monkeypatch, tmp_path, enterprise):
+    from app.mod_sdk import product_plane
+
+    primary = tmp_path / "mods" / "_employees"
+    admin = tmp_path / "mods_admin" / "_employees" / "top-architect"
+    admin.mkdir(parents=True)
+    (admin / "manifest.json").write_text(
+        json.dumps(
+            {
+                "id": "top-architect",
+                "artifact": "employee_pack",
+                "employee_config_v2": {"cognition": {"agent": {"system_prompt": "review"}}},
+            }
+        )
+    )
+    monkeypatch.setattr(est, "_EMPLOYEES_DIR", primary)
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: enterprise)
+    listed = await est.tool_list_employee_packs({}, {})
+    validated = await est.tool_validate_employee_pack({"pack_id": "top-architect"}, {})
+    assert [row["id"] for row in listed["packs"]] == ([] if enterprise else ["top-architect"])
+    assert validated["ok"] is not enterprise
+    if not enterprise:
+        assert validated["valid"] is True
+    escaped = await est.tool_validate_employee_pack({"pack_id": "../top-architect"}, {})
+    assert escaped["ok"] is False

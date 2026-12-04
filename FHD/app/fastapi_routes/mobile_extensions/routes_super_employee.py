@@ -389,6 +389,9 @@ class SuperEmployeeRoutes:
                     status_code=400,
                 )
             context = dict((body or {}).get("context") or {})
+            from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+            context = request_runtime_context(request, context)
             context.setdefault("source", "mobile_im")
             context.setdefault("client_surface", "mobile")
             context.setdefault("target_devices", ["all"])
@@ -408,9 +411,9 @@ class SuperEmployeeRoutes:
                 from app.application.ai_chat.dialogue_memory import prepare_chat_turn
                 from app.infrastructure.tenant_scope import tenant_scope
 
-                context.update(turn)
                 with tenant_scope(turn.get("tenant_id")):
                     prepared = prepare_chat_turn(text, turn)
+                context.update(turn)
                 if prepared is not None:
                     if prepared.get("error_code") == "TURN_INPUT_CONFLICT":
                         return _turn_conflict(turn)
@@ -682,6 +685,9 @@ class SuperEmployeeRoutes:
                 status_code=400,
             )
         context = dict(body.context or {})
+        from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+        context = request_runtime_context(request, context)
         context.setdefault("source", "mobile_im")
         context.setdefault("client_surface", "mobile")
         context.setdefault("target_devices", ["all"])
@@ -712,8 +718,8 @@ class SuperEmployeeRoutes:
 
                 with tenant_scope(turn.get("tenant_id")) if turn is not None else nullcontext():
                     if turn is not None:
-                        context.update(turn)
                         prepared = prepare_chat_turn(text, turn)
+                        context.update(turn)
                         if prepared is not None:
                             return _turn_receipt(prepared, turn)
                     try:

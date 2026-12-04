@@ -2,8 +2,397 @@
 
 from __future__ import annotations
 
+import copy
+import math
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+STATE_DIMENSION_PROTOCOL = "xcmax.task-state-dimensions.v1"
+STATE_DIMENSION_FIELDS = (
+    "execution_status",
+    "approval_status",
+    "verification_status",
+    "delivery_status",
+)
+
+
+def verification_supports_business_completion(report: Any) -> bool:
+    """Qualify original verifier evidence after its host integrity checks.
+
+    This pure scope check does not authenticate a report or replace readback.
+    An accepted transport/admission receipt may settle its original operation,
+    but cannot attest a business goal. A summary may contain host control steps;
+    those are not business evidence and cannot qualify a summary by themselves.
+    """
+    if not isinstance(report, dict) or ("accepted" in report and report["accepted"] is not True):
+        return False
+    if "steps" in report:
+        steps = report["steps"]
+        if (
+            report.get("status") not in ("verified", "not_required")
+            or not isinstance(steps, list)
+            or not steps
+            or any(not isinstance(step, dict) for step in steps)
+        ):
+            return False
+        business_steps = [
+            step
+            for step in steps
+            if not (
+                step.get("status") == "not_required"
+                and step.get("code") == "host_control_answer_confirmed"
+                and step.get("accepted") is True
+                and isinstance(step.get("checks"), list)
+                and step["checks"]
+                and all(
+                    isinstance(check, dict)
+                    and check.get("source") == "host_confirmation_event"
+                    and check.get("status") == "passed"
+                    and isinstance(check.get("evidence"), dict)
+                    and bool(check["evidence"])
+                    for check in step["checks"]
+                )
+            )
+        ]
+        return bool(business_steps) and all(
+            verification_supports_business_completion(step) for step in business_steps
+        )
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    if report.get("status") == "not_required":
+        # The original host may finish an explicitly read-only action after
+        # checking its frozen output schema. Its caller has already checked the
+        # original read_only contract; this shape grants no independent write
+        # proof and is distinct from transport/admission/control observations.
+        if report.get("code") != "read_only_output_contract_checked" or len(checks) != 1:
+            return False
+        check = checks[0]
+        if not isinstance(check, dict):
+            return False
+        schema_evidence = check.get("evidence")
+        digest = schema_evidence.get("schema_sha256") if isinstance(schema_evidence, dict) else None
+        return bool(
+            set(check) == {"check_id", "status", "source", "evidence"}
+            and check.get("check_id") == "output_schema"
+            and check.get("status") == "passed"
+            and check.get("source") == "host_tool_contract"
+            and isinstance(schema_evidence, dict)
+            and set(schema_evidence) <= {"schema_sha256", "business_fact_verified"}
+            and "schema_sha256" in schema_evidence
+            and schema_evidence.get("business_fact_verified", False) is False
+            and isinstance(digest, str)
+            and len(digest) == 64
+            and all(char in "0123456789abcdef" for char in digest)
+        )
+    if report.get("status") != "verified":
+        return False
+    for check in checks:
+        if not isinstance(check, dict):
+            return False
+        source, evidence = check.get("source"), check.get("evidence")
+        if (
+            check.get("status") != "passed"
+            or not isinstance(source, str)
+            or not source.strip()
+            or source == "super_employee_outbox"
+            or not isinstance(evidence, dict)
+            or not evidence
+            or any(
+                key in evidence
+                and (
+                    not isinstance(evidence[key], str)
+                    or evidence[key] in {"external_tool_receipt", "task_admission"}
+                )
+                for key in ("scope", "completion_scope")
+            )
+            or any(
+                key in evidence and evidence[key] is not True
+                for key in ("business_effect_verified", "business_execution_verified")
+            )
+        ):
+            return False
+    return True
+
+
+def verification_supports_surface_completion(report: Any, contract: Any, output: Any) -> bool:
+    """Qualify one original, independently read browser postcondition.
+
+    The caller must first check the original SQL call and perform fresh readback.
+    This only completes its frozen page action; it cannot prove an external
+    business transaction or replace ``verification_supports_business_completion``.
+    """
+    from app.domain.autonomy.browser_policy import BROWSER_ACTIONS, BROWSER_OBSERVATIONS
+    from app.domain.browser_receipt import evidence_hash
+
+    if not all(isinstance(value, dict) for value in (report, contract, output)):
+        return False
+    checks = report.get("checks")
+    acceptance = contract.get("surface_acceptance")
+    if not isinstance(checks, list) or len(checks) != 1 or not isinstance(acceptance, dict):
+        return False
+    check = checks[0]
+    condition = acceptance.get("assertion")
+    if not isinstance(check, dict) or not isinstance(condition, dict):
+        return False
+    evidence = check.get("evidence")
+    if not isinstance(evidence, dict) or set(evidence) != {
+        "verification_scope",
+        "current_state_verified",
+        "business_effect_verified",
+        "session_id",
+        "snapshot_sha256",
+        "assertion_sha256",
+        "observed_at",
+        "contract_sha256",
+    }:
+        return False
+    frozen_at, observed_at = acceptance.get("frozen_at"), evidence.get("observed_at")
+    generation = output.get("session_id")
+    if (
+        report.get("protocol") != "xcagi.result-verification.v1"
+        or report.get("status") != "verified"
+        or report.get("accepted") is not True
+        or report.get("code") != "result_verified"
+        or contract.get("protocol") != report["protocol"]
+        or not isinstance(contract.get("tool_id"), str)
+        or not contract["tool_id"].startswith("mcp__")
+        or not isinstance(contract.get("action"), str)
+        or contract.get("action") not in BROWSER_ACTIONS - BROWSER_OBSERVATIONS
+        or contract.get("read_only") is not False
+        or acceptance.get("scope") != "live_page_assertion"
+        or acceptance.get("current_state_verified") is not True
+        or acceptance.get("business_effect_verified") is not False
+        or not all(
+            isinstance(acceptance.get(key), str) and acceptance[key]
+            for key in ("request_id", "session_scope")
+        )
+        or (check.get("check_id"), check.get("source"), check.get("status"))
+        != ("browser_session", "browser_session", "passed")
+        or evidence.get("verification_scope") != "visible_page_assertion"
+        or evidence.get("current_state_verified") is not True
+        or evidence.get("business_effect_verified") is not False
+        or not isinstance(generation, str)
+        or not generation
+        or evidence.get("session_id") != generation
+        or output.get("success") is not True
+        or execution_result_error(output)
+        or execution_result_requires_reconciliation(output)
+        or isinstance(frozen_at, bool)
+        or not isinstance(frozen_at, (int, float))
+        or isinstance(observed_at, bool)
+        or not isinstance(observed_at, (int, float))
+        or (isinstance(frozen_at, float) and not math.isfinite(frozen_at))
+        or (isinstance(observed_at, float) and not math.isfinite(observed_at))
+        or not 0 < frozen_at <= observed_at
+        or not isinstance(condition.get("expected"), str)
+        or not condition["expected"].strip()
+    ):
+        return False
+    if contract["action"] == "browser_navigate":
+        if condition.get("kind") != "url":
+            return False
+    elif (
+        condition.get("kind") != "text"
+        or condition.get("session_id") != generation
+        or not all(
+            isinstance(condition.get(key), str) and condition[key]
+            for key in ("observation_call_id", "before_run_id", "before_call_id")
+        )
+    ):
+        return False
+    digests = [acceptance.get("config_sha256"), evidence.get("snapshot_sha256")]
+    if contract["action"] != "browser_navigate":
+        digests.append(condition.get("before_snapshot_sha256"))
+    if not all(
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        for value in digests
+    ):
+        return False
+    try:
+        return bool(
+            all(report.get(key) == contract.get(key) for key in ("scope", "step_id", "call_id"))
+            and report.get("contract_sha256")
+            == contract.get("contract_sha256")
+            == evidence["contract_sha256"]
+            == evidence_hash(
+                {key: value for key, value in contract.items() if key != "contract_sha256"}
+            )
+            and report.get("report_sha256")
+            == evidence_hash(
+                {key: value for key, value in report.items() if key != "report_sha256"}
+            )
+            and report.get("evidence_sha256") == evidence_hash(checks)
+            and report.get("output_sha256") == evidence_hash(output)
+            and evidence["assertion_sha256"] == evidence_hash(condition)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def verification_supports_owned_screen_completion(report: Any, contract: Any, output: Any) -> bool:
+    """Qualify one original, independently read owned-screen postcondition.
+
+    This only completes its frozen visible-DOM assertion. It cannot prove an
+    external business write and does not replace business-effect verification.
+    """
+    from app.domain.browser_receipt import evidence_hash
+
+    if not all(isinstance(value, dict) for value in (report, contract, output)):
+        return False
+    checks = report.get("checks")
+    acceptance = contract.get("surface_acceptance")
+    if not isinstance(checks, list) or len(checks) != 1 or not isinstance(acceptance, dict):
+        return False
+    check = checks[0]
+    assertion = acceptance.get("assertion")
+    if not isinstance(check, dict) or not isinstance(assertion, dict):
+        return False
+    evidence = check.get("evidence")
+    if not isinstance(evidence, dict) or set(evidence) != {
+        "verification_scope",
+        "current_state_verified",
+        "business_effect_verified",
+        "session_id",
+        "request_id",
+        "observed_at",
+        "assertion_sha256",
+        "observations_sha256",
+        "contract_sha256",
+    }:
+        return False
+    frozen_at, observed_at = acceptance.get("frozen_at"), evidence.get("observed_at")
+    generation = output.get("session_id")
+    if (
+        report.get("protocol") != "xcagi.result-verification.v1"
+        or report.get("status") != "verified"
+        or report.get("accepted") is not True
+        or report.get("code") != "result_verified"
+        or contract.get("protocol") != report["protocol"]
+        or contract.get("tool_id") != "aiopen"
+        or contract.get("action")
+        not in {"ui_type", "ui_select", "ui_navigate", "ui_click", "ui_upload", "ui_scroll"}
+        or contract.get("read_only") is not False
+        or acceptance.get("scope") != "live_dom_assertions"
+        or acceptance.get("current_state_verified") is not True
+        or acceptance.get("business_effect_verified") is not False
+        or (check.get("check_id"), check.get("source"), check.get("status"))
+        != ("owned_screen", "owned_screen", "passed")
+        or evidence.get("verification_scope") != "visible_dom_assertions"
+        or evidence.get("current_state_verified") is not True
+        or evidence.get("business_effect_verified") is not False
+        or not isinstance(generation, str)
+        or not generation
+        or evidence.get("session_id") != generation
+        or assertion.get("session_id") != generation
+        or output.get("success") is not True
+        or isinstance(frozen_at, bool)
+        or not isinstance(frozen_at, (int, float))
+        or isinstance(observed_at, bool)
+        or not isinstance(observed_at, (int, float))
+        or (isinstance(frozen_at, float) and not math.isfinite(frozen_at))
+        or (isinstance(observed_at, float) and not math.isfinite(observed_at))
+        or not 0 < frozen_at <= observed_at
+        or not isinstance(evidence.get("request_id"), str)
+        or not evidence["request_id"]
+        or evidence.get("request_id") == output.get("request_id")
+    ):
+        return False
+    digests = [
+        evidence.get("assertion_sha256"),
+        evidence.get("observations_sha256"),
+        evidence.get("contract_sha256"),
+    ]
+    if not all(
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        for value in digests
+    ):
+        return False
+    try:
+        return bool(
+            all(report.get(key) == contract.get(key) for key in ("scope", "step_id", "call_id"))
+            and report.get("contract_sha256")
+            == contract.get("contract_sha256")
+            == evidence["contract_sha256"]
+            and evidence["assertion_sha256"] == evidence_hash(assertion)
+            and report.get("report_sha256")
+            == evidence_hash(
+                {key: value for key, value in report.items() if key != "report_sha256"}
+            )
+            and report.get("evidence_sha256") == evidence_hash(checks)
+            and report.get("output_sha256") == evidence_hash(output)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+class ResultArtifactReference(BaseModel):
+    """An authorized reference to original bytes, never a copied business file."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    run_id: str
+    artifact_id: str
+    uri: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ResultSource(BaseModel):
+    """Versioned projection of the existing SQL Run and its original calls."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    run_id: str
+    parent_run_id: str
+    task_id: str
+    generation: int = Field(ge=0)
+    version: str
+    execution_status: str
+    verification_status: Literal["verified", "contract_checked", "unverified"]
+    output_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    call_ids: list[str]
+    step_ids: list[str]
+    children: list[str]
+    dependencies: list[str]
+    evidence: list[dict[str, Any]]
+    artifacts: list[ResultArtifactReference]
+    subtree_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ResultManifest(BaseModel):
+    """A reproducible index over SQL evidence, with no execution or success authority."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    protocol: Literal["xcmax.result-manifest.v1"] = "xcmax.result-manifest.v1"
+    root_run_id: str
+    user_id: str
+    tenant_id: str
+    mod_id: str
+    complete: bool
+    state: str
+    sources: list[ResultSource] = Field(max_length=10000)
+    conflicts: list[dict[str, Any]]
+    affected_run_ids: list[str]
+    preserved_run_ids: list[str]
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def goal_receipt_evidence(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Copy business facts without binding the mutable phase display to their digest."""
+    operation = {key: copy.deepcopy(row.get(key)) for key in ("tool_id", "action", "params")}
+    raw = row.get("receipt")
+    receipt = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    receipt.pop("state_dimensions", None)
+    # Omit only a derived view matching the already bound execution facts.
+    # Contradictory flags and every original execution fact stay in the digest.
+    no_effect_failure = receipt.get("status") == "failed" and (
+        execution_result_proven_not_executed(receipt)
+    )
+    if receipt.get("definitive_failure") is no_effect_failure:
+        receipt.pop("definitive_failure", None)
+    return operation, receipt, isinstance(raw, dict)
+
 
 _STATE_ALIASES = {
     "success": "completed",

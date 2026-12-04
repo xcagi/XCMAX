@@ -89,55 +89,27 @@ def validate_sqlite_checkpoint_schema(
 
 
 def _setup_sqlite_saver(saver: _Saver, connection: sqlite3.Connection) -> None:
-    """Retry only setup contention within the original connection/invocation budget."""
-    from tenacity import RetryCallState, retry_if_exception, wait_fixed
+    """Keep native WAL/schema setup inside the original connection/invocation budget."""
+    from app.application.tool_execution_deadline import remaining_invocation_seconds
 
-    from app.application.tool_execution_deadline import (
-        check_invocation_deadline,
-        remaining_invocation_seconds,
-    )
-    from app.utils.resilience.retry import retry_on_exception
-
-    busy_timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
-    timeout = remaining_invocation_seconds(busy_timeout / 1000)
-    deadline = monotonic() + timeout
-    last_busy: sqlite3.OperationalError | None = None
-
-    def is_busy(error: BaseException) -> bool:
-        return (
-            isinstance(error, sqlite3.OperationalError)
-            and (getattr(error, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY
-        )
-
-    def stop_at_deadline(state: RetryCallState) -> bool:
-        return monotonic() + state.upcoming_sleep >= deadline
-
-    @retry_on_exception(exceptions=(sqlite3.OperationalError,))
-    def setup() -> None:
-        nonlocal last_busy
-        check_invocation_deadline()
-        if last_busy is not None and monotonic() >= deadline:
-            raise last_busy
-        try:
-            saver.setup()
-        except sqlite3.OperationalError as error:
-            if is_busy(error):
-                last_busy = error
-            raise
-
-    # journal_mode can return BUSY without invoking SQLite's busy handler.
-    # Give the existing retry policy one budget, rather than stacking two waits.
-    connection.execute("PRAGMA busy_timeout=0")
+    busy_ms = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    deadline = monotonic() + remaining_invocation_seconds(busy_ms / 1000)
     try:
-        setup.retry_with(
-            retry=retry_if_exception(is_busy),
-            stop=stop_at_deadline,
-            wait=wait_fixed(0.01),
-            before_sleep=None,
-            after=None,
-        )()
+        connection.execute("PRAGMA busy_timeout=0")
+        while True:
+            try:
+                saver.setup()
+                return
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) or 0
+                remaining = deadline - monotonic()
+                if code & 0xFF != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                sleep(min(0.05, remaining))
+                if monotonic() >= deadline:
+                    raise
     finally:
-        connection.execute(f"PRAGMA busy_timeout={busy_timeout}")
+        connection.execute(f"PRAGMA busy_timeout={busy_ms}")
 
 
 @contextmanager
@@ -225,28 +197,9 @@ def open_run_checkpointer(repository: Any) -> Iterator[Any]:
         raise ValueError("任务数据库没有受支持的持久检查点后端")
 
 
-def run_checkpoint_thread(run: Any, plan: Any, *, parallel: bool) -> str:
-    """Version accepted plan revisions within the immutable tenant/user/run identity."""
-    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-    from app.application.agent_orchestrator.task_models import tenant_id_of_run
-    from app.application.workflow.workflow_types import plan_fingerprint
-
-    previous = run.metadata.get("checkpoint")
-    if previous is not None and (
-        not isinstance(previous, dict)
-        or previous.get("backend") != "langgraph"
-        or previous.get("schema_version") != 1
-    ):
-        raise ValueError("任务检查点版本不受支持，需要显式迁移后恢复")
-    identity = {
-        "schema_version": 1,
-        "tenant_id": tenant_id_of_run(run),
-        "user_id": run.user_id,
-        "run_id": run.run_id,
-        "plan_sha256": plan_fingerprint(plan),
-        "parallel": parallel,
-    }
-    return "agent:" + canonical_hash(identity)
+from app.application.workflow.workflow_types import (
+    run_checkpoint_thread,
+)
 
 
 def _snapshot(
@@ -266,10 +219,31 @@ def _snapshot(
     }
 
 
-def _to_legacy(checkpoint: Any) -> dict[str, Any]:
-    """Rebuild the legacy ``Checkpoint`` dict from a LangGraph checkpoint."""
-    values = checkpoint.get("channel_values", {})
-    snapshot = values.get(_SNAPSHOT_CHANNEL) or {}
+def _to_legacy(saved: Any, plan_id: str) -> dict[str, Any]:
+    """Read only the supported snapshot contract under its original storage key."""
+    checkpoint = saved.checkpoint
+    if (
+        not isinstance(checkpoint, dict)
+        or type(checkpoint.get("v")) is not int
+        or checkpoint["v"] != 1
+    ):
+        raise ValueError("工作流检查点版本不受支持，需要显式迁移后恢复")
+    values = checkpoint.get("channel_values")
+    snapshot = values.get(_SNAPSHOT_CHANNEL) if isinstance(values, dict) else None
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("plan_id") != plan_id
+        or checkpoint.get("id") != saved.config["configurable"]["checkpoint_id"]
+        or type(snapshot.get("step_index")) is not int
+        or snapshot["step_index"] < 0
+        or not isinstance(snapshot.get("runtime_context"), dict)
+        or any(
+            not isinstance(snapshot.get(key), list)
+            or any(not isinstance(node_id, str) for node_id in snapshot[key])
+            for key in ("executed_nodes", "blocked")
+        )
+    ):
+        raise ValueError("工作流检查点状态或来源不匹配，拒绝恢复")
     return {
         "plan_id": snapshot.get("plan_id"),
         "checkpoint_id": checkpoint.get("id"),
@@ -394,19 +368,19 @@ class LanggraphCheckpointBridge:
     def get_checkpoint(self, plan_id: str, checkpoint_id: str) -> dict[str, Any] | None:
         """Return the snapshot for ``checkpoint_id`` under ``plan_id`` or ``None``."""
         result = self._saver.get_tuple(self._config(plan_id, checkpoint_id))
-        return _to_legacy(result.checkpoint) if result is not None else None
+        return _to_legacy(result, plan_id) if result is not None else None
 
     def list_checkpoints(self, plan_id: str) -> list[dict[str, Any]]:
         """List all checkpoints for ``plan_id`` ordered by ``step_index`` ascending."""
         tuples = list(self._saver.list(self._config(plan_id)))
-        items = [_to_legacy(tp.checkpoint) for tp in tuples]
+        items = [_to_legacy(tp, plan_id) for tp in tuples]
         items.sort(key=lambda cp: int(cp.get("step_index", 0)))
         return items
 
     def latest_checkpoint(self, plan_id: str) -> dict[str, Any] | None:
         """Return the most advanced checkpoint for ``plan_id`` or ``None``."""
         result = self._saver.get_tuple(self._config(plan_id))
-        return _to_legacy(result.checkpoint) if result is not None else None
+        return _to_legacy(result, plan_id) if result is not None else None
 
     # -- short-named thin aliases over the legacy CheckpointStore methods -----
 

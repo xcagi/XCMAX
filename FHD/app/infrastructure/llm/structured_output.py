@@ -29,7 +29,7 @@ from app.application.tool_execution_deadline import (
     remaining_invocation_seconds,
 )
 from app.infrastructure.llm import invoke
-from app.infrastructure.llm.response_completion import normal_finish_reason
+from app.infrastructure.llm.response_completion import normal_finish_reason, strict_json_loads
 from app.infrastructure.llm.retry_policy import is_safe_transport_retry, retry_delay
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -74,9 +74,9 @@ def extract_json(content: str) -> dict[str, Any] | None:
         lines = [line for line in lines if not line.strip().startswith("```")]
         text = "\n".join(lines).strip()
     try:
-        parsed = json.loads(text)
+        parsed = strict_json_loads(text)
         return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+    except ValueError:
         pass
     start = text.find("{")
     if start < 0:
@@ -103,15 +103,15 @@ def extract_json(content: str) -> dict[str, Any] | None:
             depth -= 1
             if depth == 0:
                 try:
-                    parsed = json.loads(text[start : index + 1])
+                    parsed = strict_json_loads(text[start : index + 1])
                     return parsed if isinstance(parsed, dict) else None
-                except json.JSONDecodeError:
+                except ValueError:
                     return None
     if in_string or escape or not 0 < depth <= 2:
         return None
     try:
-        parsed = json.loads(text[start:] + ("}" * depth))
-    except json.JSONDecodeError:
+        parsed = strict_json_loads(text[start:] + ("}" * depth))
+    except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -148,6 +148,16 @@ async def _complete_structured(
 ) -> StructuredResult:
     """调用 LLM 并保证返回通过 schema 校验的 dict；失败带反馈重试。"""
     validator_for(schema).check_schema(schema)  # Configuration errors must fail before paid I/O.
+    schema_instruction = "仅返回符合以下 JSON Schema 的完整 JSON 对象：\n" + json.dumps(
+        schema, ensure_ascii=False, allow_nan=False
+    )
+    if messages and messages[0].get("role") == "system":
+        messages = [
+            {**messages[0], "content": schema_instruction + "\n\n" + messages[0]["content"]},
+            *messages[1:],
+        ]
+    else:
+        messages = [{"role": "system", "content": schema_instruction}, *messages]
     repairs = (
         _max_repairs_default() if max_repairs is None else min(_MAX_REPAIRS, max(0, max_repairs))
     )
@@ -173,6 +183,7 @@ async def _complete_structured(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 profile=profile,
+                output_schema=schema,
                 **routing,
             )
         except _PROVIDER_ERRORS as exc:

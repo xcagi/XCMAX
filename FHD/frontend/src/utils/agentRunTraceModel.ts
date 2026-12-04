@@ -91,6 +91,7 @@ export interface AgentRunTraceData extends ExecutionObservation {
   phases: TracePhase[]
   /** 末次更新的 event_id（用于增量同步判断） */
   last_event_id?: string
+  pending_approval?: { stepId: string; eventId: string }
   /** 是否终态 */
   terminal: boolean
 }
@@ -246,6 +247,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
   let totalDurationMs: number | undefined
   let terminal = false
   let lastEventId: string | undefined
+  let pendingApproval: AgentRunTraceData['pending_approval']
   let traceId: string | undefined
   let runObservation: ExecutionObservation = {}
   let durationScope: string | undefined
@@ -487,6 +489,8 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
       continue
     }
     if (type === 'step.waiting_user') {
+      const stepId = pickString(data, 'step_id')
+      pendingApproval = stepId && ev.event_id ? { stepId, eventId: ev.event_id } : undefined
       const target = findToolPhase(pickString(data, 'node_id', 'step_id'))
       if (target) {
         target.waiting_approval = true
@@ -496,6 +500,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
       continue
     }
     if (type === 'step.approved') {
+      pendingApproval = undefined
       const target = findToolPhase(pickString(data, 'node_id', 'step_id'))
       if (target) {
         target.waiting_approval = false
@@ -623,6 +628,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     duration_scope: durationScope,
     phases,
     last_event_id: lastEventId,
+    ...(status === 'waiting' && !terminal && pendingApproval ? { pending_approval: pendingApproval } : {}),
     terminal,
   }
 }

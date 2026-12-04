@@ -396,9 +396,9 @@ def _registered_router_employee(
     from app.mod_sdk.employee_tool_registry import build_employee_tools_status
 
     if action in ("list", "query"):
-        from app.mod_sdk.employee_directory import build_employee_directory
+        from app.application.capability_catalog import available_employees
 
-        employees = build_employee_directory(include_prompt_only=True)
+        employees = available_employees(runtime_context)
         return {
             "success": True,
             "message": f"已发现 {len(employees)} 个员工",
@@ -461,6 +461,26 @@ def _registered_router_employee(
         "skip_collaboration",
     ):
         payload.pop(key, None)
+    if "assignments" in payload and (
+        action != "execute"
+        or runtime_context.get("employee_collaboration_run") is True
+        or runtime_context.get("_employee_assignment_plan") is True
+    ):
+        return {
+            "success": False,
+            "error_code": "employee_assignment_scope_denied",
+            "message": "上下文协作与已有拆分节点不能再次派发执行任务",
+        }
+    if (
+        action == "execute"
+        and "assignments" not in payload
+        and runtime_context.get("employee_collaboration_run") is not True
+    ):
+        from app.application.group_chat.employee_transport import submit_super_employee_assignment
+
+        external = submit_super_employee_assignment(employee_id, task, payload, runtime_context)
+        if external is not None:
+            return external
     if action == "context" or runtime_context.get("employee_collaboration_run") is True:
         runtime_context = dict(runtime_context)
         runtime_context["employee_collaboration_run"] = True
@@ -494,6 +514,9 @@ def _registered_router_employee(
         context_only=action == "context",
     )
     ok = bool(result.get("success")) and (not bool(result.get("blocked_by_risk_gate")))
+    from app.application.employee_runtime.result_verifier import pending_employee_result
+
+    pending = pending_employee_result(result)
     artifacts = []
     if ok:
         from app.application.tools.workflow_spreadsheet_scope import employee_output_receipts
@@ -501,8 +524,15 @@ def _registered_router_employee(
         artifacts = employee_output_receipts(employee_id, result, runtime_context, workspace_root)
     return {
         "success": ok,
-        "message": "员工执行完成" if ok else str(result.get("error") or "员工执行失败"),
+        "message": (
+            "员工任务已接收，尚待原任务完成"
+            if pending
+            else "员工执行完成"
+            if ok
+            else str(result.get("error") or "员工执行失败")
+        ),
         "employee_id": employee_id,
         "data": result,
         "artifacts": artifacts,
+        **pending,
     }

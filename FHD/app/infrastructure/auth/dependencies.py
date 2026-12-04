@@ -121,11 +121,11 @@ def session_id_from_request(request: HTTPConnection) -> str:
 
 
 def resolve_session_user(request: HTTPConnection) -> Any | None:
-    from app.application.facades.session_facade import get_session_service
-
     sid = session_id_from_request(request)
     if not sid:
         return None
+    from app.application.facades.session_facade import get_session_service
+
     # 桌面进程：存量 admin 会话一律作废（管理端仅网页）
     try:
         from app.application.desktop_admin_gate import assert_desktop_allows_session_id

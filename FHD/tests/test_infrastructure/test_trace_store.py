@@ -13,6 +13,7 @@ from app.infrastructure.llm.trace_store import TraceStore
 
 @pytest.fixture(autouse=True)
 def close_processors(monkeypatch):
+    monkeypatch.setenv("XCAGI_OTLP_EXPORT_AUTHORIZED", "1")
     created = []
     initialize = TraceStore.__init__
 
@@ -58,6 +59,8 @@ class TestRecord:
         store = TraceStore(base_dir=bad / "sub")
         store.record(_span("s2"))  # 不抛异常
         store.flush()
+        assert store.delivery_health()["local_failed"] == 1
+        assert store.delivery_health()["error"] == "local_trace_loss_or_stale_queue"
 
 
 class TestQuery:
@@ -408,3 +411,28 @@ async def test_lifespan_drains_traces_even_when_application_cleanup_fails(tmp_pa
                 store.record(_span(str(i)))
     assert trace_store._store is None
     assert len(store.query()) == 35
+
+
+@pytest.mark.asyncio
+async def test_exporter_shutdown_failure_preserves_original_application_error(monkeypatch):
+    import importlib
+    from contextlib import asynccontextmanager
+
+    from app.infrastructure.llm import trace_store
+
+    lifecycle = importlib.import_module("app.fastapi_app.lifespan")
+    monkeypatch.setattr("app.infrastructure.llm.genai_telemetry.trace_enabled", lambda: False)
+
+    @asynccontextmanager
+    async def failing_application(_app):
+        yield
+        raise RuntimeError("original application cleanup")
+
+    def failing_exporter():
+        raise OSError("secondary telemetry shutdown")
+
+    monkeypatch.setattr(lifecycle, "_application_lifespan", failing_application)
+    monkeypatch.setattr(trace_store, "reset_trace_store", failing_exporter)
+    with pytest.raises(RuntimeError, match="original application cleanup"):
+        async with lifecycle.lifespan(object()):
+            pass

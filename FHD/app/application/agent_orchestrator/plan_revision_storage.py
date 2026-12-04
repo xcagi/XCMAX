@@ -635,8 +635,10 @@ def validate_revision_parent(
     import math
     import time
 
-    from app.application.agent_orchestrator.budget import budget_exceeded_payload
-    from app.application.agent_runtime.verification_budget import verification_reserve
+    from app.application.agent_runtime.verification_budget import (
+        budget_exceeded_payload,
+        verification_reserve,
+    )
     from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
 
     if (parent is None) != (parent_previous is None):
@@ -665,7 +667,7 @@ def validate_revision_parent(
         or model_unsettled(metadata)
     ):
         raise ValueError("original native decision owner is not active and settled")
-    from app.application.agent_orchestrator.budget import runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import runtime_time_remaining
 
     deadline = metadata.get("execution_deadline_at", metadata.get("deadline_at"))
     if metadata.get("active_budget"):

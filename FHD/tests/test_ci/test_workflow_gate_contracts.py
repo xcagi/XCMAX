@@ -13,6 +13,55 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "成都修茈科技有限公司/MODstore_deploy/.github/workflows/ci-backend-python.yml",
+        ".github/workflows/modstore-ci-backend-python.yml",
+    ],
+)
+def test_modstore_runs_original_gates_for_every_workflow_event(path):
+    workflow = yaml.safe_load((ROOT / path).read_text())
+    assert "CI_TEST_SCOPE" not in workflow["env"]
+    for event in ("pull_request", "push"):
+        assert "FHD/mods_admin/_employees/**" in workflow[True][event]["paths"]
+    jobs = workflow["jobs"]
+    for name in ("release-gate", "modstore-backend-test", "java-payment-test"):
+        assert "if" not in jobs[name] and not jobs[name].get("continue-on-error", False)
+    assert "outputs" not in jobs["release-gate"]
+    release = next(
+        step
+        for step in jobs["release-gate"]["steps"]
+        if step.get("name") == "Release gate subset (hard)"
+    )
+    assert "if" not in release
+    assert release["run"] == "python -m pytest -m release_gate -q --tb=short"
+    backend = jobs["modstore-backend-test"]["steps"]
+    coverage = next(
+        step
+        for step in backend
+        if step.get("name", "").startswith("Run tests with coverage")
+    )
+    assert (
+        "if" not in coverage and coverage["env"]["MODSTORE_PY_COVERAGE_FLOOR"] == "40"
+    )
+    assert coverage["run"].startswith(
+        "python -m pytest tests/ -v --cov=modman --cov=modstore_server"
+    )
+    assert "--cov-fail-under=${MODSTORE_PY_COVERAGE_FLOOR}" in coverage["run"]
+    archive = next(
+        step
+        for step in backend
+        if step.get("name") == "Test shared employee archive builds"
+    )
+    assert "if" not in archive
+    assert all(
+        "pr_test_scope.py" not in step.get("run", "")
+        for job in jobs.values()
+        for step in job["steps"]
+    )
+
+
 @pytest.fixture(
     scope="module",
     params=[
@@ -82,6 +131,11 @@ def test_transaction_suite_paths_exist_in_the_tested_tree(path):
     )
     paths = set(re.findall(r"(?<![\w/])(tests/[A-Za-z0-9_./-]+\.py)", commands))
     assert paths
+    assert {
+        "tests/test_application/test_agent_state_snapshot.py",
+        "tests/test_application/test_xiaox_lifecycle.py",
+        "tests/test_application/test_xiaox_hierarchy_binding.py",
+    } <= paths, "the original SQL recovery and hierarchy contracts must execute on PostgreSQL"
     assert not [name for name in sorted(paths) if not (ROOT / "FHD" / name).is_file()]
 
 

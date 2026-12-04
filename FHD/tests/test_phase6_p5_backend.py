@@ -13,6 +13,7 @@ exercised for real.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -173,12 +174,12 @@ class TestParseChatCompletionsResponse:
         with pytest.raises(AttributeError):
             mod_employee_llm._parse_chat_completions_response(["not", "a", "dict"])  # type: ignore[arg-type]
 
-    def test_content_is_stringified(self) -> None:
+    def test_nontext_content_is_rejected(self) -> None:
         out = mod_employee_llm._parse_chat_completions_response(
             {"choices": [{"message": {"content": 42}}]}
         )
-        assert out["success"] is True
-        assert out["content"] == "42"
+        assert out["success"] is False
+        assert out["content"] == ""
 
 
 # ===========================================================================
@@ -192,7 +193,7 @@ class TestCallOpenAICompatibleChat:
     @pytest.mark.asyncio
     async def test_happy_path_returns_json(self) -> None:
         mock_response = MagicMock()
-        mock_response.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+        mock_response.content = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
         mock_response.raise_for_status = MagicMock()
 
         mock_client = AsyncMock()
@@ -218,7 +219,7 @@ class TestCallOpenAICompatibleChat:
     @pytest.mark.asyncio
     async def test_response_format_propagated_to_payload(self) -> None:
         mock_response = MagicMock()
-        mock_response.json.return_value = {"choices": []}
+        mock_response.content = b'{"choices": []}'
         mock_response.raise_for_status = MagicMock()
 
         mock_client = AsyncMock()
@@ -240,7 +241,7 @@ class TestCallOpenAICompatibleChat:
         assert call_kwargs["json"]["response_format"] == {"type": "json_object"}
 
     @pytest.mark.asyncio
-    async def test_recoverable_http_error_returns_none(self) -> None:
+    async def test_connection_error_preserves_retry_classification(self) -> None:
         import httpx
 
         mock_client = AsyncMock()
@@ -248,8 +249,11 @@ class TestCallOpenAICompatibleChat:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
-        with patch("httpx.AsyncClient", return_value=mock_client):
-            out = await mod_employee_llm._call_openai_compatible_chat(
+        with (
+            patch("httpx.AsyncClient", return_value=mock_client),
+            pytest.raises(httpx.ConnectError),
+        ):
+            await mod_employee_llm._call_openai_compatible_chat(
                 [{"role": "user", "content": "hi"}],
                 api_key="k1",
                 chat_url="https://x.example.com/v1/chat/completions",
@@ -258,10 +262,10 @@ class TestCallOpenAICompatibleChat:
                 temperature=0.1,
                 response_format=None,
             )
-        assert out is None
+        mock_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_timeout_error_returns_none(self) -> None:
+    async def test_read_timeout_preserves_unknown_request(self) -> None:
         import httpx
 
         mock_client = AsyncMock()
@@ -269,8 +273,11 @@ class TestCallOpenAICompatibleChat:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
-        with patch("httpx.AsyncClient", return_value=mock_client):
-            out = await mod_employee_llm._call_openai_compatible_chat(
+        with (
+            patch("httpx.AsyncClient", return_value=mock_client),
+            pytest.raises(httpx.ReadTimeout),
+        ):
+            await mod_employee_llm._call_openai_compatible_chat(
                 [{"role": "user", "content": "hi"}],
                 api_key="k1",
                 chat_url="https://x.example.com/v1/chat/completions",
@@ -279,7 +286,7 @@ class TestCallOpenAICompatibleChat:
                 temperature=0.1,
                 response_format=None,
             )
-        assert out is None
+        mock_client.post.assert_awaited_once()
 
 
 # ===========================================================================
@@ -337,9 +344,12 @@ class TestModEmployeeComplete:
         assert "UNKNOWNPROV_BASE_URL" in out["error"]
 
     @pytest.mark.asyncio
-    async def test_direct_path_returns_empty_when_llm_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("safe_connect_failure", [False, True])
+    async def test_only_proven_not_started_request_may_use_host_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, safe_connect_failure
     ) -> None:
+        import httpx
+
         monkeypatch.setenv("XCAGI_LLM_PROVIDER", "deepseek")
         monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-abc")
         monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
@@ -353,7 +363,12 @@ class TestModEmployeeComplete:
             patch.object(
                 mod_employee_llm,
                 "_call_openai_compatible_chat",
-                new=AsyncMock(return_value=None),
+                new=AsyncMock(
+                    return_value=None,
+                    side_effect=httpx.ConnectError("not dispatched")
+                    if safe_connect_failure
+                    else None,
+                ),
             ),
             patch(
                 "app.domain.shared_services.ai_conversation_service.get_ai_conversation_service",
@@ -368,7 +383,8 @@ class TestModEmployeeComplete:
             out = await mod_employee_llm.mod_employee_complete([{"role": "user", "content": "hi"}])
         assert out["success"] is False
         assert "LLM 返回空" in out["error"]
-        completion.assert_awaited_once()
+        assert completion.await_count == int(safe_connect_failure)
+        assert out["retryable"] is False and out["reconciliation_required"] is True
 
     @pytest.mark.asyncio
     async def test_direct_path_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -378,7 +394,10 @@ class TestModEmployeeComplete:
         monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
         monkeypatch.delenv("XCAGI_EMPLOYEE_LLM_MODEL", raising=False)
 
-        raw = {"choices": [{"message": {"content": "answer"}}]}
+        raw = {
+            "choices": [{"message": {"content": "answer"}}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
         with patch.object(
             mod_employee_llm,
             "_call_openai_compatible_chat",
@@ -414,12 +433,21 @@ class TestModEmployeeComplete:
         assert "OpenAI-compatible/XCauto" in out["error"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("outcome", ["empty", "error", "success"])
+    @pytest.mark.parametrize("outcome", ["empty", "error", "missing_usage", "success"])
     async def test_host_uses_selected_provider(self, monkeypatch, outcome):
         monkeypatch.delenv("XCAGI_LLM_PROVIDER", raising=False)
         provider = object()
         response = (
-            {"choices": [{"message": {"content": "host-reply"}}]} if outcome == "success" else None
+            {
+                "choices": [{"message": {"content": "host-reply"}}],
+                **(
+                    {"usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}
+                    if outcome == "success"
+                    else {}
+                ),
+            }
+            if outcome in {"success", "missing_usage"}
+            else None
         )
         completion = AsyncMock(
             side_effect=ConnectionError("unavailable") if outcome == "error" else None,

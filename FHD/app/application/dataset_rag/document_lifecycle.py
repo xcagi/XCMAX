@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from difflib import unified_diff
 from typing import Any
 
 from app.application.dataset_rag.access_policy import (
@@ -368,6 +367,8 @@ class DocumentLifecycle:
         version_label: str = "",
         idempotency_key: str = "",
         expected_source_version: int | None = None,
+        expected_document_snapshot: dict[str, Any] | None = None,
+        source_write_guard: Callable[[], None] | None = None,
         allow_duplicate: bool = False,
         access_context: DatasetAccessContext | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -411,6 +412,22 @@ class DocumentLifecycle:
         )
         if denied is not None:
             return denied
+        from app.application.dataset_rag.source_authority import retain_source_authority
+
+        retain_source_authority(
+            base_metadata,
+            storage_path=self._repository.storage_path,
+            dataset_id=dataset_key,
+            tenant_id=tenant_key,
+            access_context=access_context,
+        )
+        if source_write_guard is not None and expected_document_snapshot is not None:
+            from app.application.dataset_rag.source_authority import AUTHORITY_KEY
+
+            if base_metadata.get(AUTHORITY_KEY) != expected_document_snapshot["metadata"].get(
+                AUTHORITY_KEY
+            ):
+                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
         try:
             if text.strip():
                 extracted_text = text.strip()
@@ -534,6 +551,12 @@ class DocumentLifecycle:
                 for chunk in retrieved_chunks:
                     chunk.metadata = {**(chunk.metadata or {}), "document_id": doc_id}
                 previous = state.documents.get(doc_id)
+                if source_write_guard is not None:
+                    source_write_guard()
+                if expected_document_snapshot is not None and (
+                    previous is None or previous.to_dict() != expected_document_snapshot
+                ):
+                    return {"success": False, "error_code": "dataset_source_changed_during_refresh"}
                 if previous is not None:
                     # Explicit IDs are dataset-wide; admin permission does not
                     # authorize overwriting another tenant's document identity.
@@ -626,6 +649,8 @@ class DocumentLifecycle:
                 self._renumber_chunks(state)
                 self._vector._sync_vector_index_locked(state)
                 self._vector._refresh_index_metadata(state)
+                if source_write_guard is not None:
+                    source_write_guard()
                 self._repository._persist_locked()
             return document_output(document)
         except _DATASET_DOWNLOAD_ERRORS as exc:
@@ -845,37 +870,11 @@ class DocumentLifecycle:
                 }
             from_text = _document_text_locked(state, from_doc.document_id)
             to_text = _document_text_locked(state, to_doc.document_id)
-        from_lines = from_text.splitlines() or ([from_text] if from_text else [])
-        to_lines = to_text.splitlines() or ([to_text] if to_text else [])
-        diff_lines = list(
-            unified_diff(
-                from_lines,
-                to_lines,
-                fromfile=f"{source_label}@{from_doc.version_label}",
-                tofile=f"{source_label}@{to_doc.version_label}",
-                lineterm="",
-            )
+        from app.application.dataset_rag.source_authority import build_document_version_diff
+
+        return build_document_version_diff(
+            dataset_key, source_label, tenant_key, from_doc, to_doc, from_text, to_text
         )
-        added = [
-            line[1:] for line in diff_lines if line.startswith("+") and (not line.startswith("+++"))
-        ]
-        removed = [
-            line[1:] for line in diff_lines if line.startswith("-") and (not line.startswith("---"))
-        ]
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "source": source_label,
-            "tenant_id": tenant_key,
-            "from_document": from_doc.to_dict(),
-            "to_document": to_doc.to_dict(),
-            "from_version": from_doc.version,
-            "to_version": to_doc.version,
-            "changed": from_text != to_text,
-            "added_lines": added,
-            "removed_lines": removed,
-            "diff": diff_lines,
-        }
 
     def rollback_document_version(
         self,
@@ -887,52 +886,14 @@ class DocumentLifecycle:
         metadata: dict[str, Any] | None = None,
         access_context: DatasetAccessContext | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        dataset_key = _clean_key(dataset_id, default="default")
-        source_label = source.strip()
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="default",
-            dataset_id=dataset_key,
-        )
-        if denied is not None:
-            return denied
-        with self._repository.lock:
-            state = self._repository.datasets.get(dataset_key)
-            if state is None:
-                return {"success": False, "dataset_id": dataset_key, "message": "dataset not found"}
-            target_doc = _resolve_document_for_version(
-                state, source=source_label, tenant_id=tenant_key, version=target_version
-            )
-            if target_doc is None:
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "source": source_label,
-                    "tenant_id": tenant_key,
-                    "message": "document version not found",
-                    "target_version": str(target_version),
-                }
-            rollback_text = _document_text_locked(state, target_doc.document_id)
-            rollback_metadata = dict(target_doc.metadata or {})
-            rollback_metadata.update(dict(metadata or {}))
-            rollback_metadata.update(
-                {
-                    "rollback": True,
-                    "rollback_from_version": target_doc.version,
-                    "rollback_from_document_id": target_doc.document_id,
-                    "rollback_at": _utc_now_iso(),
-                }
-            )
-        result = self.ingest_document(
-            dataset_id=dataset_key,
-            source=source_label,
-            text=rollback_text,
-            tenant_id=tenant_key,
-            metadata=rollback_metadata,
-            chunk_strategy="fixed",
+        from app.application.dataset_rag.source_authority import rollback_document_version_impl
+
+        return rollback_document_version_impl(
+            self,
+            dataset_id=dataset_id,
+            source=source,
+            target_version=target_version,
+            tenant_id=tenant_id,
+            metadata=metadata,
             access_context=access_context,
         )
-        result["rolled_back_from"] = target_doc.to_dict()
-        return result

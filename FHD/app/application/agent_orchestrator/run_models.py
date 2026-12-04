@@ -6,14 +6,16 @@ from typing import Any, Literal, cast
 from app.application.agent_orchestrator.business_harness import harness_event_context
 from app.application.agent_orchestrator.run_events import RunEvent, run_event_from_dict
 from app.application.agent_orchestrator.run_model_support import (
+    CallStatus,
+    new_id,
+    normalize_call_status,
+    utc_now_iso,
+)
+from app.application.agent_orchestrator.run_model_support import (
     coerce_float as _coerce_float,
 )
 from app.application.agent_orchestrator.run_model_support import (
     coerce_int as _coerce_int,
-)
-from app.application.agent_orchestrator.run_model_support import (
-    new_id,
-    utc_now_iso,
 )
 from app.domain.task_lifecycle.machine import TaskState
 
@@ -29,8 +31,8 @@ AgentStepStatus = Literal[
     "skipped",
 ]
 
-ToolCallStatus = Literal["running", "completed", "failed"]
-LLMCallStatus = Literal["completed", "failed"]
+ToolCallStatus = CallStatus
+LLMCallStatus = CallStatus
 RetrievalCallStatus = Literal["completed", "failed"]
 MemoryReferenceStatus = Literal["completed", "failed"]
 
@@ -173,7 +175,7 @@ def tool_call_from_dict(data: dict[str, Any]) -> ToolCall:
         tool_id=str(data.get("tool_id") or ""),
         action=str(data.get("action") or ""),
         params=dict(data.get("params") or {}),
-        status=data.get("status") or "running",
+        status=normalize_call_status(data.get("status", "running")),
         output=dict(data.get("output") or {}),
         error=str(data.get("error") or ""),
         cost_units=int(data.get("cost_units") or 0),
@@ -225,7 +227,6 @@ class LLMCall:
 
 
 def llm_call_from_dict(data: dict[str, Any]) -> LLMCall:
-    status = str(data.get("status") or "completed")
     return LLMCall(
         provider_id=str(data.get("provider_id") or ""),
         provider=str(data.get("provider") or ""),
@@ -237,7 +238,7 @@ def llm_call_from_dict(data: dict[str, Any]) -> LLMCall:
         cost_units=_coerce_int(data.get("cost_units")),
         billing_status=str(data.get("billing_status") or ""),
         billing_source=str(data.get("billing_source") or ""),
-        status=cast("LLMCallStatus", status if status in {"completed", "failed"} else "completed"),
+        status=normalize_call_status(data.get("status", "completed")),
         error=str(data.get("error") or ""),
         call_id=str(data.get("call_id") or "") or new_id("llm"),
         created_at=str(data.get("created_at") or "") or utc_now_iso(),
@@ -425,8 +426,11 @@ class AgentRun:
         event_type: str,
         message: str = "",
         data: dict[str, Any] | None = None,
+        *,
+        event_id: str | None = None,
     ) -> RunEvent:
         from app.application.agent_orchestrator.task_context import ensure_run_trace
+        from app.application.agent_orchestrator.trace_observation import stamp_event
 
         context = ensure_run_trace(self, bind=event_type == "run.created" and not self.events)
         payload = {"harness": harness_event_context(self), **context, **dict(data or {})}
@@ -438,7 +442,9 @@ class AgentRun:
             event_type=event_type,
             message=message,
             data=payload,
+            event_id=event_id or new_id("evt"),
         )
+        stamp_event(self, event)
         self.events.append(event)
         self.touch()
         # Logging is observational; failure here must never retry committed tools.
@@ -483,6 +489,7 @@ class AgentRun:
         return event
 
     def to_dict(self) -> dict[str, Any]:
+        from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
         from app.application.agent_orchestrator.task_context import ensure_run_trace
 
         correlation = ensure_run_trace(self, live=False)
@@ -496,6 +503,7 @@ class AgentRun:
             "user_id": self.user_id,
             "message": self.message,
             "status": self.status,
+            **run_state_dimensions(self),
             "plan_id": self.plan_id,
             "intent": self.intent,
             "steps": [step.to_dict() for step in self.steps],
@@ -525,6 +533,8 @@ def active_plan_steps(run: AgentRun, *, include_compensations: bool = False) -> 
 
 
 def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
+    # Public dimension fields are evidence projections, never writable authority.
+    # Restore their source receipts below and derive them again when serializing.
     return AgentRun(
         user_id=str(data.get("user_id") or ""),
         message=str(data.get("message") or ""),

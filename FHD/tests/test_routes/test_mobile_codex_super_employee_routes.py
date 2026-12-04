@@ -7,7 +7,10 @@ from unittest.mock import patch
 import pytest
 from fastapi.responses import JSONResponse
 
+from app.db.models.user import Session as HostSession
+from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from app.utils.device_system.mobile_api import format_mobile_response
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 @pytest.fixture
@@ -76,7 +79,12 @@ async def test_mobile_admin_codex_messages_uses_bearer_user_id_when_user_is_deta
 
 
 @pytest.mark.asyncio
-async def test_mobile_admin_codex_invoke_passes_mobile_context(ext_mod):
+async def test_mobile_admin_codex_invoke_passes_mobile_context(ext_mod, trusted_actor, monkeypatch):
+    actor = trusted_actor(user_id=8, role="admin")
+    with actor.factory.begin() as db:
+        db.get(HostSession, actor.session_row_id).account_kind = "admin"
+    monkeypatch.delenv("XCMAX_FACTORY_CAPABILITY_TOKEN", raising=False)
+    expected_context = request_runtime_context(actor.request)
     seen: dict[str, object] = {}
 
     class FakeCodexService:
@@ -90,12 +98,9 @@ async def test_mobile_admin_codex_invoke_passes_mobile_context(ext_mod):
             }
 
     body = ext_mod.CodexSuperEmployeeMobileMessageBody(message="手机派工", context={})
-    with (
-        patch.object(ext_mod, "_require_mobile_admin", return_value=({}, None)),
-        patch.object(ext_mod, "CodexSuperEmployeeService", return_value=FakeCodexService()),
-    ):
+    with patch.object(ext_mod, "CodexSuperEmployeeService", return_value=FakeCodexService()):
         response = await ext_mod.mobile_admin_codex_super_employee_invoke(
-            SimpleNamespace(headers={}),
+            actor.request,
             body=body,
             user=SimpleNamespace(id=8),
         )
@@ -105,6 +110,7 @@ async def test_mobile_admin_codex_invoke_passes_mobile_context(ext_mod):
     assert seen["user_id"] == 8
     assert seen["message"] == "手机派工"
     assert seen["context"] == {
+        **expected_context,
         "source": "mobile_im",
         "client_surface": "mobile",
         "target_devices": ["all"],

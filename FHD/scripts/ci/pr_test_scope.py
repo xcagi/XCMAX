@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -19,6 +20,7 @@ if __package__ in (None, ""):
 CATALOG = "FHD/config/ci_test_scopes.json"
 FLOOR = "FHD/config/business_contract_floor.json"
 CONTRACTS = "FHD/config/business_contracts.json"
+MODSTORE = "成都修茈科技有限公司/MODstore_deploy"
 EVIDENCE_SOURCE = [
     "scripts/dev/change_classifier.py",
     "FHD/scripts/ci/pr_test_scope.py",
@@ -30,6 +32,8 @@ EVIDENCE_SOURCE = [
     "FHD/.github/workflows/ci-mobile-flutter.yml",
     ".github/workflows/fhd-ci-cd.yml",
     ".github/workflows/fhd-ci-mobile-flutter.yml",
+    ".github/workflows/modstore-ci-backend-python.yml",
+    f"{MODSTORE}/.github/workflows/ci-backend-python.yml",
 ]
 
 
@@ -124,7 +128,9 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
         raise ValueError("invalid scope catalog or empty source change")
     if len({group["name"] for group in catalog["groups"]}) != len(catalog["groups"]):
         raise ValueError("duplicate scope group")
-    tests: dict[str, set[str]] = {"backend": set(), "frontend": set(), "mobile": set()}
+    tests: dict[str, set[str]] = {
+        lane: set() for lane in ("backend", "frontend", "mobile", "modstore")
+    }
     reasons, uncovered = {}, []
     active_groups = set()
     for name in changed:
@@ -139,6 +145,10 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
             and name.endswith((".test.js", ".test.ts"))
             else "mobile"
             if name.startswith("FHD/mobile-flutter-poc/test/") and name.endswith("_test.dart")
+            else "modstore"
+            if name.startswith(f"{MODSTORE}/tests/")
+            and Path(name).name.startswith("test_")
+            and name.endswith(".py")
             else ""
         )
         reasons[name] = [group["name"] for group in selected]
@@ -178,7 +188,12 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
                         raise ValueError("missing required business contract: " + filename)
                     tests["backend"].add(filename)
     lanes = {}
-    prefixes = {"backend": "FHD/", "frontend": "FHD/frontend/", "mobile": "FHD/mobile-flutter-poc/"}
+    prefixes = {
+        "backend": "FHD/",
+        "frontend": "FHD/frontend/",
+        "mobile": "FHD/mobile-flutter-poc/",
+        "modstore": MODSTORE + "/",
+    }
     for lane, prefix in prefixes.items():
         coverage = [
             name
@@ -193,6 +208,9 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
                 and not name.endswith(".d.ts")
                 and name.endswith((".js", ".jsx", ".ts", ".tsx", ".vue"))
                 if lane == "frontend"
+                else name.startswith((f"{MODSTORE}/modman/", f"{MODSTORE}/modstore_server/"))
+                and name.endswith(".py")
+                if lane == "modstore"
                 else name.startswith("FHD/mobile-flutter-poc/lib/") and name.endswith(".dart")
             )
         ]
@@ -211,6 +229,9 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
     files.update("FHD/" + name for name in lanes["backend"]["coverage"])
     files.update("FHD/frontend/" + name for name in lanes["frontend"]["coverage"])
     files.update(prefixes["mobile"] + name for name in lanes["mobile"]["coverage"])
+    files.update(prefixes["modstore"] + name for name in lanes["modstore"]["coverage"])
+    if tests["modstore"]:
+        files.update((f"{MODSTORE}/pyproject.toml", f"{MODSTORE}/tests/conftest.py"))
     files.update(("FHD/pyproject.toml", "FHD/metrics/coverage_ratchet_baseline.json"))
     if tests["frontend"]:
         files.update(
@@ -334,6 +355,27 @@ def scoped_coverage(root: Path, data: dict, lane: str, report: Path) -> dict:
                 sum(x["covered_branches"] for x in summaries),
                 sum(x["num_branches"] for x in summaries),
             ),
+        }
+    elif lane == "modstore":
+        import tomllib
+
+        configurations = [
+            tomllib.loads(git(root, "show", f"{revision}:{MODSTORE}/pyproject.toml").decode())
+            for revision in (data["base_sha"], data["source_sha"])
+        ]
+        floors = {
+            "total": max(
+                config["tool"]["coverage"]["report"]["fail_under"] for config in configurations
+            )
+        }
+        if not raw.get("meta", {}).get("branch_coverage") or not set(files) <= set(raw["files"]):
+            raise ValueError("changed MODstore source missing from branch coverage")
+        summaries = [raw["files"][name]["summary"] for name in files]
+        counts = {
+            "total": (
+                sum(x["covered_lines"] + x["covered_branches"] for x in summaries),
+                sum(x["num_statements"] + x["num_branches"] for x in summaries),
+            )
         }
     else:
         floors = baseline["frontend_floors"]
@@ -502,16 +544,184 @@ def run_mobile(root: Path, scope: dict | None, output: Path) -> dict:
     return result
 
 
+def run_modstore(root: Path, scope: dict, output: Path, *, release: bool = False) -> dict:
+    """Use the original native Python collector and evidence verifier for this lane."""
+    from xml.etree import ElementTree
+
+    if (
+        scope is None
+        or os.environ.get("GITHUB_SHA") != scope["source_sha"]
+        or any(
+            not os.environ.get(key, "").isdigit() or int(os.environ[key]) < 1
+            for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
+        )
+    ):
+        raise ValueError("MODstore scope requires the exact source, run and attempt")
+    selected = scope["lanes"]["modstore"]["tests"]
+    output.mkdir(parents=True, exist_ok=True)
+    result = {
+        "measurement": scope["measurement"],
+        "global_coverage": False,
+        "source_sha": scope["source_sha"],
+        "scope_sha256": fingerprint(scope),
+        "status": "not_applicable",
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+    }
+    if selected:
+        workspace = root / MODSTORE
+        if release:
+            report = output / "release.xml"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    *selected,
+                    "-m",
+                    "release_gate",
+                    "-q",
+                    "--tb=short",
+                    f"--junitxml={report}",
+                ],
+                cwd=workspace,
+                check=True,
+            )
+            suites = ElementTree.parse(report).getroot().iter("testsuite")
+            counts = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
+            for suite in suites:
+                for key in counts:
+                    counts[key] += int(suite.get(key, "0"))
+            if counts["tests"] <= counts["skipped"] or counts["failures"] or counts["errors"]:
+                raise ValueError("MODstore release scope has no successful execution")
+            result.update(
+                status="passed",
+                outcomes=counts,
+                junit_sha256=hashlib.sha256(report.read_bytes()).hexdigest(),
+            )
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from scripts.ci.backend_shards import seal, verify, verify_scopes
+
+            directory = output / "shards/shard-1"
+            directory.mkdir(parents=True, exist_ok=True)
+            env = {
+                **os.environ,
+                "BACKEND_SHARD_TOTAL": "1",
+                "BACKEND_SHARD_INDEX": "1",
+                "BACKEND_SOURCE_SHA": scope["source_sha"],
+                "PYTHONPATH": os.pathsep.join(
+                    (str(root / "FHD"), str(workspace), os.environ.get("PYTHONPATH", ""))
+                ),
+            }
+            env.pop("BACKEND_TIMINGS_FILE", None)
+            (directory / "dependency-versions.json").write_bytes(
+                subprocess.check_output(
+                    [sys.executable, "-m", "pip", "list", "--format=json"], cwd=workspace
+                )
+            )
+            for mode in ("full", "behavior"):
+                full = (
+                    json.loads((directory / "full.json").read_text())
+                    if mode == "behavior"
+                    else None
+                )
+                if full is not None and not full["excluded_ramp"]:
+                    shutil.copyfile(directory / "full.xml", directory / "behavior.xml")
+                    shutil.copyfile(directory / ".coverage.full", directory / ".coverage.behavior")
+                    (directory / "behavior.json").write_text(json.dumps({**full, "mode": mode}))
+                    continue
+                mode_env = {
+                    **env,
+                    "BACKEND_SHARD_MODE": mode,
+                    "BACKEND_SHARD_MANIFEST": str(directory / f"{mode}.json"),
+                }
+                arguments = ["-m", "not coverage_ramp"] if mode == "behavior" else []
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "tests/",
+                        "-q",
+                        "-p",
+                        "scripts.ci.backend_shards",
+                        *arguments,
+                        "--cov=modman",
+                        "--cov=modstore_server",
+                        "--cov-branch",
+                        "--cov-report=",
+                        "--cov-fail-under=0",
+                        f"--junitxml={directory / (mode + '.xml')}",
+                    ],
+                    cwd=workspace,
+                    env=mode_env,
+                    check=True,
+                )
+                shutil.copyfile(workspace / ".coverage", directory / f".coverage.{mode}")
+            seal(directory)
+            expected = {
+                key: env[key]
+                for key in (
+                    "GITHUB_SHA",
+                    "GITHUB_RUN_ID",
+                    "GITHUB_RUN_ATTEMPT",
+                    "BACKEND_SOURCE_SHA",
+                )
+            }
+            summaries = [
+                verify(output / "shards", 1, mode, expected, source_root=workspace)
+                for mode in ("full", "behavior")
+            ]
+            verify_scopes(summaries)
+            if not summaries[0]["outcomes"].get("passed"):
+                raise ValueError("MODstore scope did not execute any passing test")
+            coverages = {}
+            for mode in ("full", "behavior"):
+                report = output / f"coverage-{mode}.json"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "coverage",
+                        "json",
+                        "--fail-under=0",
+                        f"--data-file={directory / ('.coverage.' + mode)}",
+                        "-o",
+                        str(report),
+                    ],
+                    cwd=workspace,
+                    check=True,
+                )
+                coverages[mode] = scoped_coverage(root, scope, "modstore", report)
+            result.update(status="passed", evidence=summaries, coverage=coverages)
+    # Revalidate the actual scope and all source hashes after native execution.
+    if read_scope(root) != scope:
+        raise ValueError("MODstore scope changed during execution")
+    (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("create", "read", "frontend-plan", "coverage", "run-mobile")
+        "command",
+        choices=(
+            "create",
+            "read",
+            "frontend-plan",
+            "coverage",
+            "run-mobile",
+            "modstore-plan",
+            "run-modstore",
+            "run-modstore-release",
+        ),
     )
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--source", default="")
     parser.add_argument("--head", default="")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--lane", choices=("backend", "frontend", "mobile"))
+    parser.add_argument("--lane", choices=("backend", "frontend", "mobile", "modstore"))
     parser.add_argument("--total", type=int, default=4)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -543,6 +753,28 @@ def main() -> None:
                 args.output.write_text(json.dumps(data, indent=2) + "\n")
         elif args.command == "run-mobile":
             data = run_mobile(args.root, data, args.output)
+        elif args.command == "modstore-plan":
+            outputs = {
+                "modstore": data is None or bool(data["lanes"]["modstore"]["tests"]),
+                "java": data is None
+                or any(
+                    name.startswith(MODSTORE + "/java_payment_service/") for name in data["paths"]
+                ),
+                "shared": data is None
+                or any(
+                    name.startswith(("packages/xcagi_common/", "FHD/mods/_employees/"))
+                    for name in data["paths"]
+                ),
+            }
+            if output := os.environ.get("GITHUB_OUTPUT"):
+                with Path(output).open("a") as stream:
+                    for key, value in outputs.items():
+                        stream.write(f"{key}={str(value).lower()}\n")
+            data = outputs
+        elif args.command in ("run-modstore", "run-modstore-release"):
+            data = run_modstore(
+                args.root, data, args.output, release=args.command.endswith("-release")
+            )
         elif args.lane and data:
             data = {
                 **data["lanes"][args.lane],

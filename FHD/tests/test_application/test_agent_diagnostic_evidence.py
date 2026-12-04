@@ -74,6 +74,16 @@ def test_real_ssot_retains_reproduction_after_original_sql_run_changes(ledger, c
     assert snapshot["inputs"]["now"] == observed_at
     assert snapshot["inputs"]["stale_after_seconds"] == 120.0
     assert evidence["source_payload_retained"] is evidence["business_replay_allowed"] is False
+    regression = evidence["regression_case"]
+    assert regression["snapshot_sha256"] == snapshot["sha256"]
+    assert regression["classification_replay"] == "PASS"
+    assert regression["real_model_exam"] == "BLOCKED"
+    assert (
+        regression["business_repair_verified"]
+        is regression["production_side_effects_allowed"]
+        is False
+    )
+    assert evidence["trace_quality"]["production_acceptance"] is False
     assert context["evidence_ref"]["kind"] == "agent_diagnostic_classification_snapshot"
     assert context["evidence_ref"]["snapshot_sha256"] == snapshot["sha256"]
     assert context["evidence_ref"]["sha256"] == diagnostic_digest(evidence)

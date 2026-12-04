@@ -175,8 +175,12 @@ def apply_clarification_answer(
     confirmed: bool = False,
     allowed_fields: set[str] | None = None,
     answered_by: str | None = None,
+    _prepare_contract_revision: bool = True,
 ) -> None:
     """Apply a bounded answer to the exact clarification node in the durable plan."""
+    previous = deepcopy(run) if run.metadata.get("subtask_contract") else None
+    if previous is not None and str(answered_by or "") != run.user_id:
+        raise ClarificationAnswerError("子任务合同修订须由原任务所有者答复")
     step = next((item for item in run.steps if item.step_id == step_id), None)
     if (
         run.status != "waiting_user"
@@ -479,8 +483,27 @@ def apply_clarification_answer(
             "plan_sha256": plan_fingerprint(candidate_plan),
             "answered_by": run.user_id,
             "control_receipts": [_control_binding(run, answered) for answered in answered_steps],
+            "answer": {
+                "parameters": deepcopy(parameters),
+                "confirmed": bool(confirmed),
+                "allowed_fields": sorted(allowed_fields or ()),
+            },
         },
     )
+    from app.application.agent_orchestrator.observation_contract import record_user_feedback
+
+    # The answer and revised remaining plan share the caller's existing CAS.
+    # This proves what the original user corrected, not a business effect.
+    if _prepare_contract_revision:
+        # The internal contract replay first restores the original answer's
+        # event identity, then invokes this same observation projection.
+        record_user_feedback(run, run.events[-1], step=step)
+    if previous is not None and _prepare_contract_revision:
+        from app.application.agent_orchestrator.subtask_contract_sql import (
+            prepare_clarification_revision,
+        )
+
+        prepare_clarification_revision(run, previous)
 
 
 def pause_for_clarification(run: AgentRun, step: AgentStep, outputs: dict | None = None) -> bool:
