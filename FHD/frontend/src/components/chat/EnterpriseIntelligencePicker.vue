@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import 'element-plus/es/components/message-box/style/css'
+import 'element-plus/theme-chalk/base.css'
+import 'element-plus/theme-chalk/el-input.css'
+import 'element-plus/theme-chalk/el-button.css'
+import 'element-plus/theme-chalk/el-overlay.css'
+import 'element-plus/theme-chalk/el-message-box.css'
 import api from '@/api/core'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { create, PipsMode, type API } from 'nouislider'
