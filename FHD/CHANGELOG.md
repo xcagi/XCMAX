@@ -1,4 +1,5 @@
 ## Unreleased
+- CI：补齐 #3809 三个未映射路径（租户上下文、发版打包脚本与预发环境库）到既有官方测试范围分组，并挂接既有直接消费者，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - CI：补齐 #3809 四个未映射路径（审计日志、记忆向量库、后端隔离夹具与 application conftest）与既有直接消费者的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - CI：补齐生产镜像 `FHD/ops/docker/Dockerfile.fhd-api` 与既有维护运行时内容测试的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - Map `FHD/scripts/dev/check_openapi_compat.py` in `FHD/config/ci_test_scopes.json`.
