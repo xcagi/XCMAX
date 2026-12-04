@@ -60,6 +60,7 @@ def settle_rejected_legacy_dispatch(memory: Dict[str, Any], user_id: int) -> boo
         or not isinstance(raw, dict)
         or raw.get("request_id") != request_id
         or not isinstance(response, dict)
+        or response.get("http_status") != 401
         or response.get("error") != "service_token_invalid"
         or response.get("task_id")
         or response.get("subtask_id")

@@ -1343,6 +1343,7 @@ def _post_para_api_once(
                             else resp.text[:500]
                         )
                         response = h._summarize_para_response(body)
+                        response["http_status"] = resp.status_code
                         if rejection := service_auth_rejection(grant, resp.status_code, response):
                             return rejection
                         rejected = h._outbox_response(
