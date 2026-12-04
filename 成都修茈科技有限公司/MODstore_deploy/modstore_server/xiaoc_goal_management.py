@@ -19,7 +19,7 @@ from modstore_server.xiaoc_goal_governance import (
     observed_priority,
     review_milestones,
 )
-from modstore_server.xiaoc_life_policy import LifePolicyError, parse_time
+from modstore_server.xiaoc_life_policy import LifePolicyError, authorization_deadline, parse_time
 
 ORIGIN = "customer_value_gap/v1"
 STAGES = (
@@ -131,7 +131,7 @@ def discover_goal_candidate(
     policy = state.get("policy", {})
     deadline = now + timedelta(days=7)
     if policy.get("authorization_expires_at"):
-        deadline = min(deadline, parse_time(policy["authorization_expires_at"]))
+        deadline = authorization_deadline(deadline, policy["authorization_expires_at"])
     if deadline <= now:
         return None
     existing = {goal.get("id") for goal in goals if isinstance(goal, dict)}
@@ -464,8 +464,8 @@ def compile_autonomous_review_plan(
     authorization_expiry = policy.get("authorization_expires_at")
     if authorization_expiry is not None:
         try:
-            expires = parse_time(authorization_expiry)
             proposal_expires = parse_time(limits["expires_at"])
+            expires = authorization_deadline(proposal_expires, authorization_expiry)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise LifePolicyError("当前授权期限无效") from exc
         if not now < proposal_expires <= expires:

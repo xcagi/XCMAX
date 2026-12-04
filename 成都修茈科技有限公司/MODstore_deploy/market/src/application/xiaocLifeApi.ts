@@ -43,7 +43,7 @@ export interface XiaoCPortfolioTemplate {
 }
 
 export interface XiaoCLifePolicy {
-  daily_token_limit: number
+  daily_token_limit: number | 'unlimited'
   daily_cycle_limit: number
   exploration_percent: number
   wake_interval_seconds: number

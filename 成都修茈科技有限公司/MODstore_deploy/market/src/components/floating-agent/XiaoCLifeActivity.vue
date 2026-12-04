@@ -74,7 +74,8 @@ async function savePolicy() {
     formError.value = '授权到期时间须在未来 31 天内。'
     return
   }
-  if (draft.value.daily_token_limit > 0 && !Number.isFinite(expiry)) {
+  const permanent = draft.value.authorization_expires_at === 'permanent'
+  if (draft.value.daily_token_limit !== 0 && !permanent && !Number.isFinite(expiry)) {
     formError.value = '开启后台模型预算时，请填写授权到期时间。'
     return
   }
@@ -82,7 +83,7 @@ async function savePolicy() {
     {
       policy: {
         ...draft.value,
-        authorization_expires_at: Number.isFinite(expiry) ? new Date(expiry).toISOString() : null,
+        authorization_expires_at: permanent ? 'permanent' : Number.isFinite(expiry) ? new Date(expiry).toISOString() : null,
       },
     },
     expectedRevision.value,
@@ -184,7 +185,7 @@ async function promote(goalId: string) {
         <dt>今日 tokens</dt>
         <dd>
           {{ life.state.budget.used_tokens }} 已用 · {{ life.state.budget.reserved_tokens }} 预留 /
-          {{ life.state.policy.daily_token_limit }} 上限（北京时间）
+          {{ life.state.policy.daily_token_limit === 'unlimited' ? '不限额' : life.state.policy.daily_token_limit + ' 上限' }}（北京时间）
         </dd>
         <dt>今日自主轮次</dt>
         <dd>{{ life.state.budget.cycles }} / {{ life.state.policy.daily_cycle_limit }}</dd>
@@ -192,7 +193,7 @@ async function promote(goalId: string) {
         <dd>{{ life.state.budget.exploration_tokens }} tokens · 预算占比 {{ life.state.policy.exploration_percent }}%</dd>
         <dt>授权到期</dt>
         <dd>
-          {{ life.state.policy.authorization_expires_at ? formatTime(life.state.policy.authorization_expires_at) : '未授权后台模型消费' }}
+          {{ life.state.policy.authorization_expires_at === 'permanent' ? '永久有效' : life.state.policy.authorization_expires_at ? formatTime(life.state.policy.authorization_expires_at) : '未授权后台模型消费' }}
         </dd>
       </dl>
       <ul v-if="life.state.blockers.length" class="life-blockers" aria-label="运行等待原因">
@@ -215,7 +216,9 @@ async function promote(goalId: string) {
               由当前管理员授权使用平台额度，思考和探索共用每日总额度；不扣管理员个人钱包。提高等级不会自动开通预算；0 表示停止新增模型消费。
             </p>
             <ElFormItem label="每日模型 token 上限">
-              <ElInputNumber
+              <label><input type="checkbox" :checked="draft.daily_token_limit === 'unlimited'" :disabled="life.saving"
+                @change="draft.daily_token_limit = ($event.target as HTMLInputElement).checked ? 'unlimited' : 0" />不限额</label>
+              <ElInputNumber v-if="draft.daily_token_limit !== 'unlimited'"
                 :model-value="draft.daily_token_limit"
                 @update:model-value="setPolicyNumber('daily_token_limit', $event)"
                 :min="0"
@@ -272,7 +275,9 @@ async function promote(goalId: string) {
               <p class="xiaoc-muted">有来源的反思将进入这个方案的原审核流程；工程执行继续使用已批准的公司预算。</p>
             </ElFormItem>
             <ElFormItem label="授权到期时间（本地时间，最多 31 天）">
-              <input v-model="expiresAt" type="datetime-local" aria-label="授权到期时间" :disabled="life.saving" />
+              <label><input type="checkbox" :checked="draft.authorization_expires_at === 'permanent'" :disabled="life.saving"
+                @change="draft.authorization_expires_at = ($event.target as HTMLInputElement).checked ? 'permanent' : null; expiresAt = ''" />永久授权</label>
+              <input v-if="draft.authorization_expires_at !== 'permanent'" v-model="expiresAt" type="datetime-local" aria-label="授权到期时间" :disabled="life.saving" />
             </ElFormItem>
             <p v-if="formError || life.error" class="xiaoc-error" role="alert">{{ formError || life.error }}</p>
             <div class="xiaoc-toolbar">

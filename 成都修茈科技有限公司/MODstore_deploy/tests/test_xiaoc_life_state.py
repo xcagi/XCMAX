@@ -463,6 +463,22 @@ def test_budget_updates_never_clear_consumption_or_allow_unbounded_authority(dat
         configure(authorization_expires_at=(store.utcnow() + timedelta(days=32)).isoformat())
 
 
+def test_explicit_unlimited_permanent_policy_keeps_cycle_limits_and_can_be_revoked(database, monkeypatch):
+    configure(daily_token_limit="unlimited", authorization_expires_at="permanent", daily_cycle_limit=1)
+    now = (store.utcnow() + timedelta(days=32)).replace(hour=4)
+    monkeypatch.setattr(store, "utcnow", lambda: now)
+    claim = store.claim_cycle(domain="enterprise", reserve_tokens=200)
+    assert claim["reserved_tokens"] == 200
+    assert store.parse_time(claim["deadline"]) == now + timedelta(seconds=300)
+    finish(claim, actual_tokens=150)
+    assert store.read_state()["budget"]["used_tokens"] == 150
+    monkeypatch.setattr(store, "utcnow", lambda: now + timedelta(hours=1))
+    assert store.claim_cycle(domain="enterprise", reserve_tokens=1) is None
+    state = configure(daily_token_limit="unlimited", authorization_expires_at=None, daily_cycle_limit=2)
+    assert state["budget"]["used_tokens"] == 150
+    assert store.claim_cycle(domain="enterprise", reserve_tokens=1) is None
+
+
 def test_api_scopes_mode_to_server_identity_and_rejects_forged_owners(database):
     identity = {"user": SimpleNamespace(id=7, is_admin=True)}
     app = FastAPI()

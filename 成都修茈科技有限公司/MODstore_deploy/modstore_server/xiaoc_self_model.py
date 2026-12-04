@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from modstore_server.xiaoc_life_policy import IDENTITY_ID, parse_time, utcnow
+from modstore_server.xiaoc_life_policy import IDENTITY_ID, authorization_active, parse_time, utcnow
 
 
 class IdentityProof(BaseModel):
@@ -75,7 +75,7 @@ def execution_scope(
     policy = state.get("policy") or {}
     expiry = policy.get("authorization_expires_at")
     try:
-        unexpired = bool(expiry and parse_time(expiry) > (now or utcnow()))
+        unexpired = authorization_active(expiry, now or utcnow())
     except (ValueError, TypeError):
         return None
     return _digest(

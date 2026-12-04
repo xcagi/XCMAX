@@ -30,9 +30,13 @@ from modstore_server.xiaoc_life_checkpoint import make_checkpoint, same_checkpoi
 from modstore_server.xiaoc_life_policy import (
     IDENTITY_ID,
     MINIMUM_LEVEL,
+    PERMANENT_AUTHORIZATION,
+    UNLIMITED_DAILY_TOKENS,
     LifePolicy,
     LifePolicyError,
     LifeUpdate,
+    authorization_active,
+    authorization_deadline,
     parse_time,
     utcnow,
 )
@@ -156,10 +160,10 @@ def _blockers(data: dict[str, Any], session: Session) -> list[str]:
     if not _active_principal(session, data.get("owner_user_id")):
         blocked.append("自主活动尚未绑定有效的管理员授权")
     policy = data["policy"]
-    if policy["daily_token_limit"] <= 0:
+    if (limit := policy["daily_token_limit"]) != UNLIMITED_DAILY_TOKENS and limit <= 0:
         blocked.append("自主活动每日模型预算为零")
     expiry = policy.get("authorization_expires_at")
-    if not expiry or parse_time(expiry) <= utcnow():
+    if not authorization_active(expiry, utcnow()):
         blocked.append("自主活动预算未授权或已到期")
     if data.get("unknown_usage"):
         blocked.append("上一轮模型用量或执行结果未知，保留额度等待回执核对")
@@ -177,7 +181,8 @@ def _admission_blockers(data: dict[str, Any]) -> list[str]:
     blocked = []
     if budget["cycles"] >= policy["daily_cycle_limit"]:
         blocked.append("今日自主活动次数已耗尽")
-    if budget["used_tokens"] + budget["reserved_tokens"] >= policy["daily_token_limit"]:
+    limit = policy["daily_token_limit"]
+    if limit != UNLIMITED_DAILY_TOKENS and budget["used_tokens"] + budget["reserved_tokens"] >= limit:
         blocked.append("今日自主活动模型预算已耗尽")
     return blocked
 
@@ -478,7 +483,7 @@ def update_settings(body: LifeUpdate, *, actor_user_id: int) -> dict[str, Any]:
         if body.policy is not None:
             policy = LifePolicy.model_validate({**data["policy"], **body.policy})
             expiry = policy.authorization_expires_at
-            if expiry and not utcnow() < parse_time(expiry) <= utcnow() + timedelta(days=31):
+            if expiry not in (None, PERMANENT_AUTHORIZATION) and not utcnow() < parse_time(expiry) <= utcnow() + timedelta(days=31):
                 raise LifePolicyError("预算授权到期时间须在未来 31 天内")
             if previous_owner not in (None, actor_user_id):
                 settled = _settled_owner_goals(data, session)
@@ -701,17 +706,20 @@ def claim_cycle(*, domain: str, reserve_tokens: int) -> dict[str, Any] | None:
             _audit_admission_denial(data, session, reasons)
             return None
         exploring = domain == "exploration"
-        share = policy["daily_token_limit"] * policy["exploration_percent"] // 100
-        lane_cap = share if exploring else policy["daily_token_limit"] - share
-        lane_used = (
-            budget["exploration_tokens"] + budget["exploration_reserved_tokens"]
-            if exploring
-            else budget["used_tokens"]
-            + budget["reserved_tokens"]
-            - budget["exploration_tokens"]
-            - budget["exploration_reserved_tokens"]
-        )
-        reserved = min(reserve_tokens, max(0, lane_cap - lane_used))
+        limit = policy["daily_token_limit"]
+        reserved = reserve_tokens
+        if limit != UNLIMITED_DAILY_TOKENS:
+            share = limit * policy["exploration_percent"] // 100
+            lane_cap = share if exploring else limit - share
+            lane_used = (
+                budget["exploration_tokens"] + budget["exploration_reserved_tokens"]
+                if exploring
+                else budget["used_tokens"]
+                + budget["reserved_tokens"]
+                - budget["exploration_tokens"]
+                - budget["exploration_reserved_tokens"]
+            )
+            reserved = min(reserve_tokens, max(0, lane_cap - lane_used))
         if reserve_tokens and reserved <= 0:
             _audit_admission_denial(data, session, ["domain_token_allocation_exhausted"])
             return None
@@ -729,8 +737,8 @@ def claim_cycle(*, domain: str, reserve_tokens: int) -> dict[str, Any] | None:
             "phase": "claimed",
             "phase_started_at": now.isoformat(),
             "started_at": now.isoformat(),
-            "deadline": min(
-                now + timedelta(seconds=300), parse_time(policy["authorization_expires_at"])
+            "deadline": authorization_deadline(
+                now + timedelta(seconds=300), policy["authorization_expires_at"]
             ).isoformat(),
         }
         data["active_cycle"] = cycle
