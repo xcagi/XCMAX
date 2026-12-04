@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from typing import Any, Dict, Optional, Tuple
@@ -17,6 +18,67 @@ from modstore_server.operational_errors import RECOVERABLE_ERRORS
 from . import config
 from . import memory as memory_domain
 from . import store
+
+
+def settle_rejected_legacy_dispatch(memory: Dict[str, Any], user_id: int) -> bool:
+    """Recover a confirmed pre-admission refusal without issuing a second dispatch."""
+    pending = memory.get("pending_execution")
+    if (
+        memory.get("execution_state_unavailable")
+        or not isinstance(pending, dict)
+        or pending.get("user_id") != user_id
+        or pending.get("state") != "waiting_reconciliation"
+        or pending.get("step") != "code"
+        or pending.get("employee_id") != "vibe-coding-maintainer"
+        or pending.get("steps") != []
+        or pending.get("task_id")
+        or pending.get("code_task_id")
+    ):
+        return False
+    request_id = str(pending.get("request_id") or "")
+    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return False
+
+    from modstore_server.para_delegate_handler import _outbox_dir
+
+    try:
+        matches = list(_outbox_dir().glob(f"*-{request_id}.json"))
+        if len(matches) != 1 or matches[0].is_symlink() or matches[0].stat().st_size > 1048576:
+            return False
+        receipt = json.loads(matches[0].read_text(encoding="utf-8"))
+    except RECOVERABLE_ERRORS:
+        return False
+    if not isinstance(receipt, dict):
+        return False
+    response = receipt.get("para_response")
+    raw = receipt.get("raw_input")
+    if (
+        receipt.get("request_id") != request_id
+        or receipt.get("employee_id") != pending["employee_id"]
+        or receipt.get("para_task_id")
+        or not isinstance(receipt.get("para_payload"), dict)
+        or not isinstance(raw, dict)
+        or raw.get("request_id") != request_id
+        or not isinstance(response, dict)
+        or response.get("error") != "service_token_invalid"
+        or response.get("task_id")
+        or response.get("subtask_id")
+    ):
+        return False
+
+    pending.update(
+        state="settled",
+        steps=[{
+            "step": "code",
+            "employee_id": pending["employee_id"],
+            "ok": False,
+            "error": "service_token_invalid",
+            "status": "failed",
+            "para": {"task_id": None, "request_id": request_id},
+            "requires_reconciliation": False,
+        }],
+    )
+    return True
 
 
 def _pending_execution_candidate(memory: Dict[str, Any], user_id: int) -> Optional[Dict[str, Any]]:

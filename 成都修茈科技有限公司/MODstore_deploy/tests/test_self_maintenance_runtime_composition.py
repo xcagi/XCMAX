@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+import json
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -461,6 +462,36 @@ def test_unbound_pending_execution_blocks_even_forced_remediation(pending):
     assert result["reason"] == "pending_execution_identity_unavailable"
     assert harness.calls == harness.outcomes == []
     assert harness.memory["pending_execution"] == pending
+
+
+@pytest.mark.parametrize("error", ["service_token_invalid", "upstream_timeout"])
+def test_resume_requires_receipt_of_definite_rejection(monkeypatch, tmp_path, error):
+    outbox = tmp_path / "para_outbox"
+    outbox.mkdir()
+    monkeypatch.setenv("MODSTORE_PARA_OUTBOX_DIR", str(outbox))
+    harness = RuntimeHarness("durable")
+    req = "a" * 32
+    employee = "vibe-coding-maintainer"
+    harness.memory["pending_execution"] = {
+        "user_id": 7, "request_id": req, "run_id": "original", "employee_id": employee,
+        "step": "code", "steps": [], "scope_steps": ["code", "review", "qa"],
+        "state": "waiting_reconciliation", "task_id": "",
+    }
+    (outbox / f"2026-12-02-{req}.json").write_text(json.dumps({
+        "request_id": req, "employee_id": employee, "raw_input": {"request_id": req},
+        "para_payload": {"title": "original"}, "para_response": {"error": error},
+    }))
+
+    result = harness.runtime.run(force=True)
+
+    assert harness.calls == []
+    if error == "service_token_invalid":
+        assert result["steps"][0]["para"]["request_id"] == req
+        assert result["status"] == "failed"
+        assert "pending_execution" not in harness.memory
+    else:
+        assert result["status"] == "waiting_reconciliation"
+        assert harness.memory["pending_execution"]["request_id"] == req
 
 
 @pytest.mark.parametrize("known_reason", [False, True])
