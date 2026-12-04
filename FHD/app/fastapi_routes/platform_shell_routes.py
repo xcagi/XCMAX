@@ -95,12 +95,12 @@ async def platform_shell_employee_tools():
 
 
 def _employee_directory_for_request(request: Request) -> tuple[list[dict], bool]:
-    from app.fastapi_routes.system_routes import _is_platform_admin
     from app.infrastructure.auth.dependencies import get_logged_in_user
+    from app.infrastructure.auth.tenant_context import is_platform_admin
     from app.mod_sdk.employee_directory import visible_employee_directory
 
     user = get_logged_in_user(request)
-    include_admin = _is_platform_admin(user)
+    include_admin = is_platform_admin(user)
     return visible_employee_directory(request, include_admin=include_admin), include_admin
 
 

@@ -23,6 +23,7 @@ from modstore_server import strategic_portfolio_runtime as runtime
 from modstore_server import strategic_remote_bridge as remote
 from modstore_server.api.deps import get_db
 from modstore_server.db.mac_control import MacControlTask
+from modstore_server.db.xiaoc_life import XiaoCLifeEvent, XiaoCLifeState
 from modstore_server.mac_control_dispatch_api import router
 from modstore_server.mac_control_store import request_cancellation
 from modstore_server.models import IncidentEvent, RetortEvolutionRun
@@ -147,6 +148,12 @@ def work(configured, gateway, monkeypatch):
             return {"workflow_runs": deepcopy(runs), "total_count": len(runs)}
         if path.endswith("/jobs?per_page=100"):
             return {"total_count": len(state.jobs), "jobs": deepcopy(state.jobs)}
+        if path.endswith(f"/compare/{SOURCE}...{CANDIDATE}"):
+            return {
+                "status": "ahead",
+                "merge_base_commit": {"sha": SOURCE},
+                "files": [{"filename": "FHD/app/fix.py"}],
+            }
         if "/git/ref/heads/" in path:
             return {"object": {"sha": CANDIDATE}}
         pytest.fail(f"unexpected native read {method} {path}")
@@ -257,7 +264,40 @@ def work(configured, gateway, monkeypatch):
     state.client.close()
 
 
-def approve(work, *, expected="waiting"):
+def approve(work, *, expected="waiting", disposition="repair_pr"):
+    from modstore_server.xiaoc_life_store import IDENTITY_ID
+
+    if disposition:
+        with work.factory() as session:
+            now = datetime.now(UTC)
+            refs = ["original-pr:fixture"]
+            session.add(XiaoCLifeState(identity_id=IDENTITY_ID, state_json="{}", updated_at=now))
+            session.flush()
+            session.add(
+                XiaoCLifeEvent(
+                    id=uuid.uuid4().hex,
+                    identity_id=IDENTITY_ID,
+                    kind="enterprise",
+                    status="completed",
+                    summary="Original PR classification",
+                    evidence_json=json.dumps(refs),
+                    details_json=json.dumps(
+                        {
+                            "owner_user_id": 7,
+                            "engineering_triage": {
+                                "request_digest": work.original_digest,
+                                "evidence_refs": refs,
+                                "disposition": disposition,
+                                "files": ["FHD/app/fix.py"] if disposition == "repair_pr" else [],
+                            },
+                        }
+                    ),
+                    model=accounting.MODEL,
+                    actual_tokens=42,
+                    created_at=now,
+                )
+            )
+            session.commit()
     tariffs = [
         {
             "provider": "litellm",
@@ -555,6 +595,13 @@ def test_unknown_usage_keeps_original_candidate_unpublishable(work, monkeypatch)
     assert not record["execution"].get("reports")
     assert company.totals(work.company_id)["held"]["tokens"] > 0
     assert company.totals(work.company_id)["slots"] == 1
+
+
+@pytest.mark.parametrize("disposition", [None, "baseline"])
+def test_budget_does_not_dispatch_without_xiaox_repair(work, disposition):
+    approve(work, expected="unknown", disposition=disposition)
+    repair.sync(work.factory)
+    assert not work.writes and not work.submissions
 
 
 def test_source_attempt_change_cannot_acquire_an_original_budget(work):

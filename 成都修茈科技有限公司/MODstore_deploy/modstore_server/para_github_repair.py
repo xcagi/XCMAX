@@ -52,6 +52,86 @@ def original(session, request, *, active=False):
     return row, source, json.loads(row.snapshot_json)
 
 
+def _life_triages(session, task, owner):
+    from modstore_server.db.xiaoc_life import XiaoCLifeEvent
+    from modstore_server.xiaoc_life_store import IDENTITY_ID
+
+    rows = (
+        session.query(XiaoCLifeEvent)
+        .filter(
+            XiaoCLifeEvent.identity_id == IDENTITY_ID,
+            XiaoCLifeEvent.kind == "enterprise",
+            XiaoCLifeEvent.status == "completed",
+            XiaoCLifeEvent.actual_tokens.is_not(None),
+            XiaoCLifeEvent.details_json.contains(task.request_digest),
+        )
+        .order_by(XiaoCLifeEvent.created_at.desc())
+    )
+    for row in rows:
+        details = json.loads(row.details_json)
+        triage = details.get("engineering_triage") or {}
+        if (
+            row.model
+            and details.get("owner_user_id") == owner
+            and triage.get("request_digest") == task.request_digest
+            and triage.get("evidence_refs") == json.loads(row.evidence_json)
+        ):
+            yield triage
+
+
+def pending_triage_observation(owner):
+    """Read one exact original CI failure using the existing company GitHub port."""
+    from modstore_server.customer_ticket_github import (
+        configuration,
+        github,
+        original_pr_failure_evidence,
+    )
+    from modstore_server.db.db_base import get_session_factory
+    from modstore_server.strategic_portfolio import digest
+    from modstore_server.xiaoc_life_runtime import _fact
+
+    config = configuration()
+    if not config["configured"]:
+        return None
+    with get_session_factory()() as session:
+        tasks = (
+            session.query(MacControlTask)
+            .filter(
+                MacControlTask.actor == REPAIR_ACTOR,
+                MacControlTask.state == "awaiting_approval",
+            )
+            .order_by(MacControlTask.created_at)
+        )
+        pending = []
+        for task in tasks:
+            if json.loads(task.snapshot_json).get("strategic_request"):
+                continue
+            history = list(_life_triages(session, task, owner))
+            if history and history[0]["disposition"] != "need_evidence":
+                continue
+            reviewed = {ref for row in history for ref in row["evidence_refs"]}
+            pending.append((json.loads(task.request_json), task.request_digest, reviewed))
+    for request, request_digest, reviewed in pending:
+        repo = request["repository"]
+        if (
+            repo != config["repository"]
+            or digest(request) != request_digest
+            or not _current_source(github, request)
+        ):
+            continue
+        evidence = original_pr_failure_evidence(github, request)
+        if evidence is None or not _current_source(github, request):
+            continue
+        observation = {
+            **{key: request[key] for key in _SOURCE_FIELDS},
+            "request_digest": request_digest,
+            **evidence,
+        }
+        if _fact("original-pr", observation)["ref"] not in reviewed:
+            return observation
+    return None
+
+
 def authorized(row, proposal, state, saved, request, session, *, publication=False):
     from modstore_server.strategic_company_resources import require_company_authorization
     from modstore_server.strategic_portfolio import PortfolioError, _date, require_authorization
@@ -156,6 +236,9 @@ def attach_workspace(task: dict[str, Any]) -> dict[str, Any]:
         if not proposal["limits"].get("company_budget_id"):
             raise PortfolioError("original PR requires its approved company budget")
         row, _, snapshot = original(session, spec, active=True)
+        triage = next(_life_triages(session, row, task["owner_user_id"]), None)
+        if not triage or triage.get("disposition") != "repair_pr" or not triage.get("files"):
+            raise PortfolioError("original PR awaits an evidence-bound XiaoX repair decision")
         if (
             snapshot.get("runner_intent")
             or snapshot.get("run_id")
@@ -163,6 +246,7 @@ def attach_workspace(task: dict[str, Any]) -> dict[str, Any]:
             or row.para_task_id
         ):
             raise PortfolioError("an already dispatched PR cannot acquire a retrospective budget")
+        return {"request_digest": row.request_digest, "files": sorted(set(triage["files"]))}
 
     remote.prepare_request(
         task, spec, request_id, actor=REPAIR_ACTOR, validate=validate, reuse_original=True
@@ -219,6 +303,23 @@ def ready(request_id):
         return remote.authorized_mutate(request_id, check)
     except PortfolioError:
         return False
+
+
+def _candidate_within_scope(github, repo, base, candidate, files):
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate or ""):
+        return False
+    comparison = github("GET", f"/repos/{repo}/compare/{base}...{candidate}")
+    changed = comparison.get("files") or []
+    return bool(
+        comparison.get("status") == "ahead"
+        and (comparison.get("merge_base_commit") or {}).get("sha") == base
+        and 0 < len(changed) <= len(files) <= 5
+        and all(
+            row.get("filename") in files
+            and (not row.get("previous_filename") or row["previous_filename"] in files)
+            for row in changed
+        )
+    )
 
 
 def publication_authorization(request_id):
@@ -284,6 +385,11 @@ def publication_authorization(request_id):
                 "expires_at": request["deadline"],
             }
             authorized(row, proposal, state, saved, request, session, publication=True)
+            triage = json.loads(record.snapshot_json).get("xiaox_triage")
+            if triage is not None:
+                if triage.get("request_digest") != record.request_digest or not triage.get("files"):
+                    return gate
+                gate["triage_files"] = triage["files"]
             verify_allocation(request, snapshot)
             if (
                 not usage_complete
@@ -304,7 +410,17 @@ def publication_authorization(request_id):
                 return gate
         run = remote.native_run(request, gate["run_id"])
         gate["authorized"] = bool(
-            _current_source(github, request)
+            (
+                "triage_files" not in gate
+                or _candidate_within_scope(
+                    github,
+                    request["repository"],
+                    request["source_sha"],
+                    gate["candidate_commit_sha"],
+                    gate["triage_files"],
+                )
+            )
+            and _current_source(github, request)
             and run.get("status") in {"in_progress", "completed"}
             and (run.get("status") != "completed" or run.get("conclusion") == "success")
         )
@@ -487,6 +603,15 @@ def _publish_readback(db, task, request, state, run, github):
     )
 
 
+def repair_prompt(request, state):
+    prompt = request["message"]
+    if triage := state.get("xiaox_triage"):
+        prompt += "\n\n小X 已核对原 CI 证据。只允许修改这些仓库相对路径：" + json.dumps(
+            triage["files"], ensure_ascii=False
+        )
+    return prompt
+
+
 def _observe_para(db, task, request, state, request_id, client):
     from modstore_server.customer_issue_delivery_contract import para_task_succeeded
     from modstore_server.para_delegate_handler import _task_result_snapshot
@@ -504,7 +629,7 @@ def _observe_para(db, task, request, state, request_id, client):
         not str(raw.get("title", "")).startswith(marker)
         or raw.get("repo_url") != f"https://github.com/{request['repository']}.git"
         or raw.get("branch") != request["source_sha"]
-        or raw.get("description") != request["message"]
+        or raw.get("description") != repair_prompt(request, state)
     ):
         raise HTTPException(409, "Para 原任务回执身份不一致")
     if not para_task_succeeded(raw, task.para_task_id, planned_devices=[task.device_id]):
@@ -604,7 +729,7 @@ def _dispatch_para(db, task, request, state, request_id, client, github, expecte
             "device_id": task.device_id,
             "tool_name": "opencode",
             "title": _marker(request_id, task.attempt_id) + f"Repair PR #{request['pull_request']}",
-            "prompt": request["message"],
+            "prompt": repair_prompt(request, state),
             "repo_url": f"https://github.com/{request['repository']}.git",
             "branch": request["source_sha"],
             "max_attempts": 1,

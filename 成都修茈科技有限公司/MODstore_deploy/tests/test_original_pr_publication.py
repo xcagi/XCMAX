@@ -663,3 +663,100 @@ def test_completed_worker_event_resumes_original_producer_without_dispatch(
             )
         report = json.loads((dispatch.REPORT_DIR / "para_issue_dispatch_42.json").read_text())
         assert report["status"] == "pr_updated_ci_observed" and report["ci_run_id"] == 71
+
+
+def test_original_repair_diff_must_stay_in_xiaox_scope():
+    from modstore_server.para_github_repair import _candidate_within_scope
+
+    base, candidate = "a" * 40, "b" * 40
+
+    def github(method, path):
+        assert (method, path) == ("GET", f"/repos/owner/repo/compare/{base}...{candidate}")
+        return {
+            "status": "ahead",
+            "merge_base_commit": {"sha": base},
+            "files": [{"filename": "FHD/app/observed.py"}],
+        }
+
+    assert _candidate_within_scope(github, "owner/repo", base, candidate, ["FHD/app/observed.py"])
+    assert not _candidate_within_scope(github, "owner/repo", base, candidate, ["FHD/app/other.py"])
+
+
+def test_xiaox_rechecks_same_ci_attempt_only_after_new_evidence(monkeypatch):
+    from contextlib import nullcontext
+
+    from modstore_server import customer_ticket_github, para_github_repair
+    from modstore_server.db import db_base
+    from modstore_server.strategic_portfolio import digest
+    from modstore_server.xiaoc_life_runtime import _fact
+
+    request = dict(
+        repository="owner/repo",
+        github_issue=4,
+        pull_request=7,
+        source_sha="a" * 40,
+        source_run_id=71,
+        source_run_attempt=2,
+    )
+    task = SimpleNamespace(
+        request_json=json.dumps(request), request_digest=digest(request), snapshot_json="{}"
+    )
+    query = SimpleNamespace()
+    query.filter = lambda *_: query
+    query.order_by = lambda *_: [task]
+    session = SimpleNamespace(query=lambda *_: query)
+    history = []
+    annotations = []
+
+    def github(method, path):
+        assert method == "GET"
+        if path.endswith("/attempts/2/jobs?per_page=100"):
+            return {
+                "jobs": [
+                    {
+                        "id": 70,
+                        "run_id": 71,
+                        "run_attempt": 2,
+                        "name": "backend",
+                        "conclusion": "failure",
+                    }
+                ]
+            }
+        if path.endswith("/pulls/7/files?per_page=100"):
+            return [{"filename": "FHD/app/fix.py"}]
+        if path.endswith("/check-runs/70/annotations?per_page=20"):
+            return annotations
+        assert path.endswith("/issues/4")
+        return {"body": ""}
+
+    monkeypatch.setattr(db_base, "get_session_factory", lambda: lambda: nullcontext(session))
+    monkeypatch.setattr(
+        customer_ticket_github,
+        "configuration",
+        lambda: {"configured": True, "repository": request["repository"]},
+    )
+    monkeypatch.setattr(customer_ticket_github, "github", github)
+    monkeypatch.setattr(para_github_repair, "_current_source", lambda *_: True)
+    monkeypatch.setattr(para_github_repair, "_life_triages", lambda *_: iter(history))
+    first = para_github_repair.pending_triage_observation(7)
+    history.append(
+        {"disposition": "need_evidence", "evidence_refs": [_fact("original-pr", first)["ref"]]}
+    )
+    assert para_github_repair.pending_triage_observation(7) is None
+
+    annotations.append(
+        {
+            "annotation_level": "failure",
+            "path": "FHD/app/fix.py",
+            "message": "A new test annotation",
+        }
+    )
+    second = para_github_repair.pending_triage_observation(7)
+    assert second["request_digest"] == first["request_digest"]
+    assert second["failure_annotations"][0]["path"] == "FHD/app/fix.py"
+    history.insert(
+        0, {"disposition": "need_evidence", "evidence_refs": [_fact("original-pr", second)["ref"]]}
+    )
+    assert para_github_repair.pending_triage_observation(7) is None
+    annotations.clear()
+    assert para_github_repair.pending_triage_observation(7) is None

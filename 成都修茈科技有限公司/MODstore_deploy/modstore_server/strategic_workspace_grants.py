@@ -306,10 +306,13 @@ def bind_task(request_id: str, token: str, identity: dict[str, Any]) -> dict[str
         bridge.authorized(row, proposal, state, saved, request, session)
         _bootstrap(current, token, identity["phase"])
         original_row, original_request, effects = bridge.original(session, request, active=True)
-        if request["kind"] == "original_pr_repair" and identity[
-            "description"
-        ] != original_request.get("message"):
-            raise PortfolioError("workspace task prompt differs from its approved original request")
+        if request["kind"] == "original_pr_repair":
+            from modstore_server.para_github_repair import repair_prompt
+
+            if identity["description"] != repair_prompt(original_request, effects):
+                raise PortfolioError(
+                    "workspace task prompt differs from its approved original request"
+                )
         bridge.verify_allocation(request, effects)
         if identity["run_id"] != effects.get("run_id") or current.get("model_grant"):
             raise PortfolioError("workspace has another active model task")

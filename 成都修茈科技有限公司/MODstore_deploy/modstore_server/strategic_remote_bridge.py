@@ -265,8 +265,7 @@ def prepare_request(
             for item in proposal["limits"]["tariffs"]
         ):
             raise PortfolioError("remote model lacks the approved tariff")
-        if validate is not None:
-            validate(session, proposal)
+        validated_source = validate(session, proposal) if validate is not None else None
         existing = session.get(MacControlTask, uuid.UUID(request_id).hex)
         if existing is not None and not reuse_original:
             raise PortfolioError("original request already owns a strategic budget")
@@ -316,6 +315,8 @@ def prepare_request(
         if reuse_original:
             snapshot = json.loads(existing.snapshot_json)
             snapshot["strategic_request"] = request
+            if validated_source is not None:
+                snapshot["xiaox_triage"] = validated_source
             changed = session.execute(
                 update(MacControlTask)
                 .where(

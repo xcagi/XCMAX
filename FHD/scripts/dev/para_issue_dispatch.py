@@ -754,7 +754,7 @@ def run(args: argparse.Namespace) -> None:
                 6,
             )
     estimate = impl._estimate_files(str(issue.get("title") or ""), str(issue.get("body") or ""))
-    if estimate > impl.MAX_CHANGED_FILES and not result.control_task_id:
+    if not target and estimate > impl.MAX_CHANGED_FILES and not result.control_task_id:
         finish(
             "rejected_too_large",
             f"预估变更 {estimate} 文件，超过 {impl.MAX_CHANGED_FILES} 文件限制；请拆分需求",
