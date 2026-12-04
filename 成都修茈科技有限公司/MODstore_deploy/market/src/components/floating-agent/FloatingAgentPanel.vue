@@ -102,15 +102,7 @@
         @toggle-voice="toggleVoice"
         @pick-image="openImagePicker"
         @send="sendText"
-      >
-        <template v-if="!corpMode && activityOwner !== undefined" #autonomy>
-          <XiaoCLifeControl
-            :owner="activityOwner"
-            :light="isLightTheme"
-            compact
-          />
-        </template>
-      </PanelComposer>
+      />
     </footer>
   </div>
 </template>
@@ -132,7 +124,6 @@ import {
 import AgentStatusBar from './AgentStatusBar.vue'
 import AgentChatHistory from './AgentChatHistory.vue'
 import ButlerFilesDrawer from './ButlerFilesDrawer.vue'
-import XiaoCLifeControl from './XiaoCLifeControl.vue'
 import { useButlerWorkbenchTrayStore } from '../../stores/butlerWorkbenchTray'
 import { useButlerDownloadHistoryStore } from '../../stores/butlerDownloadHistory'
 

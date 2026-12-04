@@ -1,13 +1,20 @@
 import { defineStore } from 'pinia'
 import { onBeforeUnmount, ref, shallowRef, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { xiaocLifeApi, type XiaoCLifeChange, type XiaoCLifeState } from '../application/xiaocLifeApi'
-import { ApiError } from '../infrastructure/http/client'
+
+export type XiaoCLifeSettingsApi = Pick<typeof xiaocLifeApi, 'read' | 'update'>
+
+function statusOf(error: unknown): number | undefined {
+  return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
+    ? error.status : undefined
+}
 
 const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
   const state = shallowRef<XiaoCLifeState | null>(null)
   const loading = ref(false)
   const saving = ref(false)
   const error = ref('')
+  let api: XiaoCLifeSettingsApi = xiaocLifeApi
   let actor: number | undefined
   let generation = 0
   let readSequence = 0
@@ -25,7 +32,7 @@ const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
     loading.value = true
     const request = (async () => {
       try {
-        const next = await xiaocLifeApi.read()
+        const next = await api.read()
         if (epoch !== generation || sequence !== readSequence) return
         if (!state.value || next.identity_id !== state.value.identity_id || next.revision >= state.value.revision) {
           state.value = next
@@ -33,7 +40,7 @@ const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
         }
       } catch (failure) {
         if (epoch !== generation || sequence !== readSequence) return
-        const accessDenied = failure instanceof ApiError && (failure.status === 401 || failure.status === 403)
+        const accessDenied = statusOf(failure) === 401 || statusOf(failure) === 403
         if (accessDenied) state.value = null
         error.value = accessDenied ? '当前账号无法管理企业小 C。' : '暂时无法读取小 C 状态，请刷新重试。'
       } finally {
@@ -58,8 +65,9 @@ const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
     document.removeEventListener('visibilitychange', invalidate)
   }
 
-  function connect(owner: number | undefined) {
-    if (actor !== owner) {
+  function connect(owner: number | undefined, client: XiaoCLifeSettingsApi) {
+    if (actor !== owner || api !== client) {
+      api = client
       generation += 1
       readSequence += 1
       state.value = null
@@ -115,12 +123,12 @@ const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
       return true
     } catch (failure) {
       if (epoch !== generation) return false
-      const conflict = failure instanceof ApiError && failure.status === 409
+      const conflict = statusOf(failure) === 409
       await refresh()
       if (epoch !== generation) return false
       error.value = conflict
         ? '企业设置已在其他窗口更新。已读取最新状态，请核对后再修改。'
-        : failure instanceof ApiError && failure.status === 422
+        : statusOf(failure) === 422
           ? '设置未通过校验，请检查预算、次数及授权到期时间。'
           : '暂时无法确认设置结果，请核对最新状态后重试。'
       return false
@@ -130,7 +138,7 @@ const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
   }
 
   function save(change: XiaoCLifeChange, expectedRevision = state.value?.revision) {
-    return mutate((revision) => xiaocLifeApi.update(revision, change), expectedRevision)
+    return mutate((revision) => api.update(revision, change), expectedRevision)
   }
 
   function promote(goalId: string) {
@@ -146,14 +154,14 @@ const useLifeStore = defineStore('xiaoc-enterprise-life', () => {
 })
 
 /** All management views read one server identity; owner only clears local state on account changes. */
-export function useXiaoCLife(owner: MaybeRefOrGetter<number | undefined>) {
+export function useXiaoCLife(owner: MaybeRefOrGetter<number | undefined>, api: XiaoCLifeSettingsApi = xiaocLifeApi) {
   const store = useLifeStore()
   let disconnect: (() => void) | undefined
   watch(
     () => toValue(owner),
     (value) => {
       disconnect?.()
-      disconnect = store.connect(value)
+      disconnect = store.connect(value, api)
     },
     { immediate: true },
   )
