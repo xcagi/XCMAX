@@ -758,19 +758,23 @@ def engineering_command(
     else:
         source_pr = None
     numbers = [source_pr] if source_pr else []
-    assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+    # A claim candidate has no authority until store.write revalidates it
+    # immediately before the conditional ref update.
+    state = original
     paths = list(getattr(args, "path", []) or [])
-    if args.action == "check":
-        worktree = Path(getattr(args, "worktree", Path.cwd()))
-        source_head = original["claims"][args.task]["source_head"]
-        for _ in range(2):
-            paths.extend(changed_worktree_paths(worktree, source_head))
-            assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
-    latest_revision, state = store.read()
-    if latest_revision != revision or state != original:
-        raise CoordinationBlocked(
-            "coordination changed during live validation; reread before acting"
-        )
+    if args.action != "claim":
+        assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+        if args.action == "check":
+            worktree = Path(getattr(args, "worktree", Path.cwd()))
+            source_head = original["claims"][args.task]["source_head"]
+            for _ in range(2):
+                paths.extend(changed_worktree_paths(worktree, source_head))
+                assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+        latest_revision, observed = store.read()
+        if latest_revision != revision or observed != original:
+            raise CoordinationBlocked(
+                "coordination changed during live validation; reread before acting"
+            )
     # Time is sampled after all network/Git reads. Never use an uncommitted
     # renewal candidate to prove that its original, possibly expired lease is live.
     now = clock()
