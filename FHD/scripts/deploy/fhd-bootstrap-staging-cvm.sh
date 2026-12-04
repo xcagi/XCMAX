@@ -150,7 +150,7 @@ fi
 python3 "$TMP/scripts/deploy/lib/mod_tree_guard.py" apply \
   --source "$TMP/mods" --target "$DEPLOY_ROOT/mods" --state "$TMP/mods-state" \
   --previous-archive "$DEPLOY_ROOT/.deploy-last.tar.gz" --deploy-root "$DEPLOY_ROOT"
-for item in .build-identity.json app XCAGI alembic alembic.ini config xcagi_common resources packages templates requirements-langgraph-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common resources packages templates requirements-langgraph-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
   if [[ -e "$TMP/$item" ]]; then
     rsync -a --delete "$TMP/$item" "$DEPLOY_ROOT/"
   fi

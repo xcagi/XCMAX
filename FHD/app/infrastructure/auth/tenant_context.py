@@ -30,3 +30,12 @@ def resolve_tenant_id(request: Request) -> int | None:
 def tenant_id_for_user(user: Any) -> int | None:
     tid = getattr(user, "tenant_id", None)
     return int(tid) if tid is not None else None
+
+
+def is_platform_admin(user: Any) -> bool:
+    """识别可以查看平台级数据的无租户管理账号。"""
+    return (
+        str(getattr(user, "tier", "") or "").strip().lower() == "admin"
+        and str(getattr(user, "role", "") or "").strip().lower() == "admin"
+        and getattr(user, "tenant_id", None) is None
+    )

@@ -258,6 +258,65 @@ def test_pack_excludes_runtime_outputs_and_keeps_monitor_code_and_tutorial(tmp_p
     )
 
 
+def test_server_release_materializes_admin_employee_packs_in_apply_and_staging(
+    tmp_path: Path,
+) -> None:
+    deploy = FHD_ROOT / "scripts/deploy"
+    pack = (deploy / "fhd-pack-release.sh").read_text()
+    excludes = pack.split("RSYNC_EXCLUDES=(", 1)[1].split("\n)", 1)[0]
+    package_loop = pack.split("\nfor item in app XCAGI", 1)[1].split("\ndone", 1)[0]
+    source, stage = (tmp_path / name for name in ("checkout", "artifact"))
+    member = Path("mods_admin/_employees/daily-orchestrator/manifest.json")
+    (source / member).parent.mkdir(parents=True)
+    (source / member).write_text("{}")
+    stage.mkdir()
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -eu; FHD_ROOT="$1"; STAGING="$2"\nRSYNC_EXCLUDES=('
+            + excludes
+            + "\n)\n"
+            + "for item in app XCAGI"
+            + package_loop
+            + "\ndone",
+            "_",
+            str(source),
+            str(stage),
+        ],
+        check=True,
+    )
+    assert (stage / member).is_file()
+    for name in ("fhd-apply-release.sh", "fhd-bootstrap-staging-cvm.sh"):
+        destination = tmp_path / name
+        destination.mkdir()
+        script = (deploy / name).read_text()
+        loop = script.split("for item in .build-identity.json")[1:]
+        copy_loop = next(
+            section.split("\ndone", 1)[0]
+            for section in loop
+            if 'rsync -a --delete "$TMP/$item" "$DEPLOY_ROOT/"' in section.split("\ndone", 1)[0]
+        )
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -eu; TMP="$1"; DEPLOY_ROOT="$2"\n'
+                + "for item in .build-identity.json"
+                + copy_loop
+                + "\ndone",
+                "_",
+                str(stage),
+                str(destination),
+            ],
+            check=True,
+        )
+        assert (destination / member).read_text() == "{}"
+    docker = (FHD_ROOT / "ops/docker/Dockerfile.fhd-api").read_text()
+    assert "COPY --chown=appuser:appuser mods_admin /app/mods_admin" in docker
+    assert "ENV XCAGI_ADMIN_MODS_ROOT=/app/mods_admin" in docker
+
+
 def test_pack_release_bundles_immutable_dr_sync_helper() -> None:
     pack = (FHD_ROOT / "scripts/deploy/fhd-pack-release.sh").read_text(encoding="utf-8")
     auto_update = (FHD_ROOT / "scripts/deploy/fhd-auto-update.sh").read_text(encoding="utf-8")

@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.infrastructure.auth.dependencies import get_logged_in_user, require_admin_user
+from app.infrastructure.auth.tenant_context import is_platform_admin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -36,15 +37,6 @@ _EMPTY_DUTY_ROSTER: dict[str, Any] = {
     "employee_descriptions": {},
     "all_planned_ids": [],
 }
-
-
-def _is_platform_admin(user: Any) -> bool:
-    """宿主编制属于平台内部数据，只有平台管理员可以看。"""
-    return (
-        str(getattr(user, "tier", "") or "").strip().lower() == "admin"
-        and str(getattr(user, "role", "") or "").strip().lower() == "admin"
-        and getattr(user, "tenant_id", None) is None
-    )
 
 
 class IndustryResponse(BaseModel):
@@ -263,7 +255,7 @@ async def get_workflow_employee_catalog(
     目录包含宿主自有员工，属于平台内部数据；企业账号只拿到空目录，
     本企业员工应通过企业 Mod 自身接口获取。
     """
-    if not _is_platform_admin(user):
+    if not is_platform_admin(user):
         return {
             "success": True,
             "data": {
@@ -321,7 +313,7 @@ async def get_duty_roster(
     隔离：宿主编制是平台内部组织数据，只有平台管理员可见；企业账号返回空编制，
     不暴露宿主部门、员工 id 与中文名。
     """
-    if not _is_platform_admin(user):
+    if not is_platform_admin(user):
         return {
             "success": True,
             "data": {**_EMPTY_DUTY_ROSTER, "schema_version": 0, "scope": "tenant"},

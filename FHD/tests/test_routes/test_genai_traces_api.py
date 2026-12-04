@@ -57,7 +57,7 @@ def client(tmp_path: Path, monkeypatch):
     trace_store.reset_trace_store()
     app = FastAPI()
     app.include_router(router)
-    admin = type("U", (), {"role": "superadmin", "username": "root"})()
+    admin = type("U", (), {"role": "admin", "tier": "admin", "tenant_id": None})()
     app.dependency_overrides[get_logged_in_user] = lambda: admin
     yield TestClient(app)
     trace_store.reset_trace_store()
@@ -65,7 +65,7 @@ def client(tmp_path: Path, monkeypatch):
 
 class TestListTraces:
     def test_tenant_admin_cannot_read_unattributed_platform_traces(self, client):
-        admin = type("U", (), {"role": "admin", "username": "tenant-admin", "tenant_id": 42})()
+        admin = type("U", (), {"role": "admin", "tier": "admin", "tenant_id": 42})()
         client.app.dependency_overrides[get_logged_in_user] = lambda: admin
         assert client.get("/api/admin/genai/traces").json()["data"]["items"] == []
 

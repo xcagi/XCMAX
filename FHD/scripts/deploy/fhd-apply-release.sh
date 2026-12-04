@@ -111,7 +111,7 @@ mkdir -p "$BACKUP_ROOT"
 BACKUP="$BACKUP_ROOT/pre-$TS"
 mkdir -p "$BACKUP"
 
-for item in .build-identity.json app XCAGI alembic alembic.ini config mods xcagi_common resources packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+for item in .build-identity.json app XCAGI alembic alembic.ini config mods mods_admin xcagi_common resources packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
   if [[ -e "$DEPLOY_ROOT/$item" ]]; then
     rsync -a "$DEPLOY_ROOT/$item" "$BACKUP/"
   fi
@@ -146,11 +146,14 @@ rollback_from_backup() {
   autonomy_evaluate_action "rollback_release" "rollback:${TARBALL_SHA256:0:16}" || return $?
   fhd_stop_service_for_release "$SERVICE" "restart:rollback:${TARBALL_SHA256:0:16}" || return $?
   log "执行回滚: $BACKUP"
-  for item in .build-identity.json app XCAGI alembic alembic.ini config xcagi_common packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+  for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
     if [[ -e "$BACKUP/$item" ]]; then
       rsync -a --delete "$BACKUP/$item" "$DEPLOY_ROOT/" || return $?
     fi
   done
+  if [[ "$ADMIN_MODS_APPLIED" == 1 && ! -e "$BACKUP/mods_admin" ]]; then
+    rm -rf -- "$DEPLOY_ROOT/mods_admin" || return $?
+  fi
   if [[ -d "$MODS_UPDATE_STATE" ]]; then
     local mods_guard="$TMP/scripts/deploy/lib/mod_tree_guard.py"
     if [[ ! -f "$mods_guard" ]]; then
@@ -193,6 +196,7 @@ rollback_from_backup() {
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/fhd-apply.XXXXXX")"
 MODS_UPDATE_STATE="$TMP/mods-update-state"
 MUTATION_STARTED=0
+ADMIN_MODS_APPLIED=0
 ROLLBACK_DONE=0
 ROLLBACK_CONFIRMED=0
 cleanup_apply() {
@@ -275,8 +279,9 @@ python3 "$MODS_GUARD" apply \
   --state "$MODS_UPDATE_STATE" \
   --previous-archive "$DEPLOY_ROOT/.deploy-last.tar.gz" \
   --deploy-root "$DEPLOY_ROOT"
-for item in .build-identity.json app XCAGI alembic alembic.ini config xcagi_common packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
   if [[ -e "$TMP/$item" ]]; then
+    if [[ "$item" == mods_admin ]]; then ADMIN_MODS_APPLIED=1; fi
     rsync -a --delete "$TMP/$item" "$DEPLOY_ROOT/"
   fi
 done
