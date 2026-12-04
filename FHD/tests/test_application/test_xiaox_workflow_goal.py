@@ -157,32 +157,46 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     assert remaining_invocation_seconds(60) == 60
 
 
-def test_completed_tool_receipt_survives_parent_budget_expiry(dynamic_runtime, monkeypatch):
+@pytest.mark.parametrize("fault", ["budget", "token_expired", "token_invalid"])
+def test_dispatched_receipt_remains_bound_to_its_original_grant(
+    dynamic_runtime, monkeypatch, fault
+):
     import time
 
     state = dynamic_runtime
-    observe = state.store.observe_tool_result
+    orchestrator = state.bridge.orchestrator
+    execute_dispatched = orchestrator.execute_dispatched_run
     admitted = []
 
     def dispatch(tool, action, params):
         admitted.append((tool, action))
         return {"success": True, "data": []}
 
-    def expire_after_dispatch(run_id, name, arguments, result, *, generation):
-        if name == "execute_action":
-            deadline = time.time() - 1
-            state.store.update(
-                run_id,
-                lambda run, metadata: metadata.update(
-                    active_started_at=deadline - 1, deadline_at=deadline
-                ),
-            )
-        observe(run_id, name, arguments, result, generation=generation)
+    def expire_after_dispatch(run_id):
+        completed = execute_dispatched(run_id)
+        deadline = time.time() - 1
+        changes = {
+            "budget": {"active_started_at": deadline - 1, "deadline_at": deadline},
+            "token_expired": {"expires_at": deadline},
+            "token_invalid": {
+                "generation": state.store.get(state.parent.run_id).metadata["generation"] + 1
+            },
+        }
+        state.store.update(
+            state.parent.run_id, lambda run, metadata: metadata.update(changes[fault])
+        )
+        return completed
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
-    monkeypatch.setattr(state.store, "observe_tool_result", expire_after_dispatch)
+    monkeypatch.setattr(orchestrator, "execute_dispatched_run", expire_after_dispatch)
+    if fault != "budget":
+        with pytest.raises(XiaoxBindingError) as denied:
+            state.execute("completed-before-cutoff", {})
+        assert denied.value.code == fault
+        assert admitted == [("products", "query")]
+        return
     result = state.execute("completed-before-cutoff", {})
     assert result["success"] is True and result["run_id"]
     assert admitted == [("products", "query")]

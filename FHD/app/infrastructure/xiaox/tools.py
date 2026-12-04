@@ -557,9 +557,11 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("permission_denied", "当前账号或员工未获授权使用该能力")
         return spec
 
-    def _evidence(self, binding: XiaoxBinding, call_id: str) -> dict[str, Any]:
+    def _evidence(
+        self, binding: XiaoxBinding, call_id: str, *, dispatched: bool = False
+    ) -> dict[str, Any]:
         binding = self.store.check_current(
-            binding.run_id, generation=binding.metadata["generation"]
+            binding.run_id, generation=binding.metadata["generation"], check_budget=not dispatched
         )
         call = binding.metadata.get("calls", {}).get(call_id)
         if call is None:
@@ -824,16 +826,12 @@ class XiaoxToolBridge:
                 self.orchestrator.execute_dispatched_run(child.run_id)
             except BOUNDARY_ERRORS:
                 logger.exception("Xiaox child dispatch failed: %s", child.run_id)
-                # Reuse the orchestrator's durable failure transition. A started
-                # effect remains blocked for reconciliation; an untouched read
-                # can fail without stranding the parent's call reservation.
                 self.orchestrator.fail_dispatched_run(child.run_id, open_effects=not safe_read)
-                # Settle only the original persisted call before surfacing the
-                # original fault to the MCP request boundary. Programming errors
-                # must not be translated into an ordinary business failure.
-                self._evidence(self.store.get(binding.run_id), call_id)
+                self._evidence(binding, call_id, dispatched=True)
                 raise
-        return self._evidence(self.store.get(binding.run_id), call_id)
+            # Return the admitted call's receipt even if dispatch consumed the budget.
+            return self._evidence(binding, call_id, dispatched=True)
+        return self._evidence(binding, call_id)
 
     @staticmethod
     def _check_schema(spec: ToolActionSpecV2, args: dict[str, Any]) -> None:

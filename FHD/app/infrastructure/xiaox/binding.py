@@ -480,11 +480,13 @@ class XiaoxBindingStore:
         if run.status in AGENT_TERMINAL_STATES | {"blocked", "unknown"}:
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
-    def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:
+    def check_current(
+        self, run_id: str, *, generation: int | None = None, check_budget: bool = True
+    ) -> XiaoxBinding:
         binding = self.get(run_id)
         self._validate_current(binding.run, binding.metadata, generation, check_budget=False)
         binding = self.reconcile_active_time(run_id)
-        self._validate_current(binding.run, binding.metadata, generation)
+        self._validate_current(binding.run, binding.metadata, generation, check_budget=check_budget)
         return binding
 
     def _validate_current(
