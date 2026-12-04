@@ -390,7 +390,11 @@ def portfolio_worker_scope(
 
 
 async def planning_admission(
-    provider: str, model: str, *, owner_user_id: int | None = None
+    provider: str,
+    model: str,
+    *,
+    owner_user_id: int | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Use the approved company budget or verified platform quota/gateway headroom."""
     from modstore_server.llm_quota_monitor import platform_quota_snapshot
@@ -416,12 +420,13 @@ async def planning_admission(
                     "max_output_tokens": 1600,
                 }
 
-    snapshot = await platform_quota_snapshot(
-        live_probe=False,
-        isolated_http=True,
-        catalog={"providers": [{"provider": provider, "configured": True}]},
-    )
-    for row in snapshot.get("providers", []):
+    if quota_snapshot is None:
+        quota_snapshot = await platform_quota_snapshot(
+            live_probe=False,
+            isolated_http=True,
+            catalog={"providers": [{"provider": provider, "configured": True}]},
+        )
+    for row in quota_snapshot.get("providers", []):
         applicable = [
             resource
             for resource in row.get("resources", [])
@@ -441,7 +446,7 @@ async def planning_admission(
                 "provider": provider,
                 "model": model,
                 "source": row.get("source"),
-                "checked_at": snapshot.get("checked_at"),
+                "checked_at": quota_snapshot.get("checked_at"),
                 "remaining_percent": min(item["remaining_percent"] for item in applicable),
                 "budget_source": (
                     "existing_platform_gateway_budget"
