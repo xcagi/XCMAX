@@ -43,9 +43,10 @@ async function requestJson(request) {
 }
 
 /** SRT's official request hook injects only a header, never sentinel bytes in a prompt. */
-export function gatewayRequestFilter({ gateway, model, key }) {
+export function gatewayRequestFilter({ gateway, model, key, officialFree = false }) {
   const identity = gatewayIdentity(gateway);
-  if (typeof key !== 'string' || !/^[\x21-\x7e]+$/.test(key)
+  if ((!officialFree && (typeof key !== 'string' || !/^[\x21-\x7e]+$/.test(key)))
+      || (officialFree && (identity.url.origin !== 'https://opencode.ai' || !/^[a-z0-9][a-z0-9.-]*-free$/.test(model)))
       || typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(model)) {
     throw new Error('opencode_gateway_credential_invalid');
   }
@@ -66,6 +67,16 @@ export function gatewayRequestFilter({ gateway, model, key }) {
     }
     if (url.origin !== identity.url.origin || host !== identity.host || url.search
         || info.requestTarget !== url.pathname) return deny();
+    if (officialFree) {
+      const chat = ['/zen/v1/chat/completions', '/inference/openai/v1/chat/completions'];
+      if (request.method !== 'POST' || !chat.includes(url.pathname)) return deny();
+      const body = await requestJson(request);
+      if (!body || body.model !== model) return deny();
+      const forward = new Set(['x-opencode-client', 'x-opencode-session', 'x-opencode-request']);
+      const anonymous = request.headers.get('authorization') === 'Bearer public';
+      if (anonymous) forward.add('authorization');
+      return { action: 'allow', removeHeaders: removeHeaders.filter(name => !forward.has(name)) };
+    }
     if (request.method === 'POST' && url.pathname === identity.path + '/responses') {
       const body = await requestJson(request);
       if (!body || body.model !== model) return deny();
@@ -76,7 +87,7 @@ export function gatewayRequestFilter({ gateway, model, key }) {
   };
 }
 
-export function controllerSettings({ settings, gateway, model }, key) {
+export function controllerSettings({ settings, gateway, model, officialFree = false }, key) {
   const { url, port } = gatewayIdentity(gateway);
   return { ...settings, allowNestedUserNamespaces: false,
     credentials: { envVars: [{ name: 'OPENCODE_API_KEY', mode: 'deny' }] },
@@ -86,7 +97,7 @@ export function controllerSettings({ settings, gateway, model }, key) {
       allowAllUnixSockets: false, allowLocalBinding: process.platform === 'darwin',
       requireHostMatch: true, refuseOpaqueTunnels: true,
       stripResponseHeaders: ['authorization', 'proxy-authorization', 'x-api-key', 'set-cookie', 'set-cookie2'],
-      filterRequest: gatewayRequestFilter({ gateway, model, key }),
+      filterRequest: gatewayRequestFilter({ gateway, model, key, officialFree }),
     } };
 }
 
@@ -112,8 +123,9 @@ export async function runSandboxController(payload) {
   const config = controllerSettings(payload, key);
   const { SandboxManager, SandboxRuntimeConfigSchema } = await import(pathToFileURL(join(root, 'dist', 'index.js')));
   const policy = SandboxRuntimeConfigSchema.parse(config);
-  const workload = { ...payload.workload, credentialPlaceholder: 'xcmax-placeholder-' + randomUUID(),
-    credentialDigest: createHash('sha256').update(key).digest('hex') };
+  const workload = { ...payload.workload, officialFree: payload.officialFree === true,
+    ...(payload.officialFree === true ? {} : { credentialPlaceholder: 'xcmax-placeholder-' + randomUUID(),
+      credentialDigest: createHash('sha256').update(key).digest('hex') }) };
   let child;
   let killTimer;
   const interrupted = new AbortController();

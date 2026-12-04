@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -180,7 +180,15 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       if (!result.ok) throw new Error('OpenCode HTTP ' + result.status + ' ' + (await result.text()).slice(0, 700));
       return result;
     };
-    if (options.platform) {
+    if (options.officialFree) {
+      const effective = await (await request('/config')).json();
+      const provider = effective.provider?.opencode;
+      const alias = env.PARA_OPENCODE_MODEL;
+      if (effective.model !== 'opencode/' + alias || effective.small_model !== effective.model
+          || JSON.stringify(effective.enabled_providers) !== '["opencode"]'
+          || JSON.stringify(provider?.whitelist) !== JSON.stringify([alias])
+          || Object.keys(provider?.options || {}).length) throw Object.assign(new Error('opencode_free_not_available_before_execution'), { code: 'PARA_FREE_NOT_STARTED' });
+    } else if (options.platform) {
       const effective = await (await request('/config')).json();
       const provider = effective.provider?.xcmax;
       const alias = env.PARA_OPENCODE_MODEL.trim();
@@ -203,6 +211,31 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       ] } : {}),
     })).json();
     const textParts = new Set();
+    const toolStates = new Map();
+    const stages = new Map([['running', '开始'], ['completed', '完成'], ['error', '失败']]);
+    const publishToolReceipt = part => {
+      if (part?.type !== 'tool' || part.sessionID !== session.id) return;
+      const { status, input, time } = part.state || {};
+      const stage = stages.get(status);
+      const previous = toolStates.get(part.id);
+      if (stage && part.id && (previous === undefined || (previous === 'running' && status !== 'running'))) {
+        toolStates.set(part.id, status);
+        const tool = ['read', 'list', 'glob', 'grep', 'edit', 'write', 'apply_patch', 'bash',
+          'task', 'todowrite', 'todoread'].includes(part.tool) ? part.tool : '其他工具';
+        const path = input?.filePath ?? input?.path;
+        const target = typeof path === 'string' && path.length <= 512 ? relative(cwd, resolve(cwd, path)) : '';
+        const safeTarget = target && /^[A-Za-z0-9_./-]{1,160}$/.test(target)
+          && target.split('/').every(segment => !segment.startsWith('.') && !/secret|credential|token|^sk-|^gh[pousr]_/i.test(segment));
+        const elapsed = status !== 'running' && Number.isFinite(time?.start) && Number.isFinite(time?.end) && time.end >= time.start
+          ? ' · ' + Math.round(time.end - time.start) + ' ms' : '';
+        const description = tool + (safeTarget ? ' · ' + target : '');
+        flush();
+        if (previous === undefined && status !== 'running' && Number.isFinite(time?.start)) {
+          options.log('[OpenCode] 开始 ' + description);
+        }
+        options.log('[OpenCode] ' + stage + ' ' + description + elapsed);
+      }
+    };
     const handledPermissions = new Set();
     stream = Readable.fromWeb((await request('/event')).body);
     const lines = createInterface({ input: stream });
@@ -225,10 +258,7 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       if (event.type === 'message.part.updated' && fields.part?.type === 'text') {
         textParts.add(fields.part.id);
       }
-      if (event.type === 'message.part.updated' && fields.part?.type === 'tool' && fields.part.state?.status === 'running') {
-        flush();
-        options.log('[OpenCode] 正在调用工具');
-      }
+      if (event.type === 'message.part.updated') publishToolReceipt(fields.part);
       if (event.type === 'message.part.delta' && fields.field === 'text' && textParts.has(fields.partID) && typeof fields.delta === 'string') {
         pending += fields.delta;
         if (pending.length >= 1000) flush();
@@ -239,11 +269,22 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
     const response = await (await request('/session/' + encodeURIComponent(session.id) + '/message', {
       parts: [{ type: 'text', text: prompt }],
       ...(options.reportOnly ? { agent: 'plan' } : {}),
-      ...(options.platform ? { model: { providerID: 'xcmax', modelID: env.PARA_OPENCODE_MODEL.trim() } } : {}),
+      ...(options.platform ? { model: { providerID: options.officialFree ? 'opencode' : 'xcmax', modelID: env.PARA_OPENCODE_MODEL.trim() } } : {}),
     })).json();
+    for (const part of response.parts || []) publishToolReceipt(part);
     flush();
     const error = response.info?.error;
-    if (error) throw new Error(error.data?.message || error.name || 'OpenCode 模型请求失败');
+    if (error) {
+      if (options.officialFree && !toolStates.size && [401, 403, 404, 429].includes(error.data?.statusCode)) {
+        const messages = await (await request('/session/' + encodeURIComponent(session.id) + '/message')).json();
+        if (Array.isArray(messages) && messages.length === 2 && messages[0]?.info?.role === 'user'
+            && messages[1]?.info?.role === 'assistant' && messages.every(message =>
+              Array.isArray(message.parts) && !message.parts.some(part => part.type === 'tool'))) {
+          throw Object.assign(new Error('opencode_free_rejected_without_tool_execution'), { code: 'PARA_FREE_NOT_STARTED' });
+        }
+      }
+      throw new Error(error.data?.message || error.name || 'OpenCode 模型请求失败');
+    }
     const tokens = response.info?.tokens;
     if (Number.isFinite(tokens?.input) && Number.isFinite(tokens?.output)) {
       options.log('[OpenCode] 模型用量：输入 ' + tokens.input + '，输出 ' + tokens.output + ' token');
@@ -335,8 +376,25 @@ function agentEnvironment(env, temp, platform, reportOnly) {
   };
 }
 
-export async function runOpenCodeAgent(cwd, prompt, {
-  env, timeoutMs, reportOnly, log, executable = openCodeExecutable(env),
+export async function runOpenCodeAgent(cwd, prompt, options) {
+  const freeModel = options.preferFree ? options.env.PARA_OPENCODE_FREE_MODEL?.trim() : '';
+  if (!freeModel) return runOpenCodeSandbox(cwd, prompt, options);
+  if (!/^[a-z0-9][a-z0-9.-]{0,90}-free$/.test(freeModel)) throw new Error('opencode_free_model_not_configured');
+  const started = Date.now();
+  try {
+    return await runOpenCodeSandbox(cwd, prompt, { ...options, officialFree: true,
+      env: { ...options.env, PARA_OPENCODE_MODEL: freeModel, OPENCODE_API_KEY: '' } });
+  } catch (error) {
+    if (error.code !== 'PARA_FREE_NOT_STARTED') throw error;
+    const timeoutMs = options.timeoutMs - (Date.now() - started);
+    if (timeoutMs <= 0) throw error;
+    options.log?.('[OpenCode] 免费模型不可用，改用已授权模型');
+    return runOpenCodeSandbox(cwd, prompt, { ...options, timeoutMs });
+  }
+}
+
+async function runOpenCodeSandbox(cwd, prompt, {
+  env, timeoutMs, reportOnly, log, officialFree = false, executable = openCodeExecutable(env),
 }) {
   assertOpenCodeHost();
   const sandbox = openCodeSandboxEntry(env);
@@ -344,8 +402,10 @@ export async function runOpenCodeAgent(cwd, prompt, {
     const reason = 'OpenCode 需要 Ubuntu 22.04/macOS 文件系统沙箱、Node 22.12+ 和已安装的 CLI';
     throw Object.assign(new Error(reason), { code: 'ENOENT', stderr: reason });
   }
-  const platform = openCodePlatformConfig(env);
-  const gateway = new URL(env.PARA_PLATFORM_GATEWAY_URL);
+  const freeAlias = env.PARA_OPENCODE_MODEL;
+  const platform = officialFree ? { model: 'opencode/' + freeAlias, small_model: 'opencode/' + freeAlias,
+    enabled_providers: ['opencode'], provider: { opencode: { whitelist: [freeAlias] } } } : openCodePlatformConfig(env);
+  const gateway = new URL(officialFree ? 'https://opencode.ai/zen/v1' : env.PARA_PLATFORM_GATEWAY_URL);
   const workspace = realpathSync(cwd);
   const cli = realpathSync(executable);
   const node = realpathSync(process.execPath);
@@ -373,6 +433,7 @@ export async function runOpenCodeAgent(cwd, prompt, {
       let result;
       let error = '';
       let processError;
+      let safelyRejectedFreeModel = false;
       let killTimer;
       const lines = createInterface({ input: child.stdout });
       child.stderr.setEncoding('utf8').on('data', chunk => { error = (error + chunk).slice(-1000); });
@@ -380,7 +441,10 @@ export async function runOpenCodeAgent(cwd, prompt, {
         const event = events(line)[0];
         if (event?.type === 'log') log?.(event.text);
         if (event?.type === 'result') result = event.text;
-        if (event?.type === 'error') error = event.text;
+        if (event?.type === 'error') {
+          error = event.text;
+          safelyRejectedFreeModel = officialFree && event.code === 'PARA_FREE_NOT_STARTED';
+        }
       });
       child.once('error', failure => {
         processError = failure;
@@ -400,12 +464,13 @@ export async function runOpenCodeAgent(cwd, prompt, {
         if (!processError && code === 0 && typeof result === 'string') resolve(result);
         else {
           const reason = error.trim() || processError?.message || `OpenCode 沙箱执行退出 (${code})`;
-          reject(Object.assign(new Error(reason), { stderr: reason }));
+          reject(Object.assign(new Error(reason), { stderr: reason,
+            ...(safelyRejectedFreeModel && !processError ? { code: 'PARA_FREE_NOT_STARTED' } : {}) }));
         }
       });
       child.stdin.on('error', () => {}); // The child exit carries sandbox setup failures.
       child.stdin.end(JSON.stringify({ runtime: sandbox, settings,
-        gateway: platform.provider.xcmax.options.baseURL, model: env.PARA_OPENCODE_MODEL,
+        gateway: gateway.href, model: env.PARA_OPENCODE_MODEL, officialFree,
         command: [node, entry, '--sandbox-worker'], timeoutMs,
         workload: { executable: cli, prompt, reportOnly, timeoutMs,
           workloadPath: env.PATH, workloadTemp: temp },
@@ -419,9 +484,9 @@ export async function runOpenCodeAgent(cwd, prompt, {
 
 if (process.argv[1] && resolve(process.argv[1]) === entry && ['--sandbox-worker', '--task'].includes(process.argv[2])) {
   const nativeTask = process.argv[2] === '--task';
-  const emit = (type, text) => {
+  const emit = (type, text, code) => {
     const event = nativeTask && type === 'log' ? { type: 'text', part: { text } }
-      : nativeTask && type === 'error' ? { type, error: { data: { message: text } } } : { type, text };
+      : nativeTask && type === 'error' ? { type, error: { data: { message: text } } } : { type, text, code };
     process.stdout.write(JSON.stringify(event) + '\n');
   };
   try {
@@ -429,12 +494,14 @@ if (process.argv[1] && resolve(process.argv[1]) === entry && ['--sandbox-worker'
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     const { executable, prompt, reportOnly, timeoutMs, workloadPath, workloadTemp,
-      credentialPlaceholder, credentialDigest, sandboxPrivateKeyPath } = JSON.parse(Buffer.concat(chunks).toString());
+      credentialPlaceholder, credentialDigest, sandboxPrivateKeyPath, officialFree } = JSON.parse(Buffer.concat(chunks).toString());
     if (!nativeTask) {
       if (process.env.OPENCODE_API_KEY) throw new Error('opencode_model_secret_reached_workload');
       assertPrivateKeyUnreadable(sandboxPrivateKeyPath);
-      assertMaskedCredential(credentialPlaceholder, credentialDigest);
-      process.env.OPENCODE_API_KEY = credentialPlaceholder;
+      if (!officialFree) {
+        assertMaskedCredential(credentialPlaceholder, credentialDigest);
+        process.env.OPENCODE_API_KEY = credentialPlaceholder;
+      }
     }
     // Restore the caller's toolchain after native PID/seccomp/capability checks.
     if (!nativeTask && typeof workloadPath === 'string') process.env.PATH = workloadPath;
@@ -446,11 +513,11 @@ if (process.argv[1] && resolve(process.argv[1]) === entry && ['--sandbox-worker'
     const result = nativeTask
       ? await runOpenCodeAgent(process.cwd(), prompt, { env: process.env, executable, reportOnly, timeoutMs, log })
       : await runOpenCodeLive(executable, process.cwd(), prompt, process.env, {
-        reportOnly, timeoutMs, platform: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT), log,
+        reportOnly, timeoutMs, officialFree, platform: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT), log,
       });
     emit('result', result);
   } catch (error) {
-    emit('error', error.message);
+    emit('error', error.message, error.code === 'PARA_FREE_NOT_STARTED' ? error.code : undefined);
     process.exitCode = 1;
   }
 }
