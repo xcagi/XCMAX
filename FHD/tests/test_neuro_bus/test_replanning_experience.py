@@ -507,7 +507,7 @@ def test_missing_frozen_task_identity_blocks_feedback_without_rewriting_source(
 ):
     _, factory = ledger
     run = verified_run(monkeypatch)
-    run.metadata["task_context"] = task
+    run.metadata.update(runtime_type="xiaox", task_context=task)
     save_run(factory, run)
     before = storage.canonical(run.to_dict())
     result = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
@@ -536,7 +536,7 @@ def test_missing_frozen_root_cannot_create_routing_assignment_or_decision(ledger
 
     _, factory = ledger
     run = verified_run(monkeypatch)
-    run.status = "running"
+    run.status, run.metadata["runtime_type"] = "running", "xiaox"
     run.metadata["task_context"].pop("root_run_id")
     save_run(factory, run)
     identity = {

@@ -1,30 +1,26 @@
 """Xiaox provider retries, deadlines and settlement."""
 
 import json
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
-from fastapi.testclient import TestClient
+from fastapi import HTTPException
 
-from app.application.agent_orchestrator.run_models import AgentRun
 from app.infrastructure.billing import model_usage as ledger
-from app.infrastructure.billing.model_reservation import settle_model_usage
 from app.infrastructure.xiaox.model_gateway import (
     MODEL_PATH,
     ModelRequestTimeout,
-    _finish,
     model_request_deadline,
     model_request_timeout_seconds,
     request_remaining,
-    response_usage,
-    router,
 )
-from app.infrastructure.xiaox.policy import ModelRoute
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import qualify_gateway_route, use_model_transport
 from tests.test_application.test_xiaox_model_gateway import gateway as gateway
@@ -132,12 +128,14 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from tests.test_application.test_xiaox_binding import make_binding
 
-    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "2")
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "4")
 
     client, _, calls, response, app = gateway
     actor = trusted_actor(user_id=71)
-    route = replace(app.state.xiaox_model_route, max_model_calls=2)
+    route = replace(app.state.xiaox_model_route, max_model_calls=4)
     store, parent, grant = make_binding(actor, runtime_config=route.runtime_identity())
+    inventory_receipts = grant.binding.metadata["model_requests"].copy()
+    assert len(inventory_receipts) == 2
     app.state.xiaox_binding_store = store
     app.state.xiaox_model_route = route
     app.state.xiaox_run_id = parent.run_id
@@ -163,7 +161,8 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
     deadline = metadata["deadline_at"]
     requests = metadata["model_requests"]
     llm_calls = [call.to_dict() for call in saved.llm_calls]
-    assert len(requests) == len(llm_calls) == 2
+    assert len(requests) == len(llm_calls) == 4
+    assert {key: requests[key] for key in inventory_receipts} == inventory_receipts
     assert {item["state"] for item in requests.values()} == {"completed"}
 
     for new_generation in (False, True):
@@ -415,17 +414,22 @@ def test_real_http_slow_headers_and_body_share_bounded_phase_deadlines(
     gateway, monkeypatch, status, slow_phase
 ):
     """Use a real loopback socket; byte activity must not refresh the absolute clock."""
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
     client, store, _, _, app = gateway
     received = []
     stopped = threading.Event()
+    expired_budgets = []
+    fail_after = anyio.fail_after
+
+    @contextmanager
+    def track_expired_budget(delay, **kwargs):
+        try:
+            with fail_after(delay, **kwargs) as scope:
+                yield scope
+        except TimeoutError:
+            expired_budgets.append(delay)
+            raise
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
         def do_POST(self):
             received.append(self.path)
             self.rfile.read(int(self.headers["content-length"]))
@@ -434,14 +438,11 @@ def test_real_http_slow_headers_and_body_share_bounded_phase_deadlines(
             self.send_response(status)
             self.send_header("Content-Length", "1000")
             self.end_headers()
-            try:
+            with suppress(BrokenPipeError, ConnectionResetError):
                 for _ in range(1000):
                     if stopped.wait(0.02):
                         break
                     self.wfile.write(b" ")
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
@@ -453,11 +454,12 @@ def test_real_http_slow_headers_and_body_share_bounded_phase_deadlines(
     store.binding.metadata["runtime_config"] = route.runtime_identity()
     app.state.xiaox_http_client_factory = httpx.AsyncClient
     monkeypatch.setenv(f"XCAGI_MODEL_{slow_phase.upper()}_TIMEOUT_SEC", "0.1")
-    started = time.monotonic()
+    monkeypatch.setattr(anyio, "fail_after", track_expired_budget)
     try:
         response = post(client)
         assert response.status_code == 504
-        assert time.monotonic() - started < 1
+        assert len(expired_budgets) == 1
+        assert 0 < expired_budgets[0] <= 0.1
         assert received == ["/v1/responses"]
         row = next(iter(store.binding.metadata["model_requests"].values()))
         assert row["state"] == "unknown"

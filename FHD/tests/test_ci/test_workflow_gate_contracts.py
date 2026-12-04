@@ -38,21 +38,15 @@ def test_modstore_runs_original_gates_for_every_workflow_event(path):
     assert release["run"] == "python -m pytest -m release_gate -q --tb=short"
     backend = jobs["modstore-backend-test"]["steps"]
     coverage = next(
-        step
-        for step in backend
-        if step.get("name", "").startswith("Run tests with coverage")
+        step for step in backend if step.get("name", "").startswith("Run tests with coverage")
     )
-    assert (
-        "if" not in coverage and coverage["env"]["MODSTORE_PY_COVERAGE_FLOOR"] == "40"
-    )
+    assert "if" not in coverage and coverage["env"]["MODSTORE_PY_COVERAGE_FLOOR"] == "40"
     assert coverage["run"].startswith(
         "python -m pytest tests/ -v --cov=modman --cov=modstore_server"
     )
     assert "--cov-fail-under=${MODSTORE_PY_COVERAGE_FLOOR}" in coverage["run"]
     archive = next(
-        step
-        for step in backend
-        if step.get("name") == "Test shared employee archive builds"
+        step for step in backend if step.get("name") == "Test shared employee archive builds"
     )
     assert "if" not in archive
     assert all(
