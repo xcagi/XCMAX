@@ -34,11 +34,14 @@ from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
     QUALIFICATION_CHECKS,
+    VISION_PROBE_COLORS,
+    VISION_PROBE_SIZE,
     ModelRoute,
     RuntimePolicyError,
     RuntimeSettings,
     independent_gateway_url,
     qualification_host_identity,
+    vision_observation_verified,
 )
 from app.infrastructure.xiaox.transport import (
     XiaoxTransport,
@@ -51,16 +54,6 @@ if TYPE_CHECKING:
     from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 
 _MAX_PROBE_CALLS = 64
-
-_VISION_COLORS = {
-    "red": (255, 0, 0),
-    "green": (0, 255, 0),
-    "blue": (0, 0, 255),
-    "yellow": (255, 255, 0),
-    "black": (0, 0, 0),
-    "white": (255, 255, 255),
-}
-_VISION_SIZE = (192, 144)
 
 
 class ModelEgressDenied(httpx.RequestError):
@@ -308,8 +301,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
         raise _QualificationError("runtime_qualification_limit")
     payload = strict_json_loads(raw)
     if isinstance(payload, dict):
-        # This disposable probe needs a small receipt/compaction summary, not
-        # the deployment's maximum generation allowance or wallet hold.
+        # Qualification calls reserve only a bounded response.
         payload["max_output_tokens"] = min(
             route.max_output_tokens, 128 if probe.phase == "vision" else 2048
         )
@@ -460,59 +452,12 @@ def _probe_app(route: ModelRoute, probe: _Probe, model_token: str, mcp_token: st
     return app
 
 
-def vision_observation_verified(observed: dict, route: ModelRoute) -> bool:
-    from PIL import Image
-
-    from app.infrastructure.llm.response_completion import termination_reason
-    from app.infrastructure.xiaox.model_gateway import response_usage
-
-    encoded, response = observed.get("vision_image"), observed.get("vision_response")
-    if not (
-        isinstance(encoded, str)
-        and len(encoded) <= 8192
-        and isinstance(response, dict)
-        and isinstance(observed.get("response_id"), str)
-        and observed["response_id"]
-        and response.get("id") == observed["response_id"]
-        and response.get("model") == route.response_model
-        and termination_reason(response) == "completed"
-        and isinstance(observed.get("usage"), dict)
-        and response_usage(response) == observed["usage"]
-        and isinstance(response.get("output"), list)
-    ):
-        return False
-    palette = {rgb: color for color, rgb in _VISION_COLORS.items()}
-    try:
-        with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as image:
-            if image.format != "PNG" or image.mode != "RGB" or image.size != _VISION_SIZE:
-                return False
-            expected = [
-                palette[image.getpixel((48 * x + 24, 48 * y + 24))]
-                for y in range(3)
-                for x in range(4)
-            ]
-    except (OSError, ValueError, KeyError, Image.DecompressionBombError):
-        return False
-    answer = " ".join(
-        part["text"]
-        for message in response["output"]
-        if isinstance(message, dict)
-        and message.get("type") == "message"
-        and isinstance(message.get("content"), list)
-        for part in message["content"]
-        if isinstance(part, dict)
-        and part.get("type") == "output_text"
-        and isinstance(part.get("text"), str)
-    )
-    return answer.lower().split() == expected
-
-
 async def _probe_vision(app: FastAPI, token: str, route: ModelRoute, probe: _Probe) -> None:
     from PIL import Image, ImageDraw
 
-    image = Image.new("RGB", _VISION_SIZE)
+    image = Image.new("RGB", VISION_PROBE_SIZE)
     draw = ImageDraw.Draw(image)
-    challenge = list(_VISION_COLORS.values()) * 2
+    challenge = list(VISION_PROBE_COLORS.values()) * 2
     secrets.SystemRandom().shuffle(challenge)
     for index, color in enumerate(challenge):
         x, y = index % 4 * 48, index // 4 * 48
@@ -532,7 +477,6 @@ async def _probe_vision(app: FastAPI, token: str, route: ModelRoute, probe: _Pro
                 json={
                     "model": route.model,
                     "stream": True,
-                    "max_output_tokens": min(route.max_output_tokens, 128),
                     "input": [
                         {
                             "type": "message",
@@ -712,7 +656,6 @@ def qualify_runtime(
     cannot substitute for observed stream, model, billing or network evidence.
     Only a fully successful run publishes an admissible qualification receipt.
     """
-    require_vision_probe = (upstream_evidence or {}).get("request_vision_qualification") is True
     route, root, destination = settings.route, settings.runtime_root, settings.qualification_file
     result: dict[str, Any] = {
         "ok": False,
@@ -747,7 +690,7 @@ def qualify_runtime(
         probe = candidate
         owner_hash = hashlib.sha256(owner_scope.encode()).hexdigest()
         asyncio.run(_run_probe(settings, owner_hash, probe))
-        if require_vision_probe:
+        if (upstream_evidence or {}).get("vision") is True:
             token = secrets.token_urlsafe(32)
             app = _probe_app(route, probe, token, secrets.token_urlsafe(32))
             asyncio.run(_probe_vision(app, token, route, probe))

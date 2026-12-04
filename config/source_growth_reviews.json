@@ -1312,13 +1312,13 @@
     "FHD/app/application/agent_runtime/configuration.py": {
       "base_file": "FHD/app/application/agent_runtime/configuration.py",
       "base_blob": "edacbabed5ee7b3484aa900feb2b0d3d2e0fd898",
-      "head_blob": "c68bd6534eb80658dde2f3f322f3678633ec13da",
+      "head_blob": "9dec2150d1f4a9f157ee28d12c3e019c43797066",
       "before_lines": 792,
-      "after_lines": 880,
+      "after_lines": 873,
       "reason": "Converge runtime/SQL/receipts in #3809 真实图片请求通过原路由配置入口要求独立视觉资格，没有请求图片时沿用原资格流程。",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates 配置项恢复聊天截止前 30 秒的原执行上限，避免原入口由外层超时截断。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates 配置项恢复聊天截止前 30 秒的原执行上限，避免原入口由外层超时截断。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。",
       "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/agent_runtime/verification_budget.py": {
@@ -1540,12 +1540,12 @@
     "FHD/app/infrastructure/xiaox/qualification.py": {
       "base_file": "FHD/app/infrastructure/xiaox/qualification.py",
       "base_blob": "ea0cf2827eafdedd5011f29fb17372b58dfdba8f",
-      "head_blob": "5d081a9b95b91b00af7f1c70036ab88d73c8d768",
+      "head_blob": "883b4ce4260d0f53c3302fad65975559ff3eb63f",
       "before_lines": 675,
-      "after_lines": 941,
+      "after_lines": 884,
       "reason": "在既有回执提交入口保留批量结算映射和后代版本比较，以阻止延迟回执覆盖更新结果。 复用原独立 Responses SSE 资格探测，在真实图片请求需要时核对上游读取随机色块返回的原回执。",
       "boundary": "复用当前登记、CAS 和时间折算。批次中的每个原调用只结算一次。",
-      "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。",
+      "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。",
       "follow_up": "由 @42433422 复核批量写入和单回执写入的重叠职责。",
       "review_owner": "@42433422"
     },

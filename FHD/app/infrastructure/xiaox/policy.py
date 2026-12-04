@@ -7,6 +7,7 @@ host-owned continuation path.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -15,6 +16,7 @@ import platform
 import stat
 import time
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -323,6 +325,64 @@ class ModelRoute:
         }
 
 
+VISION_PROBE_COLORS = {
+    "red": (255, 0, 0),
+    "green": (0, 255, 0),
+    "blue": (0, 0, 255),
+    "yellow": (255, 255, 0),
+    "black": (0, 0, 0),
+    "white": (255, 255, 255),
+}
+VISION_PROBE_SIZE = (192, 144)
+
+
+def vision_observation_verified(observed: dict, route: ModelRoute) -> bool:
+    from PIL import Image
+
+    from app.infrastructure.llm.response_completion import termination_reason
+    from app.infrastructure.xiaox.model_gateway import response_usage
+
+    encoded, response = observed.get("vision_image"), observed.get("vision_response")
+    if not (
+        isinstance(encoded, str)
+        and len(encoded) <= 8192
+        and isinstance(response, dict)
+        and isinstance(observed.get("response_id"), str)
+        and observed["response_id"]
+        and response.get("id") == observed["response_id"]
+        and response.get("model") == route.response_model
+        and termination_reason(response) == "completed"
+        and isinstance(observed.get("usage"), dict)
+        and response_usage(response) == observed["usage"]
+        and isinstance(response.get("output"), list)
+    ):
+        return False
+    palette = {rgb: color for color, rgb in VISION_PROBE_COLORS.items()}
+    try:
+        with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as image:
+            if image.format != "PNG" or image.mode != "RGB" or image.size != VISION_PROBE_SIZE:
+                return False
+            expected = [
+                palette[image.getpixel((48 * x + 24, 48 * y + 24))]
+                for y in range(3)
+                for x in range(4)
+            ]
+    except (OSError, ValueError, KeyError, Image.DecompressionBombError):
+        return False
+    answer = " ".join(
+        part["text"]
+        for message in response["output"]
+        if isinstance(message, dict)
+        and message.get("type") == "message"
+        and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict)
+        and part.get("type") == "output_text"
+        and isinstance(part.get("text"), str)
+    )
+    return answer.lower().split() == expected
+
+
 @dataclass(frozen=True)
 class RuntimeSettings:
     engine: str = "xiaox"
@@ -463,7 +523,6 @@ class RuntimeSettings:
         from referencing.exceptions import Unresolvable
 
         from app.infrastructure.xiaox.model_gateway import response_usage
-        from app.infrastructure.xiaox.qualification import vision_observation_verified
 
         route, evidence = self._qualified_evidence()
         result: dict[str, Any] = {
@@ -538,6 +597,10 @@ class RuntimeSettings:
                     continue
                 result["schema"] = "PASS"
         return result
+
+    def require_vision(self) -> None:
+        if self.qualification_capabilities()["vision"] != "PASS":
+            raise QualificationUpgradeRequired("Independent vision evidence is required")
 
     def require_capabilities(self, required: tuple[str, ...]) -> None:
         if not required:

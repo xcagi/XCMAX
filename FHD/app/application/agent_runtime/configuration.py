@@ -297,11 +297,13 @@ def _qualified_settings(
     retry: bool = False,
     retry_hint: str | None = None,
     refresh_stale: bool = True,
-    require_vision: bool = False,
 ) -> tuple[RuntimeSettings, bool]:
-    """One bounded attempt per exact owner/route, serialized with existing filelock."""
+    """Serialize a bounded qualification attempt per owner and route."""
     from app.infrastructure.xiaox.qualification import qualify_runtime
 
+    require_qualified = (
+        settings.require_vision if evidence.get("vision") is True else settings.require_qualified
+    )
     qualification = settings.qualification_file
     route = settings.route
     assert qualification is not None and route is not None
@@ -316,14 +318,7 @@ def _qualified_settings(
         with FileLock(lock, timeout=0, mode=0o600):
             upgrade = False
             try:
-                settings.require_qualified()
-                if require_vision:
-                    try:
-                        settings.require_capabilities(("vision",))
-                    except RuntimePolicyError as exc:
-                        raise QualificationUpgradeRequired(
-                            "Independent vision evidence is required"
-                        ) from exc
+                require_qualified()
                 previous = _read_setup_attempt(attempt, qualification)
                 if settings.qualification_ack_recoverable(previous):
                     previous.update(state="passed", qualified_at=time.time(), recovered_ack=True)
@@ -338,7 +333,7 @@ def _qualified_settings(
             except QualificationUpgradeRequired:
                 upgrade = True
             except RuntimePolicyError:
-                pass  # Only the real runner may produce the missing qualification.
+                pass  # Probe the unqualified route.
             previous = _read_setup_attempt(attempt, qualification)
             if previous.get("pending_request_id") and not _attempt_binding_changed(
                 previous, settings
@@ -359,7 +354,7 @@ def _qualified_settings(
                 )
             ):
                 raise _qualification_failure(previous, retry_hint=retry_hint)
-            # Write before any model call, including process interruption or crash.
+            # Persist the attempt before any model call.
             binding = {
                 "route_identity": route.identity,
                 "host_identity": qualification_host_identity(),
@@ -379,14 +374,10 @@ def _qualified_settings(
             publish_stream_note(
                 "正在验收已配置的模型与本机执行器，首次验收可能需要数分钟；通过后继续处理本轮请求。"
             )
-            if require_vision:
-                evidence = {**evidence, "request_vision_qualification": True}
             result = qualify_runtime(settings, owner_scope=owner_scope, upstream_evidence=evidence)
             if result.get("ok") is True:
                 try:
-                    settings.require_qualified()
-                    if require_vision:
-                        settings.require_capabilities(("vision",))
+                    require_qualified()
                 except RuntimePolicyError:
                     result = {
                         **result,
@@ -672,11 +663,13 @@ def get_account_runtime_settings(
     settings, fresh = _qualified_settings(
         settings,
         owner_scope=scope,
-        evidence=prepared.snapshot["runtime"],
+        evidence={
+            **prepared.snapshot["runtime"],
+            "vision": routing_request is not None
+            and "vision" in routing_request.required_capabilities,
+        },
         retry=retry,
         refresh_stale=previous is None,
-        require_vision=routing_request is not None
-        and "vision" in routing_request.required_capabilities,
     )
     if fresh:
         # Qualification can consume most of the short-lived route-token TTL.
