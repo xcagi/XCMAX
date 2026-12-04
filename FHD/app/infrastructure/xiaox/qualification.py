@@ -8,7 +8,6 @@ is a disposable probe, with no production capability dispatcher attached.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import secrets
@@ -18,7 +17,6 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,11 +32,10 @@ from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
     QUALIFICATION_CHECKS,
-    VISION_PROBE_COLORS,
-    VISION_PROBE_SIZE,
     ModelRoute,
     RuntimePolicyError,
     RuntimeSettings,
+    encode_vision_challenge,
     independent_gateway_url,
     qualification_host_identity,
     vision_observation_verified,
@@ -453,18 +450,7 @@ def _probe_app(route: ModelRoute, probe: _Probe, model_token: str, mcp_token: st
 
 
 async def _probe_vision(app: FastAPI, token: str, route: ModelRoute, probe: _Probe) -> None:
-    from PIL import Image, ImageDraw
-
-    image = Image.new("RGB", VISION_PROBE_SIZE)
-    draw = ImageDraw.Draw(image)
-    challenge = list(VISION_PROBE_COLORS.values()) * 2
-    secrets.SystemRandom().shuffle(challenge)
-    for index, color in enumerate(challenge):
-        x, y = index % 4 * 48, index // 4 * 48
-        draw.rectangle((x, y, x + 47, y + 47), fill=color)
-    raw = BytesIO()
-    image.save(raw, format="PNG")
-    encoded = base64.b64encode(raw.getvalue()).decode("ascii")
+    encoded = encode_vision_challenge()
     before, phase = len(probe.models), probe.phase
     probe.phase = "vision"
     try:
@@ -657,6 +643,7 @@ def qualify_runtime(
     Only a fully successful run publishes an admissible qualification receipt.
     """
     route, root, destination = settings.route, settings.runtime_root, settings.qualification_file
+    vision = (upstream_evidence or {}).get("vision") is True
     result: dict[str, Any] = {
         "ok": False,
         "checks": dict.fromkeys(QUALIFICATION_CHECKS, "FAIL"),
@@ -682,27 +669,34 @@ def qualify_runtime(
             raise _QualificationError("runtime_qualification_config_invalid")
         host_identity = qualification_host_identity()
         verify_installation()
+        if vision:
+            _, base_evidence = settings._qualified_evidence()
+            result["checks"] = base_evidence[0]["checks"]
+            destination = settings.vision_qualification_file()
+            if destination.parent.is_symlink() or destination.is_symlink():
+                raise _QualificationError("runtime_qualification_config_invalid")
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory = destination.parent / ("attempt-" + uuid.uuid4().hex)
         directory.mkdir(mode=0o700)
         candidate = _Probe(directory)
         candidate.initialize()
         probe = candidate
-        owner_hash = hashlib.sha256(owner_scope.encode()).hexdigest()
-        asyncio.run(_run_probe(settings, owner_hash, probe))
-        if (upstream_evidence or {}).get("vision") is True:
+        if vision:
             token = secrets.token_urlsafe(32)
             app = _probe_app(route, probe, token, secrets.token_urlsafe(32))
             asyncio.run(_probe_vision(app, token, route, probe))
+        else:
+            owner_hash = hashlib.sha256(owner_scope.encode()).hexdigest()
+            asyncio.run(_run_probe(settings, owner_hash, probe))
+            result["checks"] = _checks(probe, route)
         if qualification_host_identity() != host_identity:
             raise _QualificationError("runtime_host_changed")
-        result["checks"] = _checks(probe, route)
         if any(status != "PASS" for status in result["checks"].values()):
             raise _QualificationError("runtime_qualification_evidence_missing")
         result.update(ok=True, message="独立模型与本地执行器资格验证已通过。")
         result.pop("error_code")
     except BOUNDARY_ERRORS as exc:
-        if probe is not None:
+        if probe is not None and not vision:
             assert route is not None
             result["checks"] = _checks(probe, route)
         result["error_code"] = (
@@ -720,7 +714,7 @@ def qualify_runtime(
             )
         evidence = {
             "schema": "xcmax.runtime-qualification-evidence.v1",
-            "scenario": "two_step_compaction_restart_continuation",
+            "scenario": "vision_grid" if vision else "two_step_compaction_restart_continuation",
             "created_at": datetime.now(UTC).isoformat(),
             "host_build": build_identity(),
             "codex_version": CODEX_VERSION,

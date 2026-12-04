@@ -129,6 +129,32 @@ def qualification_refresh_due(attempt: dict) -> bool:
     )
 
 
+def read_qualification_attempt(path: Path, qualification: Path) -> dict:
+    if not path.exists() and not qualification.exists():
+        try:
+            with os.scandir(path.parent) as entries:
+                if not any(entry.name.startswith("attempt-") for entry in entries):
+                    return {}
+        except FileNotFoundError:
+            return {}
+    try:
+        with path.open(encoding="utf-8") as stream:
+            result = json.loads(stream.read(65_537))
+        if isinstance(result, dict) and result.get("state") in {"passed", "failed"}:
+            return result
+        if isinstance(result, dict) and result.get("state") == "started":
+            return {
+                **result,
+                "state": "interrupted",
+                "error_code": "runtime_qualification_interrupted",
+            }
+    except (OSError, ValueError):
+        pass
+    # A missing journal beside prior probe evidence, truncation or a crash cannot
+    # prove that no paid request was sent. A valid current certificate is reused first.
+    return {"state": "interrupted", "error_code": "runtime_qualification_interrupted"}
+
+
 def _verify_evidence(receipt: dict, certificate: Path) -> list[dict[str, Any]]:
     refs, digests = receipt["evidence_refs"], receipt.get("evidence_sha256")
     if (
@@ -336,6 +362,23 @@ VISION_PROBE_COLORS = {
 VISION_PROBE_SIZE = (192, 144)
 
 
+def encode_vision_challenge() -> str:
+    import secrets
+
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", VISION_PROBE_SIZE)
+    draw = ImageDraw.Draw(image)
+    challenge = list(VISION_PROBE_COLORS.values()) * 2
+    secrets.SystemRandom().shuffle(challenge)
+    for index, color in enumerate(challenge):
+        x, y = index % 4 * 48, index // 4 * 48
+        draw.rectangle((x, y, x + 47, y + 47), fill=color)
+    raw = BytesIO()
+    image.save(raw, format="PNG")
+    return base64.b64encode(raw.getvalue()).decode("ascii")
+
+
 def vision_observation_verified(observed: dict, route: ModelRoute) -> bool:
     from PIL import Image
 
@@ -481,15 +524,21 @@ class RuntimeSettings:
             and self.qualification_digest() not in {"", attempt["qualification_before_sha256"]}
         )
 
-    def _qualified_evidence(self) -> tuple[ModelRoute, list[dict[str, Any]]]:
-        if self.route is None or self.qualification_file is None:
+    def vision_qualification_file(self) -> Path:
+        if self.qualification_file is None:
+            raise RuntimePolicyError("Xiaox gateway qualification is missing")
+        return self.qualification_file.parent / "vision" / self.qualification_file.name
+
+    def _qualified_evidence(
+        self, certificate: Path | None = None
+    ) -> tuple[ModelRoute, list[dict[str, Any]]]:
+        certificate = certificate or self.qualification_file
+        if self.route is None or certificate is None:
             raise RuntimePolicyError(
                 "Xiaox gateway qualification is missing; runtime was not started"
             )
         try:
-            receipt = strict_json_loads(
-                _read_evidence(self.qualification_file, self.qualification_file.parent, 65_536)
-            )
+            receipt = strict_json_loads(_read_evidence(certificate, certificate.parent, 65_536))
         except (OSError, ValueError) as exc:
             raise RuntimePolicyError("Xiaox gateway qualification cannot be read") from exc
         if (
@@ -506,7 +555,7 @@ class RuntimeSettings:
             or any(receipt["checks"].get(key) != "PASS" for key in QUALIFICATION_CHECKS[:-1])
         ):
             raise RuntimePolicyError("Exact route has not passed independent runtime qualification")
-        evidence = _verify_evidence(receipt, self.qualification_file)
+        evidence = _verify_evidence(receipt, certificate)
         if QUALIFICATION_CHECKS[-1] not in receipt["checks"]:
             raise QualificationUpgradeRequired(
                 "Exact route requires multi-step runtime qualification"
@@ -525,6 +574,11 @@ class RuntimeSettings:
         from app.infrastructure.xiaox.model_gateway import response_usage
 
         route, evidence = self._qualified_evidence()
+        try:
+            _, vision_evidence = self._qualified_evidence(self.vision_qualification_file())
+            evidence.extend(vision_evidence)
+        except RuntimePolicyError:
+            pass  # The independently qualified base route remains available.
         result: dict[str, Any] = {
             "tools": "PASS",  # require_qualified verified multi_turn_tools on this exact route.
             "vision": "UNKNOWN",

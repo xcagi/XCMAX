@@ -1312,13 +1312,13 @@
     "FHD/app/application/agent_runtime/configuration.py": {
       "base_file": "FHD/app/application/agent_runtime/configuration.py",
       "base_blob": "edacbabed5ee7b3484aa900feb2b0d3d2e0fd898",
-      "head_blob": "9dec2150d1f4a9f157ee28d12c3e019c43797066",
+      "head_blob": "4ee0ecdb8dffffce5a119427069589a09dfae600",
       "before_lines": 792,
-      "after_lines": 873,
+      "after_lines": 863,
       "reason": "Converge runtime/SQL/receipts in #3809 真实图片请求通过原路由配置入口要求独立视觉资格，没有请求图片时沿用原资格流程。",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates 配置项恢复聊天截止前 30 秒的原执行上限，避免原入口由外层超时截断。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates 配置项恢复聊天截止前 30 秒的原执行上限，避免原入口由外层超时截断。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。 冷启动图片失败后仍可使用原基础资格，明确重试仅针对图片；341 项资格、恢复与账号入口回归通过。",
       "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/agent_runtime/verification_budget.py": {
@@ -1540,12 +1540,12 @@
     "FHD/app/infrastructure/xiaox/qualification.py": {
       "base_file": "FHD/app/infrastructure/xiaox/qualification.py",
       "base_blob": "ea0cf2827eafdedd5011f29fb17372b58dfdba8f",
-      "head_blob": "883b4ce4260d0f53c3302fad65975559ff3eb63f",
+      "head_blob": "bc910bb338d6e8e2e7919f535f31c2fa6d540abf",
       "before_lines": 675,
-      "after_lines": 884,
+      "after_lines": 878,
       "reason": "在既有回执提交入口保留批量结算映射和后代版本比较，以阻止延迟回执覆盖更新结果。 复用原独立 Responses SSE 资格探测，在真实图片请求需要时核对上游读取随机色块返回的原回执。",
       "boundary": "复用当前登记、CAS 和时间折算。批次中的每个原调用只结算一次。",
-      "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。",
+      "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。 冷启动图片失败后仍可使用原基础资格，明确重试仅针对图片；341 项资格、恢复与账号入口回归通过。",
       "follow_up": "由 @42433422 复核批量写入和单回执写入的重叠职责。",
       "review_owner": "@42433422"
     },
@@ -1572,6 +1572,18 @@
       "validation": "原签收套件 23 项与续跑兼容测试 63 项通过。官方同提交 CI 和独立架构评审待复核。",
       "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
+    },
+    "FHD/app/infrastructure/xiaox/policy.py": {
+      "base_file": "FHD/app/infrastructure/xiaox/policy.py",
+      "base_blob": "0c785c2a9f47e30fdaa80a2f5b5679edee6049b9",
+      "before_lines": 459,
+      "reason": "将相同路由的基础资格和图片资格分别读取与验签，保留既有收据的兼容性。",
+      "boundary": "仍从同一账号目录读取文件，核验主机、路由、执行器和内容摘要。",
+      "follow_up": "请运行时维护者复核基础和图片资格共享的证据校验。",
+      "review_owner": "@xcagi/runtime-owners",
+      "validation": " 冷启动图片失败后仍可使用原基础资格，明确重试仅针对图片；341 项资格、恢复与账号入口回归通过。",
+      "head_blob": "baee731a6616919684e5dde63235ae2eed0173cb",
+      "after_lines": 853
     }
   }
 }

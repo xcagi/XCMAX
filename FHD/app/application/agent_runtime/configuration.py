@@ -39,6 +39,7 @@ from app.infrastructure.xiaox.policy import (
     RuntimeSettings,
     qualification_host_identity,
     qualification_refresh_due,
+    read_qualification_attempt,
     runtime_settings,
 )
 from app.infrastructure.xiaox.transport import _write_private
@@ -68,6 +69,8 @@ _QUALIFICATION_ERRORS = {
     "runtime_qualification_receipt_unknown": "原模型验收到达对账时限，终态仍待确认，原请求已保留。",
     "runtime_qualification_receipt_unavailable": "原验收请求已结束，缺少可用于验收的完整执行证据。",
     "runtime_probe_turn_failed": "固定执行器未完成工具调用或原任务恢复检查。",
+    "runtime_vision_probe_failed": "当前模型未完成图片验收请求。",
+    "runtime_vision_evidence_missing": "当前模型未通过图片识别验收。",
     "runtime_probe_receipt_missing": "无法核验隔离测试的实际操作回执。",
 }
 
@@ -301,17 +304,28 @@ def _qualified_settings(
     """Serialize a bounded qualification attempt per owner and route."""
     from app.infrastructure.xiaox.qualification import qualify_runtime
 
-    require_qualified = (
-        settings.require_vision if evidence.get("vision") is True else settings.require_qualified
-    )
-    qualification = settings.qualification_file
+    base = settings.qualification_file
     route = settings.route
-    assert qualification is not None and route is not None
+    assert base is not None and route is not None
+    vision = evidence.get("vision") is True
+    base_fresh = False
+    if vision:
+        _, base_fresh = _qualified_settings(
+            settings,
+            owner_scope=owner_scope,
+            evidence={},
+            retry=retry,
+            retry_hint=retry_hint,
+            refresh_stale=refresh_stale,
+        )
+    qualification = settings.vision_qualification_file() if vision else base
+    journal_settings = replace(settings, qualification_file=qualification) if vision else settings
+    require_qualified = settings.require_vision if vision else settings.require_qualified
     attempt = qualification.with_name("setup-attempt.json")
-    lock = qualification.with_name("setup.lock")
+    lock = base.with_name("setup.lock")
 
     try:
-        if any(path.is_symlink() for path in (qualification, attempt, lock)):
+        if any(path.is_symlink() for path in (qualification.parent, qualification, attempt, lock)):
             raise RuntimeSetupError(
                 "runtime_storage_invalid", "运行验收目录无效，请检查本机数据目录。"
             )
@@ -319,22 +333,24 @@ def _qualified_settings(
             upgrade = False
             try:
                 require_qualified()
-                previous = _read_setup_attempt(attempt, qualification)
-                if settings.qualification_ack_recoverable(previous):
+                previous = read_qualification_attempt(attempt, qualification)
+                if journal_settings.qualification_ack_recoverable(previous):
                     previous.update(state="passed", qualified_at=time.time(), recovered_ack=True)
                     _write_private(attempt, json.dumps(previous))
                 if (
                     refresh_stale
                     and attempt.exists()
-                    and qualification_refresh_due(_read_setup_attempt(attempt, qualification))
+                    and qualification_refresh_due(
+                        read_qualification_attempt(attempt, qualification)
+                    )
                 ):
                     raise QualificationUpgradeRequired("Qualification freshness expired")
-                return settings, False
+                return settings, base_fresh
             except QualificationUpgradeRequired:
                 upgrade = True
             except RuntimePolicyError:
                 pass  # Probe the unqualified route.
-            previous = _read_setup_attempt(attempt, qualification)
+            previous = read_qualification_attempt(attempt, qualification)
             if previous.get("pending_request_id") and not _attempt_binding_changed(
                 previous, settings
             ):
@@ -354,7 +370,7 @@ def _qualified_settings(
                 )
             ):
                 raise _qualification_failure(previous, retry_hint=retry_hint)
-            # Persist the attempt before any model call.
+            _private_directory(qualification.parent)
             binding = {
                 "route_identity": route.identity,
                 "host_identity": qualification_host_identity(),
@@ -365,7 +381,7 @@ def _qualified_settings(
                     {
                         "state": "started",
                         **binding,
-                        "qualification_before_sha256": settings.qualification_digest(),
+                        "qualification_before_sha256": journal_settings.qualification_digest(),
                     }
                 ),
             )
@@ -684,32 +700,6 @@ def get_account_runtime_settings(
     return settings
 
 
-def _read_setup_attempt(path: Path, qualification: Path) -> dict:
-    if not path.exists() and not qualification.exists():
-        try:
-            with os.scandir(path.parent) as entries:
-                if not any(entry.name.startswith("attempt-") for entry in entries):
-                    return {}
-        except FileNotFoundError:
-            return {}
-    try:
-        with path.open(encoding="utf-8") as stream:
-            result = json.loads(stream.read(65_537))
-        if isinstance(result, dict) and result.get("state") in {"passed", "failed"}:
-            return result
-        if isinstance(result, dict) and result.get("state") == "started":
-            return {
-                **result,
-                "state": "interrupted",
-                "error_code": "runtime_qualification_interrupted",
-            }
-    except (OSError, ValueError):
-        pass
-    # A missing journal beside prior probe evidence, truncation or a crash cannot
-    # prove that no paid request was sent. A valid current certificate is reused first.
-    return {"state": "interrupted", "error_code": "runtime_qualification_interrupted"}
-
-
 def _attempt_binding_changed(attempt: dict, settings: RuntimeSettings) -> bool:
     # An unidentified/interrupted legacy attempt is never proof that a retry is safe.
     previous_host, previous_route = attempt.get("host_identity"), attempt.get("route_identity")
@@ -793,7 +783,7 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
     def read() -> dict[str, Any]:
         try:
             settings.require_qualified()
-            journal = _read_setup_attempt(attempt, qualification)
+            journal = read_qualification_attempt(attempt, qualification)
             if not attempt.exists():
                 status["freshness"] = "unknown"
             elif qualification_refresh_due(journal):
@@ -804,7 +794,7 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
                 )
                 raise QualificationUpgradeRequired("Qualification freshness expired")
         except RuntimePolicyError as exc:
-            previous = _read_setup_attempt(attempt, qualification)
+            previous = read_qualification_attempt(attempt, qualification)
             if _attempt_binding_changed(previous, settings) or (
                 isinstance(exc, QualificationUpgradeRequired)
                 and previous.get("state") == "passed"
