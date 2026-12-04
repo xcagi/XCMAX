@@ -123,6 +123,7 @@ def work(configured, gateway, monkeypatch):
             }
         if path.endswith("/pulls/7"):
             return {
+                "user": {"login": "dependabot[bot]", "type": "Bot"},
                 "state": "open",
                 "draft": False,
                 "head": {"sha": state.pr_sha, "ref": "fix/old", "repo": {"full_name": REPO}},

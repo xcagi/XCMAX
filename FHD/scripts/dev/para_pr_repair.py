@@ -19,7 +19,6 @@ from scripts.ci.ai_self_heal_sla import (
     GUARD_CONFIG,
     HOLD_MERGE_LABEL,
     NEEDS_HUMAN_LABEL,
-    load_trusted_authors,
 )
 
 INTENT_MARKER = "<!-- para-pr-update:v1 "
@@ -70,7 +69,7 @@ def _get(get, path: str) -> dict:
     return data
 
 
-def authorized_pr(pr: dict, authors: list[str]) -> bool:
+def eligible_original_pr(pr: dict) -> bool:
     labels = _labels(pr)
     risks = {name.removeprefix("risk:") for name in labels if name.startswith("risk:")}
     return (
@@ -79,7 +78,6 @@ def authorized_pr(pr: dict, authors: list[str]) -> bool:
         and not labels.intersection({HOLD_MERGE_LABEL, NEEDS_HUMAN_LABEL})
         and len(risks) <= 1
         and risks <= AUTO_MERGE_RISK_LEVELS
-        and (pr.get("user") or {}).get("login") in authors
     )
 
 
@@ -98,7 +96,7 @@ def open_pr(
         or (expected_sha is not None and head.get("sha") != expected_sha)
     ):
         raise ValueError("original PR identity or HEAD changed")
-    if authorize and not authorized_pr(pr, load_trusted_authors()):
+    if authorize and not eligible_original_pr(pr):
         raise ValueError("original PR lacks automatic repair authorization")
     return pr
 

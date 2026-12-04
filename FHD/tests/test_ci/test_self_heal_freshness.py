@@ -28,7 +28,7 @@ def _scan_pr(*, labels: list[str] | None = None, run_sha: str = OLD) -> tuple[di
         "number": 5,
         "state": "open",
         "draft": False,
-        "user": {"login": "42433422"},
+        "user": {"login": "dependabot[bot]"},
         "labels": [{"name": name} for name in (labels or [])],
         "head": {"ref": "feat/x", "sha": OLD, "repo": {"full_name": REPO}},
         "base": {"ref": "main", "repo": {"full_name": REPO}},
@@ -55,6 +55,7 @@ def _scan_pr(*, labels: list[str] | None = None, run_sha: str = OLD) -> tuple[di
     [
         ([], OLD, None, [7]),
         (["hold-merge"], OLD, None, []),
+        (["risk:r2"], OLD, None, []),
         ([], NEW, None, []),
         ([], OLD, "in_progress", []),
         ([], OLD, "completed", []),

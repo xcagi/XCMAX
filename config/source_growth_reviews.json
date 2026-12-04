@@ -1083,14 +1083,14 @@
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/para_github_repair.py": {
       "base_file": "成都修茈科技有限公司/MODstore_deploy/modstore_server/para_github_repair.py",
-      "base_blob": "9de6ec200dca50123ba417db524d5a402e041d15",
-      "head_blob": "2b6f649043acdd430bebd891a451c2b69bc912fb",
-      "before_lines": 840,
-      "after_lines": 965,
-      "reason": "Connect XiaoX classification of the exact original GitHub CI attempt to the existing company-approved repair flow.",
-      "boundary": "Reuse enterprise cognition, SQL events and the approved Para task, with publication limited to the frozen scope.",
-      "validation": "Exercise evidence changes, stale source identity, dispatch approval, and candidate comparison in the original PR tests.",
-      "follow_up": "Review live classification and publication receipts on the first eligible original PR after deployment.",
+      "base_blob": "2b6f649043acdd430bebd891a451c2b69bc912fb",
+      "head_blob": "bc48dbe0605446dd7b01912a2a8c57fa93123a58",
+      "before_lines": 965,
+      "after_lines": 968,
+      "reason": "Keep the existing PR risk veto at the server-side original evidence and dispatch boundary.",
+      "boundary": "Remove authorship as a proxy for technical triage while retaining company budget, XiaoX decision and original-PR publication gates.",
+      "validation": "Run original PR dispatch, exact CI scan, XiaoX decisions and immutable publication tests.",
+      "follow_up": "Verify a new eligible failure produces an original-SHA XiaoX receipt before Para dispatch.",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/research_tools_merged.py": {

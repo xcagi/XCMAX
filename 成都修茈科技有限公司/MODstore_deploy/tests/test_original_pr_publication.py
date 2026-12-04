@@ -29,7 +29,6 @@ def original_publication(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "FHD"))
     from scripts.dev import para_pr_repair
 
-    monkeypatch.setattr(para_pr_repair, "load_trusted_authors", lambda: ["maintainer"])
     source, remote = tmp_path / "source", tmp_path / "remote.git"
     source.mkdir()
 
