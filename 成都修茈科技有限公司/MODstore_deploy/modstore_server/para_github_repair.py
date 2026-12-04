@@ -52,7 +52,7 @@ def original(session, request, *, active=False):
     return row, source, json.loads(row.snapshot_json)
 
 
-def _life_triage(session, task, owner):
+def _life_triages(session, task, owner):
     from modstore_server.db.xiaoc_life import XiaoCLifeEvent
     from modstore_server.xiaoc_life_store import IDENTITY_ID
 
@@ -66,7 +66,6 @@ def _life_triage(session, task, owner):
             XiaoCLifeEvent.details_json.contains(task.request_digest),
         )
         .order_by(XiaoCLifeEvent.created_at.desc())
-        .limit(8)
     )
     for row in rows:
         details = json.loads(row.details_json)
@@ -77,15 +76,19 @@ def _life_triage(session, task, owner):
             and triage.get("request_digest") == task.request_digest
             and triage.get("evidence_refs") == json.loads(row.evidence_json)
         ):
-            return triage
-    return None
+            yield triage
 
 
 def pending_triage_observation(owner):
     """Read one exact original CI failure using the existing company GitHub port."""
-    from modstore_server.customer_ticket_github import configuration, github
+    from modstore_server.customer_ticket_github import (
+        configuration,
+        github,
+        original_pr_failure_evidence,
+    )
     from modstore_server.db.db_base import get_session_factory
     from modstore_server.strategic_portfolio import digest
+    from modstore_server.xiaoc_life_runtime import _fact
 
     config = configuration()
     if not config["configured"]:
@@ -99,13 +102,16 @@ def pending_triage_observation(owner):
             )
             .order_by(MacControlTask.created_at)
         )
-        pending = [
-            (json.loads(task.request_json), task.request_digest)
-            for task in tasks
-            if not json.loads(task.snapshot_json).get("strategic_request")
-            and not _life_triage(session, task, owner)
-        ]
-    for request, request_digest in pending:
+        pending = []
+        for task in tasks:
+            if json.loads(task.snapshot_json).get("strategic_request"):
+                continue
+            history = list(_life_triages(session, task, owner))
+            if history and history[0]["disposition"] != "need_evidence":
+                continue
+            reviewed = {ref for row in history for ref in row["evidence_refs"]}
+            pending.append((json.loads(task.request_json), task.request_digest, reviewed))
+    for request, request_digest, reviewed in pending:
         repo = request["repository"]
         if (
             repo != config["repository"]
@@ -113,58 +119,16 @@ def pending_triage_observation(owner):
             or not _current_source(github, request)
         ):
             continue
-        pr = request["pull_request"]
-        run_id, attempt = request["source_run_id"], request["source_run_attempt"]
-        jobs = github(
-            "GET",
-            f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-        )
-        files = github("GET", f"/repos/{repo}/pulls/{pr}/files?per_page=100")
-        rows = jobs.get("jobs")
-        if not isinstance(files, list) or not isinstance(rows, list):
+        evidence = original_pr_failure_evidence(github, request)
+        if evidence is None or not _current_source(github, request):
             continue
-        failures = [
-            row for row in rows
-            if row.get("run_id") == run_id
-            and row.get("run_attempt") == attempt
-            and row.get("conclusion") == "failure"
-            and type(row.get("id")) is int
-        ][:4]
-        if not failures:
-            continue
-        annotations = []
-        for job in failures[:2]:
-            path = f"/repos/{repo}/check-runs/{job['id']}/annotations?per_page=20"
-            for row in github("GET", path):
-                if row.get("annotation_level") == "failure":
-                    annotations.append(
-                        {
-                            "path": str(row.get("path") or ""),
-                            "message": str(row.get("message") or "").encode()[:240].decode(errors="ignore"),
-                        }
-                    )
-        issue = github("GET", f"/repos/{repo}/issues/{request['github_issue']}")
-        _, _, findings = str(issue.get("body") or "").partition("### 提取结果")
-        excerpt, _, log = findings.partition("### 运行日志摘录")
-        if not _current_source(github, request):
-            continue
-        def short(value: str, limit: int) -> str:
-            return value.encode()[:limit].decode(errors="ignore")
-
-        return {
+        observation = {
             **{key: request[key] for key in _SOURCE_FIELDS},
             "request_digest": request_digest,
-            "changed_files": [
-                row["filename"] for row in files
-                if row.get("filename") and len(row["filename"].encode()) <= 160
-            ][:8],
-            "failed_checks": [short(str(row.get("name") or ""), 80) for row in failures],
-            "failure_annotations": [
-                row for row in annotations if len(row["path"].encode()) <= 160
-            ][:2],
-            "incident_excerpt": short(excerpt.strip(), 420) + "\n" + short(log.strip(), 420),
-            "comparison": "No same-base success is established by this failure receipt alone.",
+            **evidence,
         }
+        if _fact("original-pr", observation)["ref"] not in reviewed:
+            return observation
     return None
 
 
@@ -272,7 +236,7 @@ def attach_workspace(task: dict[str, Any]) -> dict[str, Any]:
         if not proposal["limits"].get("company_budget_id"):
             raise PortfolioError("original PR requires its approved company budget")
         row, _, snapshot = original(session, spec, active=True)
-        triage = _life_triage(session, row, task["owner_user_id"])
+        triage = next(_life_triages(session, row, task["owner_user_id"]), None)
         if not triage or triage.get("disposition") != "repair_pr" or not triage.get("files"):
             raise PortfolioError("original PR awaits an evidence-bound XiaoX repair decision")
         if (
@@ -639,7 +603,7 @@ def _publish_readback(db, task, request, state, run, github):
     )
 
 
-def _repair_prompt(request, state):
+def repair_prompt(request, state):
     prompt = request["message"]
     if triage := state.get("xiaox_triage"):
         prompt += "\n\n小X 已核对原 CI 证据。只允许修改这些仓库相对路径：" + json.dumps(
@@ -665,7 +629,7 @@ def _observe_para(db, task, request, state, request_id, client):
         not str(raw.get("title", "")).startswith(marker)
         or raw.get("repo_url") != f"https://github.com/{request['repository']}.git"
         or raw.get("branch") != request["source_sha"]
-        or raw.get("description") != _repair_prompt(request, state)
+        or raw.get("description") != repair_prompt(request, state)
     ):
         raise HTTPException(409, "Para 原任务回执身份不一致")
     if not para_task_succeeded(raw, task.para_task_id, planned_devices=[task.device_id]):
@@ -765,7 +729,7 @@ def _dispatch_para(db, task, request, state, request_id, client, github, expecte
             "device_id": task.device_id,
             "tool_name": "opencode",
             "title": _marker(request_id, task.attempt_id) + f"Repair PR #{request['pull_request']}",
-            "prompt": _repair_prompt(request, state),
+            "prompt": repair_prompt(request, state),
             "repo_url": f"https://github.com/{request['repository']}.git",
             "branch": request["source_sha"],
             "max_attempts": 1,

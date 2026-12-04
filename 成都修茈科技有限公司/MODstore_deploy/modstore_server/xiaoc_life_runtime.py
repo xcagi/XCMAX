@@ -590,11 +590,7 @@ class CyclePorts:
         except CognitionContextError as exc:
             raise LifeBlocked(str(exc)) from exc
         original_pr = next(
-            (
-                row
-                for row in state["facts"]
-                if "original_pr" in row and row["ref"] in refs
-            ),
+            (row for row in state["facts"] if "original_pr" in row and row["ref"] in refs),
             None,
         )
         if original_pr is not None:

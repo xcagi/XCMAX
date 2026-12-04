@@ -963,7 +963,9 @@ def test_customer_gap_scheduler_creates_review_only_candidate_without_chat(ports
         ("repair_pr", ["unobserved.py"], "blocked"),
     ],
 )
-def test_original_pr_triage_uses_existing_life_cycle(ports, monkeypatch, disposition, files, expected):
+def test_original_pr_triage_uses_existing_life_cycle(
+    ports, monkeypatch, disposition, files, expected
+):
     from modstore_server import para_github_repair
 
     store, calls, current, llm, _ = ports
@@ -989,18 +991,20 @@ def test_original_pr_triage_uses_existing_life_cycle(ports, monkeypatch, disposi
         assert "engineering_triage" in messages[0]["content"]
         return {
             "ok": True,
-            "content": json.dumps({
-                "action": "reflect",
-                "summary": "原 PR 归因",
-                "evidence_refs": [fact["ref"]],
-                "engineering_triage": {
-                    "title": "归因",
-                    "description": "依据原 CI 检查",
+            "content": json.dumps(
+                {
+                    "action": "reflect",
+                    "summary": "原 PR 归因",
                     "evidence_refs": [fact["ref"]],
-                    "disposition": disposition,
-                    "files": files,
-                },
-            }),
+                    "engineering_triage": {
+                        "title": "归因",
+                        "description": "依据原 CI 检查",
+                        "evidence_refs": [fact["ref"]],
+                        "disposition": disposition,
+                        "files": files,
+                    },
+                }
+            ),
         }
 
     monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", chat)

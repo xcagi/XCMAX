@@ -83,6 +83,60 @@ def github(method, path, body=None):
         raise HTTPException(502, f"GitHub 请求未确认（{code or '连接中断'}），请查询回执") from exc
 
 
+def original_pr_failure_evidence(github, request):
+    """Read bounded evidence from the original CI attempt and incident."""
+
+    def short(value: str, limit: int) -> str:
+        return value.encode()[:limit].decode(errors="ignore")
+
+    repo, pr = request["repository"], request["pull_request"]
+    run_id, attempt = request["source_run_id"], request["source_run_attempt"]
+    jobs = github(
+        "GET",
+        f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+    )
+    files = github("GET", f"/repos/{repo}/pulls/{pr}/files?per_page=100")
+    rows = jobs.get("jobs")
+    if not isinstance(files, list) or not isinstance(rows, list):
+        return None
+    failures = [
+        row
+        for row in rows
+        if row.get("run_id") == run_id
+        and row.get("run_attempt") == attempt
+        and row.get("conclusion") == "failure"
+        and type(row.get("id")) is int
+    ][:4]
+    if not failures:
+        return None
+    annotations = []
+    for job in failures[:2]:
+        path = f"/repos/{repo}/check-runs/{job['id']}/annotations?per_page=20"
+        for row in github("GET", path):
+            if row.get("annotation_level") == "failure":
+                annotations.append(
+                    {
+                        "path": str(row.get("path") or ""),
+                        "message": short(str(row.get("message") or ""), 240),
+                    }
+                )
+    issue = github("GET", f"/repos/{repo}/issues/{request['github_issue']}")
+    _, _, findings = str(issue.get("body") or "").partition("### 提取结果")
+    excerpt, _, log = findings.partition("### 运行日志摘录")
+
+    return {
+        "changed_files": [
+            row["filename"]
+            for row in files
+            if row.get("filename") and len(row["filename"].encode()) <= 160
+        ][:8],
+        "failed_checks": [short(str(row.get("name") or ""), 80) for row in failures],
+        "failure_annotations": [row for row in annotations if len(row["path"].encode()) <= 160][:2],
+        "incident_excerpt": short(excerpt.strip(), 420) + "\n" + short(log.strip(), 420),
+        "comparison": "No same-base success is established by this failure receipt alone.",
+    }
+
+
 def _ticket(db, ticket_id, *, mutable=False):
     ticket = db.get(CustomerServiceTicket, ticket_id)
     if not ticket:
