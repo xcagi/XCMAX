@@ -51,7 +51,7 @@ jobs:
       - name: Verify pinned source identity
         run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Set up pinned Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: '22.22.2'
           cache: npm

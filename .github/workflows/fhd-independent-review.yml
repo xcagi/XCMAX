@@ -390,7 +390,7 @@ jobs:
           test "$(jq -r '.identity_digest' "${identity}")" = "${{ needs.scope.outputs.identity_digest }}"
           test "$(jq -r '.frontend_count' "${identity}")" = "${{ needs.scope.outputs.frontend_count }}"
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         if: needs.scope.outputs.frontend_count != '0'
         with:
           node-version: "22"

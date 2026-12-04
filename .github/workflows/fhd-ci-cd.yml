@@ -102,7 +102,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
@@ -499,7 +499,7 @@ jobs:
 
       - name: Set up the real private Mod frontend compiler
         if: needs.guard-temp-scripts.outputs.backend_skip != 'true'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -631,7 +631,7 @@ jobs:
           python -m pip list --format=json > dependency-versions.json
 
       - name: Set up the real private Mod frontend compiler
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -811,7 +811,7 @@ jobs:
         run: echo "No frontend-relevant path changes; classification is retained by the aggregate gate."
       - name: Set up Node.js
         if: needs.guard-temp-scripts.outputs.frontend == 'true'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -867,7 +867,7 @@ jobs:
         with:
           name: ci-classification-${{ github.run_attempt }}
           path: FHD
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -933,7 +933,7 @@ jobs:
         with:
           name: ci-classification-${{ github.run_attempt }}
           path: FHD
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         if: needs.guard-temp-scripts.outputs.frontend == 'true'
         with:
           node-version: "22"
@@ -1018,7 +1018,7 @@ jobs:
           ref: ${{ inputs.release_sha || github.sha }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -1301,7 +1301,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Set up Node.js for immutable admin console
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -1763,7 +1763,7 @@ jobs:
             FHD/packages/**/pyproject.toml
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -1799,7 +1799,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -1820,7 +1820,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -1912,7 +1912,7 @@ jobs:
           name: windows-employee-identity-native
           path: FHD/windows-employee-identity-native.xml
           if-no-files-found: error
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm

@@ -106,7 +106,7 @@ jobs:
             --previous-run-id "${{ inputs.previous_security_scan_run_id }}" `
             --release-sha "${{ inputs.release_sha }}"
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: "npm"
