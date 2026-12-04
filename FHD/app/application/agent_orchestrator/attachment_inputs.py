@@ -244,7 +244,7 @@ def _decode(
 
 
 def resolve_attachment_inputs(
-    context: dict[str, Any], *, inline_context: bool = False
+    context: dict[str, Any], *, inline_context: bool = False, limit_prompt_preview: bool = True
 ) -> list[dict[str, Any]]:
     ids = context.get("attachment_upload_ids")
     if ids is None:
@@ -299,7 +299,7 @@ def resolve_attachment_inputs(
                 raise AttachmentInputError("附件解析失败，请重新上传可读取的文件") from exc
             if not text.strip():
                 raise AttachmentInputError("附件没有可读取的文字，请重新上传清晰文件")
-            if len(text) > 2000:
+            if limit_prompt_preview and len(text) > 2000:
                 # Bound the per-file prompt preview so 16 bound workbooks do not
                 # overflow the model context; full content stays tool-readable.
                 text = text[:2000]
@@ -386,7 +386,9 @@ def read_bound_chat_attachment(upload_id: str, context: dict[str, Any]) -> dict[
         )
     if not expected:
         raise AttachmentInputError("附件未绑定到当前对话任务")
-    [artifact] = resolve_attachment_inputs({**context, "attachment_upload_ids": [selected]})
+    [artifact] = resolve_attachment_inputs(
+        {**context, "attachment_upload_ids": [selected]}, limit_prompt_preview=False
+    )
     if artifact["metadata"]["sha256"] != expected:
         raise AttachmentInputError("附件内容与原任务凭证不一致")
     return {

@@ -470,3 +470,31 @@ def test_owned_docx_preview_uses_only_verified_upload(monkeypatch, scenario):
             ]
         }
     opened.assert_called_once_with(row.storage_path, owner_user_id=7)
+
+
+def test_bound_csv_read_includes_content_after_prompt_preview(owned, monkeypatch):
+    from app.application.agent_orchestrator.attachment_inputs import (
+        read_bound_chat_attachment,
+        resolve_attachment_context,
+    )
+    from app.db.session import get_db
+
+    context, path = owned
+    upload_id = context["attachment_upload_ids"][0]
+    raw = ("name,description\nentry," + "a" * 3100 + ",final value\n").encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    path.write_bytes(raw)
+    with tenant_scope(int(context["tenant_id"])), get_db() as db:
+        row = db.get(EltUpload, upload_id)
+        row.size_bytes, row.sha256 = len(raw), digest
+    monkeypatch.setattr(
+        "app.application.agent_runtime.conversation_attachments.resolve_conversation_upload",
+        lambda value, _: (
+            SimpleNamespace(upload_id=upload_id, sha256=digest) if value == upload_id else None
+        ),
+    )
+    _, [preview] = resolve_attachment_context(context)
+    assert len(preview["preview"]["text"]) == 2000 and preview["preview"]["coverage"]["truncated"]
+    readback = read_bound_chat_attachment(upload_id, context)
+    assert readback["text"] == raw.decode()
+    assert readback["coverage"]["truncated"] is False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.infrastructure.xiaox.tools import coerce_schema_scalars
 
 _SCHEMA = {
@@ -50,3 +51,22 @@ def test_anyof_branch_properties_are_merged():
 def test_non_string_scalars_pass_through():
     assert coerce_schema_scalars({"type": "integer"}, 3) == 3
     assert coerce_schema_scalars({"type": "integer"}, None) is None
+
+
+def test_purchase_return_preserves_valid_decimal_strings():
+    spec = get_tool_action_spec("purchase", "post_return")
+    assert spec is not None
+    quantity = "10000000000000.0001"
+    params = {
+        "return_no": "APPROVED-RETURN",
+        "inbound_id": "2",
+        "approval_request_id": "3",
+        "items": [{"inbound_item_id": "5", "quantity": quantity}],
+    }
+    result = coerce_schema_scalars(spec.input_schema, params)
+    assert result == {
+        "return_no": "APPROVED-RETURN",
+        "inbound_id": 2,
+        "approval_request_id": 3,
+        "items": [{"inbound_item_id": 5, "quantity": quantity}],
+    }

@@ -82,11 +82,13 @@ _NUMERIC_INT = re.compile(r"-?\d+")
 _NUMERIC_FLOAT = re.compile(r"-?(?:\d+\.\d*|\d*\.\d+|\d+)")
 
 
-def _schema_scalar_type(schema: dict[str, Any]) -> str | None:
+def _schema_scalar_type(schema: dict[str, Any], value: Any) -> str | None:
     declared = schema.get("type")
     if isinstance(declared, str):
         return declared
     if isinstance(declared, list):
+        if isinstance(value, str) and "string" in declared:
+            return "string"
         for candidate in ("integer", "number", "object", "array", "string", "boolean"):
             if candidate in declared:
                 return candidate
@@ -128,7 +130,7 @@ def coerce_schema_scalars(schema: Any, value: Any) -> Any:
     """
     if not isinstance(schema, dict):
         return value
-    declared = _schema_scalar_type(schema)
+    declared = _schema_scalar_type(schema, value)
     if isinstance(value, dict) and declared in (None, "object"):
         properties = _schema_object_properties(schema)
         return {
