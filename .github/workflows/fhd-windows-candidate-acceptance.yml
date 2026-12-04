@@ -194,7 +194,7 @@ jobs:
           $signature = Get-AuthenticodeSignature -LiteralPath $path
           if ($signature.Status -ne $baseline.authenticode) { throw "Frozen 1.0.0.6 baseline signature mismatch: $($signature.Status)" }
           Write-Warning 'Historical 1.0.0.6 baseline is explicitly NotSigned; isolated CI acceptance only.'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v6
         if: matrix.mode != 'Clean'
         with:
           node-version: '22'
