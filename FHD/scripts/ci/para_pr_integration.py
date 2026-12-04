@@ -392,6 +392,9 @@ def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_
     return pull
 
 
+LEASE_BINDING_KEYS = ("task_id", "owner", "session", "token", "generation", "snapshot_id")
+
+
 def _integration_paths(pull):
     from scripts.ci.para_pr_coordination import normalize_scope, normalize_scopes
 
@@ -498,24 +501,17 @@ def integration_lease(
         ttl_seconds=300,
     )
 
+    lease = claimed["claims"]["main-integration"]
+    binding = {key: lease[key] for key in LEASE_BINDING_KEYS}
+
     def authorize_claim():
         observed_revision, observed = store.read()
         if observed_revision != revision or observed != state:
             raise CoordinationBlocked("coordination changed before integration claim")
         _integration_pull(observed, number, head_sha, read, read_threads, clock(), receipt_resolver)
-        lease = claimed["claims"]["main-integration"]
-        binding = {
-            key: lease[key]
-            for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
-        }
         check_claim(claimed, **binding, paths=paths, now=clock())
 
     store.write(revision, claimed, authorize=authorize_claim)
-    lease = claimed["claims"]["main-integration"]
-    binding = {
-        key: lease[key]
-        for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
-    }
     context_token = _ACTIVE_INTEGRATION_LEASE.set(
         {
             "number": number,
@@ -758,9 +754,6 @@ def engineering_command(
     else:
         source_pr = None
     numbers = [source_pr] if source_pr else []
-    # A claim candidate has no authority until store.write revalidates it
-    # immediately before the conditional ref update.
-    state = original
     paths = list(getattr(args, "path", []) or [])
     if args.action != "claim":
         assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
@@ -775,9 +768,7 @@ def engineering_command(
             raise CoordinationBlocked(
                 "coordination changed during live validation; reread before acting"
             )
-    # Time is sampled after all network/Git reads. Never use an uncommitted
-    # renewal candidate to prove that its original, possibly expired lease is live.
-    now = clock()
+    state, now = original, clock()
     validate_snapshot(snapshot, now=now, require_complete=True)
     if args.action == "refresh":
         state = refresh_snapshot(state, snapshot, now=now)
@@ -843,6 +834,8 @@ def engineering_command(
                     "state": args.target,
                 }
             )
+    lease = state["claims"][args.task] if args.action != "refresh" else None
+    binding = {key: lease[key] for key in LEASE_BINDING_KEYS} if lease is not None else {}
     if args.action != "check":
 
         def authorize():
@@ -852,11 +845,6 @@ def engineering_command(
                 raise CoordinationBlocked("coordination changed before state publication")
             validate_snapshot(snapshot, now=clock(), require_complete=True)
             if args.action != "refresh":
-                lease = state["claims"][args.task]
-                binding = {
-                    key: lease[key]
-                    for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
-                }
                 if args.action == "renew":
                     # Renewal may bind a refreshed snapshot, but only its persisted
                     # original holder and still-live TTL can authorize that change.
@@ -868,11 +856,6 @@ def engineering_command(
 
         revision = store.write(revision, state, authorize=authorize)
         if args.action not in {"refresh", "release"}:
-            lease = state["claims"][args.task]
-            binding = {
-                key: lease[key]
-                for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
-            }
             check_claim(state, **binding, paths=paths, now=clock())
     result = {
         "status": "PASS",
@@ -881,8 +864,8 @@ def engineering_command(
         "snapshot_id": snapshot["snapshot_id"],
         "main_sha": snapshot["main_sha"],
     }
-    if args.action != "refresh":
-        result["lease"] = state["claims"][args.task]
+    if lease is not None:
+        result["lease"] = lease
     if args.action == "check":
         result["checked_paths"] = sorted(set(paths))
     if args.action == "transition":
