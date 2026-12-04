@@ -311,6 +311,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
         "phase": probe.phase,
         "completed": False,
     }
+    request.state.model_observation = observation
     probe.models.append(observation)
     transport = IndependentModelTransport(route)
     async with httpx.AsyncClient(
@@ -335,6 +336,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
             json=body,
             headers={"Accept": "text/event-stream", **route.headers(request_id)},
         ) as upstream:
+            observation["gateway_http_status"] = upstream.status_code
             if route.gateway_kind == "market" and upstream.status_code == 409:
                 observation["receipt_pending"] = True
                 raise _QualificationError("runtime_qualification_receipt_pending")
@@ -442,6 +444,10 @@ def _probe_app(route: ModelRoute, probe: _Probe, model_token: str, mcp_token: st
             probe.error_code = (
                 exc.code if isinstance(exc, _QualificationError) else "runtime_model_probe_failed"
             )
+            observation = getattr(request.state, "model_observation", None)
+            if observation is not None:
+                observation["error_type"] = type(exc).__name__
+                observation["error_code"] = probe.error_code
             return JSONResponse(
                 {"error": {"message": "Qualification model request failed"}}, status_code=502
             )
