@@ -21,6 +21,7 @@ from modstore_server.para_delegate_task_payloads import (
     build_request,
     _independent_check_plan as _independent_check_plan,
     prepare_task_group,
+    service_auth_rejection,
     task_payload_options,
     validated_check_units,
 )
@@ -300,26 +301,6 @@ def _get_para_token(
         raise RuntimeError("Para guest auth response missing token")
     _facade()._PARA_GUEST_AUTH_CACHE[base] = guest_token
     return {"token": guest_token, "source": "guest"}
-
-
-def _summarize_para_response(body: _facade().Any) -> _facade().Dict[str, _facade().Any]:
-    if not isinstance(body, dict):
-        return {"raw": str(body)[:1000]}
-    task = body.get("task") if isinstance(body.get("task"), dict) else {}
-    subtask = body.get("subtask") if isinstance(body.get("subtask"), dict) else {}
-    if not subtask:
-        subtasks = task.get("subTasks") if isinstance(task.get("subTasks"), list) else []
-        subtask = subtasks[0] if subtasks and isinstance(subtasks[0], dict) else {}
-    return {
-        "task_id": task.get("id"),
-        "task_status": task.get("status"),
-        "subtask_id": subtask.get("id"),
-        "subtask_status": subtask.get("status"),
-        "progress": subtask.get("progress"),
-        "subtask_branch": subtask.get("branch_name"),
-        "device_name": subtask.get("device_name"),
-        "error": body.get("error") or body.get("detail") or "",
-    }
 
 
 def _resolve_max_attempts(req: _facade().Dict[str, _facade().Any]) -> int:
@@ -1154,6 +1135,7 @@ from modstore_server.dot_ticket_dispatch import prepare_dolt_ticket_payload
 from modstore_server.para_delegate_task_payloads import (
     PreparedTaskGroup,
     prepare_task_group,
+    service_auth_rejection,
     task_payload_options,
     validated_check_units,
 )
@@ -1361,26 +1343,8 @@ def _post_para_api_once(
                             else resp.text[:500]
                         )
                         response = h._summarize_para_response(body)
-                        if (
-                            resp.status_code == 401
-                            and response.get("error") == "service_token_invalid"
-                            and not response.get("task_id")
-                            and not response.get("subtask_id")
-                        ):
-                            if grant:
-                                from modstore_server.cred_vault import revoke_task_grants
-
-                                revoke_task_grants(grant.task_id, reason="para_service_auth_rejected")
-                            return {
-                                "handler": "para_delegate",
-                                "ok": False,
-                                "accepted": False,
-                                "queued": False,
-                                "status": "blocked_para_service_auth",
-                                "status_code": resp.status_code,
-                                "error": "service_token_invalid",
-                                "retryable": False,
-                            }
+                        if rejection := service_auth_rejection(grant, resp.status_code, response):
+                            return rejection
                         rejected = h._outbox_response(
                             {**req, "para_payload": payload, "para_response": response},
                             status="para_api_rejected_outboxed",

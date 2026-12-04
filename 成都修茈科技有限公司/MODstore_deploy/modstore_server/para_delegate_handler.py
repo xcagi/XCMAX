@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
+
 from modstore_server.para_delegate_handler_merged import (
     insert_before_loop_context as insert_before_loop_context,
     _env_bool as _env_bool,
@@ -45,7 +46,6 @@ from modstore_server.para_delegate_handler_merged import (
     _allow_local_workdir as _allow_local_workdir,
     _build_para_prompt as _build_para_prompt,
     _get_para_token as _get_para_token,
-    _summarize_para_response as _summarize_para_response,
     _resolve_max_attempts as _resolve_max_attempts,
     _git_preflight_branch as _git_preflight_branch,
     _task_result_snapshot as _task_result_snapshot,
@@ -92,6 +92,9 @@ from modstore_server.para_delegate_handler_merged import (
     prepare_dolt_ticket_payload as prepare_dolt_ticket_payload,
     prepare_task_group as prepare_task_group,
     PreparedTaskGroup as PreparedTaskGroup,
+)
+from modstore_server.para_delegate_task_payloads import (
+    summarize_para_response as _summarize_para_response,
 )
 
 _PARA_GUEST_AUTH_CACHE: Dict[str, str] = {}
