@@ -387,18 +387,29 @@ def cli_state(monkeypatch, *, owned=False, action="claim"):
 
 def test_claim_reuses_shared_facts_and_writes_one_cas(monkeypatch):
     source, state, store, args = cli_state(monkeypatch)
+    verify = MagicMock(wraps=facts.assert_live_snapshot)
+    monkeypatch.setattr(facts, "assert_live_snapshot", verify)
+    store.write.side_effect = lambda *_args, authorize: (authorize(), "new-revision")[1]
     result = integration.engineering_command(
         args, read=source.read, read_threads=source.read_threads, store=store, clock=lambda: NOW
     )
     assert result["lease"]["source_head"] == HEAD
     assert result["snapshot_id"] == state["snapshot"]["snapshot_id"]
     store.write.assert_called_once()
+    verify.assert_called_once()
     assert state["claims"] == {}
 
 
 @pytest.mark.parametrize("mutation", ["main", "head", "ci", "review"])
 def test_claim_refuses_changed_live_evidence_without_replacing_shared_state(monkeypatch, mutation):
     source, _, store, args = cli_state(monkeypatch)
+    publish = MagicMock()
+
+    def write(*_args, authorize):
+        authorize()
+        publish()
+
+    store.write.side_effect = write
     if mutation == "main":
         source.branch["commit"]["sha"] = "f" * 40
     elif mutation == "head":
@@ -411,7 +422,8 @@ def test_claim_refuses_changed_live_evidence_without_replacing_shared_state(monk
         integration.engineering_command(
             args, read=source.read, read_threads=source.read_threads, store=store, clock=lambda: NOW
         )
-    store.write.assert_not_called()
+    store.write.assert_called_once()
+    publish.assert_not_called()
 
 
 def test_check_does_not_extend_lease_or_write_git_objects(monkeypatch):
