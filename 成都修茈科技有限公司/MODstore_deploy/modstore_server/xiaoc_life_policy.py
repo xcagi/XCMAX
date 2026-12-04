@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -95,9 +95,21 @@ def parse_time(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+PERMANENT_AUTHORIZATION = "permanent"
+UNLIMITED_DAILY_TOKENS = "unlimited"
+
+
+def authorization_active(expiry: str | None, now: datetime) -> bool:
+    return expiry == PERMANENT_AUTHORIZATION or bool(expiry and parse_time(expiry) > now)
+
+
+def authorization_deadline(deadline: datetime, expiry: str) -> datetime:
+    return deadline if expiry == PERMANENT_AUTHORIZATION else min(deadline, parse_time(expiry))
+
+
 class LifePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    daily_token_limit: int = Field(default=0, ge=0, le=1_000_000)
+    daily_token_limit: Annotated[int, Field(ge=0, le=1_000_000)] | Literal["unlimited"] = 0
     daily_cycle_limit: int = Field(default=4, ge=1, le=96)
     exploration_percent: int = Field(default=20, ge=0, le=50)
     wake_interval_seconds: int = Field(default=900, ge=60, le=86400)
@@ -117,7 +129,7 @@ class LifePolicy(BaseModel):
     @field_validator("authorization_expires_at")
     @classmethod
     def valid_expiry(cls, value: str | None) -> str | None:
-        return parse_time(value).isoformat() if value else None
+        return parse_time(value).isoformat() if value and value != PERMANENT_AUTHORIZATION else value or None
 
     @field_validator("portfolio_limits")
     @classmethod

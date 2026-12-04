@@ -17,7 +17,7 @@ from modstore_server.customer_service_tools import json_loads
 from modstore_server.db.xiaoc_life import XiaoCLifeEvent, XiaoCLifeState
 from modstore_server.models import RetortEvolutionRun
 from modstore_server.strategic_portfolio import PortfolioError, digest
-from modstore_server.xiaoc_life_policy import IDENTITY_ID, LifePolicyError, parse_time
+from modstore_server.xiaoc_life_policy import IDENTITY_ID, LifePolicyError, authorization_deadline, parse_time
 
 
 def reflection_template(template_id: str, owner: int) -> dict[str, Any]:
@@ -273,8 +273,8 @@ def propose_budget(claim: dict[str, Any], goal: dict[str, Any]) -> dict[str, Any
         # to retain its lease. Its explicit expiry is part of the later approval.
         remote["life_lease"] = {
             "mode": "persistent_phases",
-            "expires_at": min(
-                parse_time(limits["expires_at"]), parse_time(policy["authorization_expires_at"])
+            "expires_at": authorization_deadline(
+                parse_time(limits["expires_at"]), policy["authorization_expires_at"]
             ).isoformat(),
         }
         intent = {

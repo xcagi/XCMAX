@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from modstore_server.db.xiaoc_life import XiaoCLifeState
 from modstore_server.strategic_portfolio import PortfolioError, _date, _json, digest
-from modstore_server.xiaoc_life_policy import IDENTITY_ID, LifePolicyError
+from modstore_server.xiaoc_life_policy import IDENTITY_ID, LifePolicyError, authorization_deadline
 
 MODE = "persistent_phases"
 SCHEMA = "strategic-life-phases/v1"
@@ -75,10 +75,9 @@ def register(
     if company is None:
         raise PortfolioError("persistent phases require the original approved company budget")
     expiry = _date(str(option["expires_at"]))
-    limit = min(
-        _date(data["policy"]["authorization_expires_at"]),
-        _date(proposal["limits"]["expires_at"]),
-        _date(company[1]["limits"]["expires_at"]),
+    limit = authorization_deadline(
+        min(_date(proposal["limits"]["expires_at"]), _date(company[1]["limits"]["expires_at"])),
+        data["policy"]["authorization_expires_at"],
     )
     if not life.utcnow() < expiry <= limit:
         raise PortfolioError("persistent phase expiry exceeds the original approved authorities")
@@ -134,7 +133,7 @@ def waiting_deadline(data: dict[str, Any]) -> datetime:
     """An outstanding approved remote task remains reserved, without a new cycle."""
     record = _registered(data)
     return (
-        min(_date(record["expires_at"]), _date(data["policy"]["authorization_expires_at"]))
+        authorization_deadline(_date(record["expires_at"]), data["policy"]["authorization_expires_at"])
         if record
         else _date(data["active_cycle"]["deadline"])
     )
