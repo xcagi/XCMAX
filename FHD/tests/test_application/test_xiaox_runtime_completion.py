@@ -518,7 +518,8 @@ def test_controlled_cancellation_preserves_new_unknown_receipts_on_already_cance
         store.auth_error = "cancelled"
 
     result = asyncio.run(invoke(store, Transport(store), on_event=cancelled_by_control))
-    assert result["ok"] is False and result["execution_state"] == "cancelled"
+    assert result["ok"] is False and result["exit_status"] == "cancelled"
+    assert result["execution_state"] == "unknown" and result["reconciliation_required"] is True
     assert store.run.status == "cancelled" and store.run.metadata["non_retryable"] is True
     assert store.run.final_output["xiaox_result"]["reconciliation_required"] is True
 

@@ -397,8 +397,27 @@ def _task_workspace_parent_context(
     ):
         return context
     step = steps[0]
+    from app.application.workflow.planning_graph_policy import effective_execution_policy
+
     if (
-        request != {key: getattr(step, key) for key in ("tool_id", "action", "risk", "idempotent")}
+        request.keys() != {"tool_id", "action", "risk", "idempotent"}
+        or request["risk"] not in ("low", "medium", "high")
+        or type(request["idempotent"]) is not bool
+    ):
+        return context
+    required_approvals = (plan.get("metadata") or {}).get("approval_required_node_ids") or []
+    policy = effective_execution_policy(
+        step.tool_id,
+        step.action,
+        step.params,
+        risk=request["risk"],
+        idempotent=request["idempotent"],
+        approval_required=step.node_id in required_approvals,
+    )
+    if (
+        (request["tool_id"], request["action"]) != (step.tool_id, step.action)
+        or policy != (step.risk, step.idempotent)
+        or policy != (nodes[0].get("risk"), nodes[0].get("idempotent"))
         or step.tool_id == "conversation_history"
         or any(
             nodes[0].get(key) != getattr(step, key)

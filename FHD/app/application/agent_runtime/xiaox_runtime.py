@@ -1012,14 +1012,17 @@ async def run_xiaox_agent(
                 _project_child_calls(run, rows)
                 if result.get("reconciliation_required"):
                     controlled = runtime_status in {"cancelled", "paused"}
+                    execution_state = (
+                        "partial" if result.get("execution_state") == "partial" else "unknown"
+                    )
                     run.status = status if controlled else "blocked"
                     result.update(
                         ok=False,
                         business_completed=False,
                         reply_completed=False,
                         runtime_completed=False,
-                        execution_state="unknown",
-                        exit_status=status if controlled else "unknown",
+                        execution_state=execution_state,
+                        exit_status=status if controlled else execution_state,
                     )
                 elif (
                     run.status not in AGENT_TERMINAL_STATES
@@ -1058,7 +1061,6 @@ async def run_xiaox_agent(
 
                 if sources := released_chat_file_sources(run, result):
                     result["file_sources"] = sources
-                run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 from app.application.agent_runtime.task_complexity import finish_reply_recognition
 
                 finish_reply_recognition(run, metadata)
@@ -1067,10 +1069,8 @@ async def run_xiaox_agent(
                     run_state_dimensions,
                 )
 
-                # Phase projection must read this same verified result, not the
-                # previous turn's envelope. The original SQL publication guard
-                # still controls the final commit and released output.
-                run.final_output["xiaox_result"] = copy.deepcopy(result)
+                # Derive state from the receipt of this turn.
+                run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 result["state_dimensions"] = run_state_dimensions(run)
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True

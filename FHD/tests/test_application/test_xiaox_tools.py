@@ -73,21 +73,25 @@ def _bind_goal(run, *, kind="write", requirements=None):
     )
 
 
-@pytest.fixture
-def bridge_setup(trusted_actor, monkeypatch, tmp_path, request):
+def _make_bridge(
+    trusted_actor,
+    monkeypatch,
+    tmp_path,
+    *,
+    kind,
+    customer_names,
+    message="执行企业任务",
+    requirements=None,
+):
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["customer.edit", "customer.view", "business_db.read"])
-    bind_official_customers(
-        actor,
-        monkeypatch,
-        ("lookup", "refine", "finish", "later", "overlap", "direct", "new-parent-evidence"),
-    )
+    bind_official_customers(actor, monkeypatch, customer_names)
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    run = AgentRun(user_id=str(actor.user_id), message="执行企业任务", status="running")
+    run = AgentRun(user_id=str(actor.user_id), message=message, status="running")
     run.metadata["runtime_context"] = actor.context
-    _bind_goal(run, kind=getattr(request, "param", "read"))
+    _bind_goal(run, kind=kind, requirements=requirements)
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id)
@@ -98,6 +102,25 @@ def bridge_setup(trusted_actor, monkeypatch, tmp_path, request):
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     return SimpleNamespace(
         actor=actor, store=store, run=run, grant=grant, bridge=XiaoxToolBridge(store, orchestrator)
+    )
+
+
+@pytest.fixture
+def bridge_setup(trusted_actor, monkeypatch, tmp_path, request):
+    return _make_bridge(
+        trusted_actor,
+        monkeypatch,
+        tmp_path,
+        kind=getattr(request, "param", "read"),
+        customer_names=(
+            "lookup",
+            "refine",
+            "finish",
+            "later",
+            "overlap",
+            "direct",
+            "new-parent-evidence",
+        ),
     )
 
 

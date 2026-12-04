@@ -337,8 +337,11 @@ def test_verified_child_download_survives_chat_history_and_legacy_replay(monkeyp
         "artifacts": [artifact],
         "verification": {
             "accepted": True,
+            "status": "verified",
             "steps": [
                 {
+                    "accepted": True,
+                    "status": "verified",
                     "checks": [
                         {
                             "source": "run_artifact",
@@ -349,7 +352,7 @@ def test_verified_child_download_survives_chat_history_and_legacy_replay(monkeyp
                                 "sha256": "c" * 64,
                             },
                         }
-                    ]
+                    ],
                 }
             ],
         },

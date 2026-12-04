@@ -27,6 +27,7 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.capability_catalog import authorized_tool_specs
+from app.domain.task_lifecycle.replanning import pin_planning_instructions
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.infrastructure.auth.agent_mod_scope import _bound_actor, bind_agent_actor_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
@@ -116,11 +117,26 @@ def development_runtime(trusted_actor, monkeypatch, tmp_path, request, isolated_
         "execution_autonomy_level": 5,
         "chat_approval_mode": "auto",
     }
-    _bind_goal(parent)
+    _bind_goal(
+        parent,
+        requirements=[
+            {"source": "修复原工程的总计函数", "kind": "write"},
+            {"source": "通过原有两项测试", "kind": "constraint"},
+        ],
+    )
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")
     grant = store.create(parent.run_id, runtime_config=goal_runtime.runtime_config)
+    store.update(
+        parent.run_id,
+        lambda run, _: pin_planning_instructions(
+            run,
+            "Review this original task using its current host receipts.",
+            source_sha=None,
+            strategy_sha256=None,
+        ),
+    )
 
     def orchestrator(repo):
         return AgentOrchestrator(
@@ -432,7 +448,7 @@ def test_native_development_revision_uses_real_git_files_pytest_and_new_approval
             assert final.prompts
             assert final.parent.metadata["runtime_goal_verification"]["accepted"] is False
             assert any(
-                item["goal_id"] == "original-tests" and item["status"] == "unmet"
+                item["source"] == "通过原有两项测试" and item["status"] == "unmet"
                 for item in final.parent.metadata["runtime_goal_verification"]["review"]["goals"]
             )
     assert len(state.repository.get(completed.run_id).tool_calls) == 5
@@ -469,17 +485,17 @@ def test_development_cannot_skip_unsettled_latest_write(development_runtime, mon
     assert not list(state.root.glob(".xcagi/development/*.xml"))
 
 
+@pytest.mark.parametrize("tool", ["write_file", "run_pytest"])
 @pytest.mark.parametrize("development_runtime", ["enterprise", "non_admin"], indirect=True)
-def test_development_does_not_expand_enterprise_or_customer_authority(development_runtime):
+def test_development_does_not_expand_enterprise_or_customer_authority(development_runtime, tool):
     state = development_runtime
-    for tool in ("write_file", "run_pytest"):
-        receipt = state.invoke("denied-" + tool, state.operation(tool))
-        assert receipt["pending_approval"] is True
-        refused = state.approve(receipt)
-        assert refused.status != "completed"
-        assert all(execution_result_proven_not_executed(step.output) for step in refused.steps)
-        assert state.evidence("denied-" + tool)["verified"] is False
-        _assert_uneffected(state)
+    receipt = state.invoke("denied-" + tool, state.operation(tool))
+    assert receipt["pending_approval"] is True
+    refused = state.approve(receipt)
+    assert refused.status != "completed"
+    assert all(execution_result_proven_not_executed(step.output) for step in refused.steps)
+    assert state.evidence("denied-" + tool)["verified"] is False
+    _assert_uneffected(state)
 
 
 def test_development_original_approval_rejects_a_changed_host_workspace(

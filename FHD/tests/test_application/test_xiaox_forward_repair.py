@@ -14,12 +14,15 @@ from tests.fixtures.xiaox_goal_review import goal as reviewed_goal
 from tests.fixtures.xiaox_goal_review import response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.test_application.test_agent_user_decision_pause import _approve_and_execute
-from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
+from tests.test_application.test_xiaox_tools import _make_bridge
 from tests.test_application.test_xiaox_tools import trusted_actor as trusted_actor
+
+_WRITE_GOAL = "登记客户"
+_READBACK_GOAL = "从业务库读取登记结果"
 
 
 @pytest.fixture
-def repair_state(bridge_setup, local_tools, monkeypatch, tmp_path):
+def repair_state(trusted_actor, local_tools, monkeypatch, tmp_path):
     from sqlalchemy import select
 
     from app.application.agent_orchestrator.approval_consumption_repository import (
@@ -30,9 +33,17 @@ def repair_state(bridge_setup, local_tools, monkeypatch, tmp_path):
     from app.infrastructure.tenant_scope import tenant_scope
     from app.utils.resilience import rate_limiter
 
-    state = bridge_setup
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", state.actor.factory
+    state = _make_bridge(
+        trusted_actor,
+        monkeypatch,
+        tmp_path,
+        kind="read",
+        customer_names=(),
+        message=f"{_WRITE_GOAL}，并{_READBACK_GOAL}。",
+        requirements=[
+            {"source_id": "request", "source": source, "kind": kind, "acceptance": source}
+            for source, kind in ((_WRITE_GOAL, "write"), (_READBACK_GOAL, "read"))
+        ],
     )
     monkeypatch.setattr(
         "app.application.agent_orchestrator.approval_grant._consumption_repository",
@@ -96,14 +107,14 @@ def repair_state(bridge_setup, local_tools, monkeypatch, tmp_path):
     state.nodes = [
         {
             "node_id": "write",
-            "goal": "登记客户",
+            "goal": _WRITE_GOAL,
             "kind": "atomic",
             "covers": ["original"],
             "capability": capabilities["create"],
         },
         {
             "node_id": "readback",
-            "goal": "从业务库读取登记结果",
+            "goal": _READBACK_GOAL,
             "kind": "atomic",
             "covers": ["original"],
             "capability": capabilities["query"],
@@ -277,10 +288,10 @@ def test_proved_no_effect_repair_preserves_original_attempt_and_runs_remaining_d
     parent = state.store.get(state.run.run_id)
     external.run, external.rows, external.output = parent.run, rows, output
     write_goal = reviewed_goal(
-        goal["request"]["text"], goal_id="write", kind="write", evidence_ids=[repaired["run_id"]]
+        _WRITE_GOAL, goal_id="write", kind="write", evidence_ids=[repaired["run_id"]]
     )
     read_goal = reviewed_goal(
-        goal["request"]["text"], goal_id="readback", kind="read", evidence_ids=[readback["run_id"]]
+        _READBACK_GOAL, goal_id="readback", kind="read", evidence_ids=[readback["run_id"]]
     )
     external.replies = [
         response(review(write_goal, {**read_goal, "status": "unmet", "evidence_ids": []})),

@@ -184,12 +184,12 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "87c18685fda9cf3b60fd75b8c2e9d951ad82cda8",
+      "head_blob": "52e43607c12d5ba7ecb99ee52f0331fc58c33532",
       "before_lines": 1577,
       "after_lines": 2064,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
-      "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。 取消和暂停保留原用户控制终态，同时继续将尚未确认的副作用标记为未知并对账。恢复及控制回归 36 项通过。",
+      "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。 取消和暂停保留原用户控制终态，同时继续将尚未确认的副作用标记为未知并对账。恢复及控制回归 36 项通过。 原目标未完成但已确认发生部分业务效果时保留 partial，同时保留原对账标记和取消回执；验证原目标未满足与取消后的未知回执。 状态投影只复制一次当前回执，随后保存含退出信息的最终快照。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
@@ -1226,14 +1226,14 @@
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/verification_development.py": {
-      "base_file": null,
-      "base_blob": null,
-      "head_blob": "63467c7876e046cb6b74abe00f81aeaaf2a55bf3",
-      "before_lines": 0,
-      "after_lines": 894,
+      "base_file": "FHD/app/application/agent_orchestrator/verification_development.py",
+      "base_blob": "63467c7876e046cb6b74abe00f81aeaaf2a55bf3",
+      "head_blob": "510ed3c678734b8f180290e9f79da93f1c1c5a45",
+      "before_lines": 894,
+      "after_lines": 935,
       "reason": "为原开发员工绑定SQL调用与审批、实际Git和文件版本、原生pytest配置和JUnit，并在原父目标核验时重新读回当前交付。",
       "boundary": "仅承担原开发能力的证据冻结和独立读回；文件写入、测试进程、审批、派工、父任务状态仍由原组件拥有，无新运行时或核验引擎。",
-      "validation": "真实Git、文件字节、原审批和pytest/JUnit合同保留；829开发18实例12通过，6项在原替代图检查前失败，当前修正夹具终点及类型收窄，原18实例全部保留。AST/Ruff通过，原生开发资格待新head正式CI。",
+      "validation": "真实Git、文件字节、原审批和pytest/JUnit合同保留；829开发18实例12通过，6项在原替代图检查前失败，当前修正夹具终点及类型收窄，原18实例全部保留。AST/Ruff通过，原生开发资格待新head正式CI。 原 SQL 审批和已登记步骤保持一致。后续批准的写入负责当前字节，早期读写继续复核原产物。源码与 JUnit 漂移由原业务回执识别。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },

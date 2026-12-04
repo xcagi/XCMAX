@@ -376,11 +376,11 @@ def _actions_fhd(
 ) -> dict[str, Any]:
     actions_cfg = _normalize_actions_cfg(config)
     handlers = _handler_list(actions_cfg)
-    # Deterministic pack adapters may invoke their specialized primitive. Agent
-    # requests always use the canonical tool catalog, gate and execution ledger.
+    # A development operation already has an active tool call. Rebind it below
+    # before running its specialized primitive, even when its pack also has an agent.
     raw_input = reasoning.get("input") if isinstance(reasoning, dict) else None
     if (
-        "agent" not in handlers
+        ("agent" not in handlers or "_development_contract" in (runtime_context or {}))
         and isinstance(raw_input, dict)
         and str(raw_input.get("handler") or "").strip() == "specialized"
     ):
