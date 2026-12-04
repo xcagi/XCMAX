@@ -355,11 +355,12 @@ async def execute_browser_plan(
                 if page is not None and not page.is_closed() and plan.get("screenshot"):
                     with suppress(PlaywrightError, TimeoutError, ValueError, OSError):
                         path = artifact_dir / f"screenshot-{uuid4().hex}.png"
+                        remaining = _timeout(deadline_monotonic)
                         await page.screenshot(
                             path=path,
                             full_page=False,
                             mask=[page.locator(SCREENSHOT_MASK_SELECTOR)],
-                            timeout=min(_timeout(deadline_monotonic), 2000),
+                            timeout=remaining if result["success"] else min(remaining, 2000),
                         )
                         result["artifacts"].append(_artifact(path, result["artifacts"]))
                 for owned in (context, browser):

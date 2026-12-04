@@ -317,7 +317,9 @@ def test_context_isolation_between_runs(website, browser_executable, tmp_path):
 
 
 @pytest.mark.parametrize("adapter", ["agent", "computer"])
-def test_screenshot_masks_embedded_frame_rectangle(website, browser_executable, tmp_path, adapter):
+def test_screenshot_masks_embedded_frame_rectangle(
+    website, browser_executable, tmp_path, adapter, monkeypatch
+):
     from PIL import Image
 
     origin, _ = website
@@ -345,9 +347,31 @@ def test_screenshot_masks_embedded_frame_rectangle(website, browser_executable, 
         content = base64.b64decode(result["observation"]["data_url"].split(",", 1)[1])
         source = io.BytesIO(content)
     else:
+        from playwright.async_api import Page
+
+        original_screenshot = Page.screenshot
+
+        async def wait_for_delayed_font(page, **options):
+            async def respond_to_font(route):
+                await asyncio.sleep(2.6)
+                await route.fulfill(status=404)
+
+            await page.route("**/test-screenshot-font.woff2", respond_to_font)
+            await page.evaluate("""() => {
+                const font = new FontFace('screenshot-test', 'url(/test-screenshot-font.woff2)');
+                document.fonts.add(font);
+                font.load().catch(() => {});
+                document.body.style.fontFamily = 'screenshot-test, sans-serif';
+            }""")
+            return await original_screenshot(page, **options)
+
+        monkeypatch.setattr(Page, "screenshot", wait_for_delayed_font)
         result = run(plan, tmp_path, origin, browser_executable)
         assert result["success"] and result["verified"], result
-        screenshot = next(item for item in result["artifacts"] if item["mime_type"] == "image/png")
+        screenshot = next(
+            (item for item in result["artifacts"] if item["mime_type"] == "image/png"), None
+        )
+        assert screenshot is not None, result
         source = screenshot["path"]
     with Image.open(source) as image:
         pixels = image.convert("RGB")
