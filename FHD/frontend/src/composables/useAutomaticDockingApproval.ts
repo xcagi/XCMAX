@@ -16,7 +16,7 @@ export async function approveDockingIfAutomatic(batch: DockingApprovalBatch, isC
   const identity = getRuntimeTenantStorageScopeInput()
   const userId = Number(identity?.localUserId), tenantId = Number(identity?.tenantId)
   const session = captureAuthSession()
-  const active = () => isCurrent() && session() && state.enabled && (state.mode === 'auto' || state.mode === 'full')
+  const active = () => isCurrent() && session() && state.enabled && state.mode === 'auto'
     && Number(getRuntimeTenantStorageScopeInput()?.localUserId) === userId && Number(getRuntimeTenantStorageScopeInput()?.tenantId) === tenantId
   if (!active() || !Number.isSafeInteger(userId) || userId <= 0 || !Number.isSafeInteger(tenantId) || tenantId <= 0
     || batch.success === false || batch.status !== 'awaiting_approval') return { attempted: false, accepted: false }

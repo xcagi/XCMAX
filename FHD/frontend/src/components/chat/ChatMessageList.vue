@@ -69,7 +69,7 @@
               :show-diagnostic-metadata="showDiagnosticMetadata"
             />
             <div v-if="waitingRunId(msg)" class="run-approve-row">
-              <button type="button" class="run-approve-btn" data-testid="chat-run-approve" @click="$emit('approve-run', waitingRunId(msg))">
+              <button type="button" class="run-approve-btn" data-testid="chat-run-approve" @click="approveMessage(msg)">
                 确认执行
               </button>
             </div>
@@ -354,7 +354,7 @@ const emit = defineEmits<{
   'approval-confirm': [cardId: string]
   'approval-cancel': [cardId: string]
   'retry-save': [id: string]
-  'approve-run': [runId: string]
+  'approve-run': [runId: string, expectedStepId?: string]
   'recall-edit': [idx: number]
   'reconcile-turn': [idx: number]
   'open-original-task': [taskId: string]
@@ -538,7 +538,7 @@ function approveMessage(message: ChatMessage) {
     emit('approval-confirm', approvalCardId(message.approvalCard))
   } else {
     const runId = waitingRunId(message)
-    if (runId) emit('approve-run', runId)
+    if (runId) emit('approve-run', runId, message.agentRunTrace?.pending_approval?.stepId)
   }
 }
 

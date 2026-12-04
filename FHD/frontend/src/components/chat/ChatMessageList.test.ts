@@ -549,7 +549,10 @@ describe('ChatMessageList', () => {
   })
 
   it('keeps an in-chat confirm entry for a run waiting on a later step (#2289)', async () => {
-    const trace = { run_id: 'run_wait_2', intent: 'stock_out', status: 'waiting' as const, terminal: false, phases: [] }
+    const trace = {
+      run_id: 'run_wait_2', intent: 'stock_out', status: 'waiting' as const, terminal: false, phases: [],
+      pending_approval: { stepId: 'step-2', eventId: 'waiting-step-2' },
+    }
     const wrapper = mount(ChatMessageList, {
       props: {
         messages: [{ role: 'ai' as const, content: '等待确认', time: '12:00', streamStatus: 'ready', agentRunTrace: trace,
@@ -559,9 +562,9 @@ describe('ChatMessageList', () => {
     })
     await wrapper.get('[data-testid="chat-run-approve"]').trigger('click')
     expect(wrapper.text()).not.toContain('待核对')
-    expect(wrapper.emitted('approve-run')).toEqual([['run_wait_2']])
+    expect(wrapper.emitted('approve-run')).toEqual([['run_wait_2', 'step-2']])
     wrapper.getComponent(AgentRunTrace).vm.$emit('auto-approve-tool', 'business_db')
-    expect(wrapper.emitted('approve-run')).toEqual([['run_wait_2'], ['run_wait_2']])
+    expect(wrapper.emitted('approve-run')).toEqual([['run_wait_2', 'step-2'], ['run_wait_2', 'step-2']])
     await wrapper.setProps({ messages: [{ role: 'ai' as const, content: '完成', time: '12:01', agentRunTrace: { ...trace, status: 'success' as const, terminal: true } }] })
     expect(wrapper.find('[data-testid="chat-run-approve"]').exists()).toBe(false)
   })

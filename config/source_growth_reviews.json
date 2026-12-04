@@ -748,12 +748,12 @@
     "FHD/frontend/src/composables/useChatOrchestration.ts": {
       "base_file": "FHD/frontend/src/composables/useChatOrchestration.ts",
       "base_blob": "48f7f758035bf4608da53b345512518b934d9431",
-      "head_blob": "5b5cd34406725ea6354f7320ab1ad4447e461890",
+      "head_blob": "b4b291f63045591e1b2743dc907bd4eede935a27",
       "before_lines": 1155,
-      "after_lines": 1220,
-      "reason": "在原对话观察器读取同会话同版本的持久终态，将恢复和后台运行证据投影到原消息。",
+      "after_lines": 1186,
+      "reason": "在原对话观察器读取同会话同版本的持久终态，将恢复和后台运行证据投影到原消息。 旧全权限自动不再代用户获取待确认步骤的继续凭证，聊天按钮按当前呈现步骤取得原服务端绑定凭证。",
       "boundary": "保持原会话、turn/run、撤权及卸载边界，终态读回由原观察器处理。",
-      "validation": "前序 Vitest 与真实 HTTP/SSE 回归已有记录。正式同提交前端分片及构建仍需核对。",
+      "validation": "前序 Vitest 与真实 HTTP/SSE 回归已有记录。正式同提交前端分片及构建仍需核对。 已核对历史偏好迁移、逐项运行确认、审批卡留待确认、步骤变化与对话同步的原前端入口回归。",
       "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },

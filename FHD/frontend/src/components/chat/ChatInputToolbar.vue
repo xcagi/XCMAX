@@ -64,15 +64,6 @@
         >
           {{ $t('chat.approvalAuto') }}
         </button>
-        <button
-          type="button"
-          class="approval-mode__choice approval-mode__choice--full"
-          :class="{ 'is-active': approvalMode.state.mode === 'full' }"
-          :aria-pressed="approvalMode.state.mode === 'full'"
-          @click="selectFullAuto"
-        >
-          {{ $t('chat.approvalFull') }}
-        </button>
       </div>
     </div>
     <input
@@ -88,13 +79,10 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ElIcon, ElMessageBox } from 'element-plus'
+import { ElIcon } from 'element-plus'
 import { CircleCheck, Document, Loading, Paperclip } from '@element-plus/icons-vue'
-import { useI18n } from 'vue-i18n'
 import { useApprovalMode } from '@/composables/useApprovalMode'
 import { CHAT_WORD_ATTACHMENT_SUFFIX, intakeAcceptAttribute } from '@/utils/documentIntake'
-
-const { t } = useI18n()
 
 const approvalMode = useApprovalMode()
 
@@ -115,22 +103,6 @@ const fileInputRef = ref<HTMLInputElement | null>(null)
 
 function toggleApproval() {
   approvalMode.setEnabled(!approvalMode.state.enabled)
-}
-
-/** 全权限自动：选择前弹窗二次确认，确认后高危写入也自动审批。 */
-async function selectFullAuto() {
-  if (approvalMode.state.enabled && approvalMode.state.mode === 'full') return
-  try {
-    await ElMessageBox.confirm(t('chat.approvalFullConfirm'), t('chat.approvalMode'), {
-      confirmButtonText: t('chat.approvalFull'),
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-  } catch {
-    return
-  }
-  approvalMode.setMode('full')
-  approvalMode.setEnabled(true)
 }
 
 function triggerUpload() {
@@ -182,11 +154,6 @@ function onFileChange(event: Event) {
 .approval-mode__choice.is-active {
   color: var(--xc-color-primary, #0d47a1);
   background: rgba(13, 71, 161, 0.08);
-}
-
-.approval-mode__choice--full.is-active {
-  color: #b54708;
-  background: rgba(181, 71, 8, 0.12);
 }
 
 @media (max-width: 768px) {

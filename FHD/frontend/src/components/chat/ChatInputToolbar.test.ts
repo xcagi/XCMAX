@@ -58,7 +58,9 @@ describe('ChatInputToolbar', () => {
   it('shows manual/auto choices when approval toggled on', async () => {
     const wrapper = mountToolbar()
     await wrapper.find('#approvalModeBtn').trigger('click')
-    expect(wrapper.find('.approval-mode__choices').exists()).toBe(true)
+    expect(wrapper.findAll('.approval-mode__choice').map(choice => choice.text())).toEqual([
+      'chat.approvalManual', 'chat.approvalAuto',
+    ])
     expect(wrapper.find('#approvalModeBtn').attributes('aria-pressed')).toBe('true')
   })
 
@@ -169,29 +171,4 @@ describe('ChatInputToolbar', () => {
     const wrapper = mountToolbar()
     expect(wrapper.find('#approvalModeBtn').attributes('title')).toBe('chat.approvalModeTitle')
   })
-
-  it('toggles approval enabled and switches between manual, auto, and full modes', async () => {
-    const { ElMessageBox } = await import('element-plus')
-    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValue('confirm' as any)
-    const wrapper = mountToolbar()
-
-    await wrapper.find('#approvalModeBtn').trigger('click')
-    const choices = wrapper.findAll('.approval-mode__choice')
-    await choices[1].trigger('click')
-    await choices[0].trigger('click')
-
-    // Cancelled full-auto confirmation keeps previous mode
-    await wrapper.find('.approval-mode__choice--full').trigger('click')
-    expect(wrapper.find('.approval-mode__choice--full').classes()).not.toContain('is-active')
-
-    // Confirmed full-auto switches mode to full and enables approval
-    await wrapper.find('.approval-mode__choice--full').trigger('click')
-    await Promise.resolve()
-    expect(wrapper.find('.approval-mode__choice--full').classes()).toContain('is-active')
-
-    // Clicking again while already enabled in full mode is a no-op
-    await wrapper.find('.approval-mode__choice--full').trigger('click')
-    expect(confirmSpy).toHaveBeenCalledTimes(2)
-  })
 })
-

@@ -230,12 +230,24 @@ describe('task approval feedback', () => {
     expect(syncSessionMessages).not.toHaveBeenCalled()
   })
 
+  it('refreshes without approving when a different step is now waiting', async () => {
+    apiMock.getRun.mockResolvedValue({ approval: { grant: 'other', step_id: 'step-3' } })
+    apiMock.continueRun.mockClear()
+    const syncSessionMessages = vi.fn()
+    const actions = useTaskApprovalFeedback({ currentSessionId: ref('original'), approveTask: vi.fn(), syncSessionMessages })
+
+    await actions.approveRunFromChat('run', 'step-2')
+
+    expect(apiMock.continueRun).not.toHaveBeenCalled()
+    expect(syncSessionMessages).toHaveBeenCalledOnce()
+  })
+
   it('refreshes the owned conversation after a successful run approval', async () => {
-    apiMock.getRun.mockResolvedValue({ approval: { grant: 'fresh' } })
+    apiMock.getRun.mockResolvedValue({ approval: { grant: 'fresh', step_id: 'step-2' } })
     apiMock.continueRun.mockResolvedValue({ success: true })
     const syncSessionMessages = vi.fn()
     const actions = useTaskApprovalFeedback({ currentSessionId: ref('original'), approveTask: vi.fn(), syncSessionMessages })
-    await actions.approveRunFromChat('run')
+    await actions.approveRunFromChat('run', 'step-2')
     expect(apiMock.continueRun).toHaveBeenCalledWith('run', {
       approval_grant: 'fresh', runtime_context: { source: 'chat_run_trace_approval' },
     })

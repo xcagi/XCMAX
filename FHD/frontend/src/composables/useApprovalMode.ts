@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
 
-/** 审批方式：手动（每项确认）/ 自动（自动通过并留记录）/ 全权限自动（高危写入也自动通过）。 */
-export type ApprovalMode = 'manual' | 'auto' | 'full'
+/** 自动审批仍受服务端的逐项执行策略约束。 */
+export type ApprovalMode = 'manual' | 'auto'
 
 export interface ApprovalModeState {
   enabled: boolean
@@ -14,11 +14,11 @@ function readState(): ApprovalModeState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<ApprovalModeState> | null
+      const parsed = JSON.parse(raw) as { enabled?: unknown; mode?: unknown } | null
       if (parsed && typeof parsed === 'object') {
         return {
           enabled: parsed.enabled === true,
-          mode: parsed.mode === 'auto' ? 'auto' : parsed.mode === 'full' ? 'full' : 'manual',
+          mode: parsed.mode === 'auto' || parsed.mode === 'full' ? 'auto' : 'manual',
         }
       }
     }

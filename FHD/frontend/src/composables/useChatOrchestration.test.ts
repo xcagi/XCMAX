@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { nextTick, ref } from 'vue'
+import { ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { setActivePinia, createPinia } from 'pinia'
 
@@ -162,7 +162,7 @@ vi.mock('@/constants/coreWorkflowMod', () => ({
 import { useChatOrchestration } from './useChatOrchestration'
 import { ApiError } from '@/api/core'
 import { useProductsStore } from '@/stores/products'
-import agentRunsApi, { type AgentRunResponse } from '@/api/agentRuns'
+import agentRunsApi from '@/api/agentRuns'
 import { useApprovalMode } from './useApprovalMode'
 import { buildAgentRunTraceFromEvents } from '@/utils/agentRunTraceModel'
 
@@ -282,66 +282,36 @@ describe('useChatOrchestration', () => {
   })
 })
 
-
-describe('full automatic chat approval', () => {
-  const runId = 'original-run'
+describe('manual continuation of waiting runs', () => {
   const mode = useApprovalMode()
-  const snapshot = (stepId: string): AgentRunResponse => ({
-    success: true,
-    approval: {
-      run_id: runId, step_id: stepId, grant: `grant-${stepId}`,
-      tool_id: 'shipment_orders', action: 'generate', expires_at: 9999999999,
-    },
-  })
-  const waiting = (stepId: string) => ({
-    role: 'ai' as const, content: '', time: '',
-    agentRunTrace: buildAgentRunTraceFromEvents([{
-      run_id: runId, event_id: `wait-${stepId}`, event_type: 'step.waiting_user', data: { step_id: stepId },
-    }], runId),
-  })
 
-  beforeEach(() => {
-    setActivePinia(createPinia())
-    mode.setEnabled(true)
-    mode.setMode('full')
-  })
   afterEach(() => {
     mode.setEnabled(false)
     mode.setMode('manual')
     vi.restoreAllMocks()
   })
 
-  it('approves the next step on the same run and ignores duplicate observations', async () => {
-    vi.spyOn(agentRunsApi, 'getRun')
-      .mockResolvedValueOnce(snapshot('first'))
-      .mockResolvedValueOnce(snapshot('second'))
-    const continued = vi.spyOn(agentRunsApi, 'continueRun').mockResolvedValue({ success: true })
+  it('leaves an operation waiting for per-step confirmation when auto is enabled', async () => {
+    setActivePinia(createPinia())
+    mode.setEnabled(true)
+    mode.setMode('auto')
+    const getGrant = vi.spyOn(agentRunsApi, 'getRun')
+    const continueRun = vi.spyOn(agentRunsApi, 'continueRun')
     const api = useChatOrchestration({ sessionId: ref('approval-conversation') })
-    api.messages.value = [waiting('first')]
-    await flushPromises()
-    api.messages.value = [waiting('first')]
-    await flushPromises()
-    api.messages.value = [waiting('second')]
-    await flushPromises()
-    expect(continued.mock.calls.map(([id, payload]) => [id, payload.approval_grant])).toEqual([
-      [runId, 'grant-first'], [runId, 'grant-second'],
-    ])
-  })
+    const runId = 'waiting-run'
+    const trace = buildAgentRunTraceFromEvents([{
+      run_id: runId, event_id: 'pending-step', event_type: 'step.waiting_user',
+      data: { step_id: 'step-1', tool_id: 'shipment_orders', action: 'generate', risk: 'high' },
+    }], runId)
 
-  it.each(['manual mode', 'new conversation', 'changed server step'])(
-    'discards the pending automatic grant after %s', async change => {
-      let release!: (response: AgentRunResponse) => void
-      vi.spyOn(agentRunsApi, 'getRun').mockReturnValueOnce(new Promise(resolve => { release = resolve }))
-      const continued = vi.spyOn(agentRunsApi, 'continueRun').mockResolvedValue({ success: true })
-      const sessionId = ref('approval-conversation')
-      const api = useChatOrchestration({ sessionId })
-      api.messages.value = [waiting('first')]
-      await nextTick()
-      if (change === 'manual mode') mode.setMode('manual')
-      if (change === 'new conversation') sessionId.value = 'another-conversation'
-      release(snapshot(change === 'changed server step' ? 'second' : 'first'))
-      await flushPromises()
-      expect(continued).not.toHaveBeenCalled()
-    },
-  )
+    api.messages.value = [{ role: 'ai', content: '等待确认', time: '', agentRunTrace: trace }]
+    await flushPromises()
+    expect(api.messages.value[0].agentRunTrace?.pending_approval?.stepId).toBe('step-1')
+
+    api.messages.value[0].approvalCard = { run_id: runId, status: 'pending' }
+    await flushPromises()
+    expect(api.messages.value[0].approvalCard?.status).toBe('pending')
+    expect(getGrant).not.toHaveBeenCalled()
+    expect(continueRun).not.toHaveBeenCalled()
+  })
 })

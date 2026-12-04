@@ -726,55 +726,19 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   const taskTableItems = computed(() => (currentTask.value ? getTaskTableItems(currentTask.value) : []))
   const taskOrderNumber = computed(() => getTaskOrderNumber(currentTask.value))
 
-  // 审批模式：自动/全权限自动档时，出现待审批卡片即自动确认（审批工作台仍由后端留记录）。
+  // 自动审批沿用已登记的工作流入口。待确认的运行步骤保留手动确认。
   const { state: approvalModeState } = useApprovalMode()
-  const autoApprovalActive = computed(
-    () =>
-      approvalModeState.enabled &&
-      (approvalModeState.mode === 'auto' || approvalModeState.mode === 'full'),
-  )
+  const autoApprovalActive = computed(() => approvalModeState.enabled && approvalModeState.mode === 'auto')
   watch(
     [messages, isLoading],
     ([list, loading]) => {
       if (loading || isRecalling.value || !autoApprovalActive.value) return
       const card = list.find(msg => msg.role === 'ai' && !msg.runtimeContinuation?.runId && msg.approvalCard?.status === 'pending'
+        && !msg.approvalCard.run_id && !msg.approvalCard.agent_run_id
+        && !msg.approvalCard.approval_required && msg.approvalCard.confirm_mode !== 'approval'
         && !msg.approvalCard.submitting && !msg.approvalCard.error
         && !msg.approvalCard.approval_path && !msg.approvalCard.approval_request_ids?.length)?.approvalCard
       if (card) void confirmWorkflowFromCard(approvalCardId(card))
-    },
-    { deep: true },
-  )
-
-  // 全权限自动：运行停在待确认步骤时，自动取审批凭证并继续，无需人工点「确认执行」。
-  const fullAutoApproval = computed(() => approvalModeState.enabled && approvalModeState.mode === 'full')
-  let fullAutoApprovalRevision = 0
-  watch(fullAutoApproval, () => { fullAutoApprovalRevision++ }, { flush: 'sync' })
-  const autoApprovedSteps = new Set<string>()
-  watch(
-    [messages, isLoading, fullAutoApproval],
-    ([list, loading, enabled]) => {
-      if (!enabled || loading || isRecalling.value) return
-      for (const msg of list) {
-        const trace = msg.agentRunTrace
-        const pending = trace?.pending_approval
-        if (msg.role !== 'ai' || !trace?.run_id || trace.terminal || trace.status !== 'waiting'
-          || !pending || msg.approvalCard?.status === 'pending') continue
-        const key = JSON.stringify([trace.run_id, pending.stepId, pending.eventId])
-        if (autoApprovedSteps.has(key)) continue
-        autoApprovedSteps.add(key)
-        const scope = captureLocalScope(), revision = fullAutoApprovalRevision
-        const isCurrent = () => scope.isCurrent() && revision === fullAutoApprovalRevision
-          && fullAutoApproval.value && !isRecalling.value && messages.value.some(current =>
-            current.role === 'ai' && current.agentRunTrace?.run_id === trace.run_id
-            && current.agentRunTrace.status === 'waiting' && !current.agentRunTrace.terminal
-            && current.agentRunTrace.pending_approval?.eventId === pending.eventId && current.approvalCard?.status !== 'pending')
-        void approveRunWithFreshGrant(trace.run_id, {
-          runtimeContext: { source: 'chat_approval_full_auto' },
-          expectedStepId: pending.stepId,
-          isCurrent,
-        }).then(result => { if (!result) autoApprovedSteps.delete(key) })
-          .catch(() => autoApprovedSteps.delete(key))
-      }
     },
     { deep: true },
   )
@@ -930,8 +894,10 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       let runHandled = false
       if (runId) {
         try {
+          const trace = approvalMessage?.agentRunTrace
+          const expectedStepId = trace?.run_id === runId ? trace.pending_approval?.stepId : undefined
           const receipt = action === 'confirm'
-            ? await approveRunWithFreshGrant(runId, { isCurrent, runtimeContext: { source: 'chat_approval_card' } })
+            ? await approveRunWithFreshGrant(runId, { isCurrent, expectedStepId, runtimeContext: { source: 'chat_approval_card' } })
             : await agentRunsApi.cancelRun(runId)
           if (!isCurrent() || !receipt) return
           if (!receipt.success || receipt.data?.run_id !== runId) throw new Error(receipt.message || '未收到原任务的操作回执，请核对后重试')

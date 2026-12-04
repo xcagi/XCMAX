@@ -111,12 +111,12 @@ export function useTaskApprovalFeedback(options: {
   }
   return {
     approveTaskWithFeedback: (taskId: string) => withFeedback(() => options.approveTask(taskId)),
-    approveRunFromChat: (runId: string) => {
+    approveRunFromChat: (runId: string, expectedStepId?: string) => {
       const session = options.currentSessionId.value
       const isCurrent = () => session === options.currentSessionId.value
       return withFeedback(async () => {
         try {
-          await approveRunWithFreshGrant(runId, { runtimeContext: { source: 'chat_run_trace_approval' }, isCurrent })
+          await approveRunWithFreshGrant(runId, { runtimeContext: { source: 'chat_run_trace_approval' }, expectedStepId, isCurrent })
         } finally {
           if (isCurrent()) await options.syncSessionMessages()
         }

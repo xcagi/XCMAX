@@ -1742,12 +1742,12 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     const { nextTick } = await import('vue')
     const approval = useApprovalMode()
     approval.setEnabled(true)
-    approval.setMode('full')
+    approval.setMode('auto')
     api.messages.value.push({
       role: 'ai',
       time: '',
       content: '等待确认',
-      agentRunTrace: { run_id: 'run-full-auto', status: 'waiting', terminal: false } as never,
+      agentRunTrace: { run_id: 'run-waiting-approval', status: 'waiting', terminal: false } as never,
     })
     await nextTick()
     expect(api.lastMessage.value?.role).toBe('ai')
