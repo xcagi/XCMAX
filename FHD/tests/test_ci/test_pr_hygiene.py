@@ -463,7 +463,7 @@ def test_workflow_reduces_write_permissions_and_preserves_readback_artifact(rela
         workflow["jobs"]["pr-hygiene"],
     )
     assert refresh["permissions"] == {**read_permissions, "contents": "write"}
-    assert hygiene_job["permissions"] == {**read_permissions, "issues": "write"}
+    assert hygiene_job["permissions"] == {**read_permissions, "pull-requests": "write"}
     assert hygiene_job["needs"] == "refresh-engineering-state"
     for name, job in workflow["jobs"].items():
         assert job["if"] == (

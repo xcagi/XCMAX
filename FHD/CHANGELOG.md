@@ -36,6 +36,7 @@
 - CI：将 `FHD/tests/test_routes/route_golden_essential.json` 移入 `ci_test_scopes.json` 的 `paths` 匹配列表，保留既有测试套件与门禁逻辑。
 - CI：补齐 `FHD/tests/test_routes/route_golden_essential.json` 的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - CI：登记集成回执生产者、专用复核工作流及未来测试选测器的精确可信路径；新测试未进入 main 前不设为全局必测控制，不修改原有必测门禁。
+- PR 提醒标签作业使用 PR 写入权限，普通 Issue 保持只读。
 - CI：共享工程快照完成首次并行采集后，以最多六线程并行复核所有 PR 的身份、必需检查和评审；保留 300 秒预算、尾部 main 与规则复核及漂移阻断，新增并发与变更拒绝回归。
 - 修复共享工程台账刷新被 CI 运行遥测推进误判为授权变化、以及集成门禁要求一个生产永不产生的绿灯状态的问题；独立复核改由主干派发的工作流按 PR 精确 HEAD 运行受控测试并回读 run/job 后发布回执，原有租约、时窗与独立核验保留。
 - 原任务候选评估、宿主选优与反馈闭环：新增 `plan_selection`、`plan_candidate_review` 与 `plan_selection_feedback`，保留原任务账本与独立目标核验。
