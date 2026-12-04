@@ -547,6 +547,7 @@ function runToolOnce(tool, taskDir, prompt, log, reportOnly, workspaceGrant, run
     return runAgent(taskDir, prompt, {
       env: workspaceGrant?.modelEnv || toolEnv(prompt, tool),
       timeoutMs: Math.min(toolCommandTimeoutMs, workspaceGrant?.timeoutMs ?? Infinity, remainingMs), reportOnly, log,
+      preferFree: !workspaceGrant && process.platform === 'darwin',
     });
   }
   if (tool === 'trae') return runTraeAgent(taskDir, prompt, log);
