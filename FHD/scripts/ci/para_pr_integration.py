@@ -75,15 +75,41 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
     ]
     if body is not None:
         command.extend(["--input", "-"])
+    env = dict(os.environ)
+    protection_token = env.pop("RELEASE_PROTECTION_TOKEN", "")
+    if (
+        protection_token
+        and method == "GET"
+        and endpoint == f"{repository_endpoint}/branches/main/protection"
+    ):
+        env["GH_TOKEN"] = protection_token
     request_started = time.monotonic()
-    result = subprocess.run(
-        command,
-        input=json.dumps(body) if body is not None else None,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=35,
+    # Only idempotent reads may recover an EOF before receiving an HTTP status.
+    readonly = method == "GET" or (
+        endpoint == "graphql"
+        and method == "POST"
+        and isinstance(body, dict)
+        and str(body.get("query", "")).lstrip().startswith("query(")
     )
+    for attempt in range(3):
+        result = subprocess.run(
+            command,
+            input=json.dumps(body) if body is not None else None,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=35,
+            env=env,
+        )
+        if not (
+            readonly
+            and result.returncode
+            and re.search(r"\bEOF\b", result.stderr)
+            and not re.search(r"HTTP\s+\d{3}", result.stderr)
+            and attempt < 2
+        ):
+            break
+        time.sleep(0.25 * (attempt + 1))
     if result.returncode:
         code = re.search(r"HTTP\s+(\d{3})", result.stderr)
         raise GitHubAPIError(
@@ -112,9 +138,7 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
         if (
             elapsed < 0
             or received < request_started
-            or observed
-            + timedelta(seconds=received - request_started + 1)
-            < projected
+            or observed + timedelta(seconds=received - request_started + 1) < projected
         ):
             raise CoordinationBlocked("GitHub Date moved backwards")
         observed = max(observed, projected)
@@ -302,7 +326,9 @@ def _integration_readiness(state, pull, receipt_resolver):
         or not isinstance(record.get("events"), list)
         or not record["events"]
     ):
-        raise CoordinationBlocked("integration lifecycle is not ready for the current facts")
+        raise CoordinationBlocked(
+            "integration lifecycle is not ready for current CI or review evidence"
+        )
     event = record["events"][-1]
     if (
         not isinstance(event, dict)
@@ -326,10 +352,11 @@ def _integration_readiness(state, pull, receipt_resolver):
         raise CoordinationBlocked(
             "integration lifecycle receipt changed; independent review required"
         )
+    return checked["events"][-1]["proof"]
 
 
 def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_resolver=None):
-    from scripts.ci.para_pr_state import assert_live_snapshot, integration_readiness
+    from scripts.ci.para_pr_state import assert_live_snapshot, validate_resolved_integration
 
     snapshot = state["snapshot"]
     assert_live_snapshot(snapshot, read, read_threads, numbers=(number,), now=now)
@@ -347,8 +374,11 @@ def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_
     ):
         raise CoordinationBlocked("integration requires an analysed current main/PR identity")
     if (
-        pull.get("checks", {}).get("status") != "PASS"
+        not isinstance(pull.get("checks"), dict)
         or pull["checks"].get("head_sha") != head_sha
+        or pull["checks"].get("failed") not in (None, [])
+        or pull["checks"].get("missing") not in (None, [])
+        or pull["checks"].get("pending") not in (None, [])
         or not isinstance(pull.get("unresolved_threads"), list)
         or pull["unresolved_threads"]
         or not isinstance(pull.get("reviews"), dict)
@@ -357,8 +387,8 @@ def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_
         raise CoordinationBlocked("integration CI or review evidence is not ready")
     if pull.get("draft") is not False or "hold-merge" in pull.get("labels", []):
         raise CoordinationBlocked("integration PR is draft or held")
-    integration_readiness(snapshot, pull)
-    _integration_readiness(state, pull, receipt_resolver)
+    proof = _integration_readiness(state, pull, receipt_resolver)
+    validate_resolved_integration(snapshot, pull, proof)
     return pull
 
 
@@ -401,11 +431,12 @@ def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, 
         _, latest = active["store"].read()
         check_claim(latest, **active["binding"], paths=active["paths"], now=active["clock"]())
         latest_pull = next(row for row in latest["snapshot"]["pulls"] if row["number"] == number)
-        _integration_readiness(latest, latest_pull, active["receipt_resolver"])
+        proof = _integration_readiness(latest, latest_pull, active["receipt_resolver"])
         # Receipt lookup can overlap a live hold/HEAD change as well as a ledger
         # downgrade. Resolve proof before this final live-facts and lease fence.
-        from scripts.ci.para_pr_state import assert_live_snapshot
+        from scripts.ci.para_pr_state import assert_live_snapshot, validate_resolved_integration
 
+        validate_resolved_integration(latest["snapshot"], latest_pull, proof)
         assert_live_snapshot(
             latest["snapshot"],
             active["read"],
@@ -439,6 +470,10 @@ def integration_lease(
     receipt_resolver=None,
 ):
     """Use the shared ledger, with no implicit initialization or dry-run writes."""
+    if receipt_resolver is None and store is None and read is None and read_threads is None:
+        from scripts.ci.integration_receipt import resolve_receipt
+
+        receipt_resolver = resolve_receipt
     read = github if read is None else read
     read_threads = github_review_threads if read_threads is None else read_threads
     store = GitHubStateStore(read) if store is None else store

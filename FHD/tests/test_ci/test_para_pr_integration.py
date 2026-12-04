@@ -54,6 +54,39 @@ def test_api_guard_accepts_exact_repository_root_and_rejects_prefix_attack(monke
         integration._api(endpoint + "-shadow")
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "method", "body", "retry"),
+    [
+        ("repos/xcagi/XCMAX", "GET", None, True),
+        ("graphql", "POST", {"query": "query($n:Int!){ viewer { login } }"}, True),
+        ("repos/xcagi/XCMAX/git/refs", "POST", {}, False),
+        ("graphql", "POST", {"query": "mutation { unknown }"}, False),
+    ],
+)
+@pytest.mark.parametrize("recover", [False, True])
+def test_transport_eof_retries_only_reads(monkeypatch, endpoint, method, body, retry, recover):
+    calls = []
+
+    def run(*_args, **_kwargs):
+        calls.append(True)
+        return SimpleNamespace(
+            returncode=0 if recover and len(calls) == 2 else 1,
+            stderr="EOF",
+            stdout="HTTP/2 200\nDate: Tue, 01 Dec 2026 00:00:00 GMT\n\n{}",
+        )
+
+    monkeypatch.setattr(integration, "_API_CLOCK", SimpleNamespace())
+    monkeypatch.setattr(integration.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(integration.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(integration.subprocess, "run", run)
+    if retry and recover:
+        assert integration._api(endpoint, method, body) == {}
+    else:
+        with pytest.raises(coordination.GitHubAPIError):
+            integration._api(endpoint, method, body)
+    assert len(calls) == ((2 if recover else 3) if retry else 1)
+
+
 @pytest.fixture
 def queue_lease_adapter(monkeypatch):
     """Only order/business tests replace the shared-state I/O boundary.
@@ -63,7 +96,7 @@ def queue_lease_adapter(monkeypatch):
     calls = []
 
     @contextmanager
-    def adapter(number, head_sha, *, dry_run):
+    def adapter(number, head_sha, *, dry_run, receipt_resolver=None):
         calls.append((number, head_sha, dry_run))
         yield
 
@@ -852,7 +885,11 @@ def independent_source_boundary(monkeypatch):
         return evidence
 
     monkeypatch.setattr(engineering_state, "check_evidence", observation)
-    monkeypatch.setattr(engineering_state, "integration_readiness", lambda snapshot, pull: None)
+    monkeypatch.setattr(
+        engineering_state,
+        "integration_readiness",
+        lambda snapshot, pull, receipt=None: None,
+    )
 
 
 @pytest.mark.parametrize("forged_ready", [False, True])
@@ -887,7 +924,7 @@ def test_live_queue_keeps_raw_api_greens_blocked_without_independent_source():
     assert snapshot["pulls"][0]["checks"]["status"] == "BLOCKED"
     assert snapshot["pulls"][0]["checks"]["source_proof"] == "UNKNOWN"
     store = MemoryStateStore(snapshot, ready=False)
-    with pytest.raises(coordination.CoordinationBlocked, match="CI or review evidence"):
+    with pytest.raises(coordination.CoordinationBlocked, match="lifecycle|independent"):
         with integration.integration_lease(
             2,
             SHA,

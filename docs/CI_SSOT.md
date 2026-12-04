@@ -32,9 +32,9 @@ CI 来源复用既有 `measure_required_checks` 的 PR/base、workflow、run、a
 
 依赖图使用实际 base 分支及修改文件形成关系和潜在冲突。**文件重叠不等于业务重复或功能完整覆盖**；函数、接口、迁移顺序和语义关系未获证据时保留 `UNKNOWN`，不能仅凭标题、重叠文件或 PR 数量关闭工作。
 
-既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护继续生效。队列仅接受当前事实对应的 `READY_FOR_INTEGRATION`，并重新解析独立回执后领取 `main-integration` 租约；当前可信 tested-source producer 与独立集成回执解析器均未接通，真实 merge 入口保持 BLOCKED。实际写入前再次核对 GitHub veto、生命周期、完整路径与执行权，回执解析期间的 hold 或状态降级也不得遗漏，并保留至少 45 秒有界写入窗口。合入引起 main 变化后，下一轮先 `refresh` 再分析和认领，不沿用旧快照。详见[自治闭环](#自治闭环autonomy)。
+既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护继续生效。队列仅接受当前事实对应的 `READY_FOR_INTEGRATION`，并重新解析独立回执后领取 `main-integration` 租约；解析器由 `scripts/ci/integration_receipt.py` 接入，producer 由 `fhd-independent-review.yml` 从 `main` 派发并回读 workflow run/job，同一 HEAD、main 与 snapshot 不成立时真实 merge 入口保持 BLOCKED。实际写入前再次核对 GitHub veto、生命周期、完整路径与执行权，回执解析期间的 hold 或状态降级也不得遗漏，并保留至少 45 秒有界写入窗口。合入引起 main 变化后，下一轮先 `refresh` 再分析和认领，不沿用旧快照。详见[自治闭环](#自治闭环autonomy)。
 
-GitHub 实际开闭/合入事实与工程验收状态分别记录。CLI 只开放 `ANALYZED`、`CLAIMED`、`IMPLEMENTING`、`BLOCKED`、`READY_FOR_REVIEW`、`REVIEW_FIXING` 的合法转换，不接受本地 `--proof` 自报成功。集成、成功、关闭及替代处置需要独立回执 producer 与受信解析器；尚未接通时保持 **BLOCKED**。生命周期合同要求回执绑定 PR 编号、HEAD、main、snapshot、操作与回执身份，并核验对应测试、语义和主线复验；AI Review workflow success、机器人评论或 `ci_passed` 不能替代这些证据。
+GitHub 实际开闭/合入事实与工程验收状态分别记录。CLI 只开放 `ANALYZED`、`CLAIMED`、`IMPLEMENTING`、`BLOCKED`、`READY_FOR_REVIEW`、`REVIEW_FIXING` 的合法转换，不接受本地 `--proof` 自报成功。集成、成功、关闭及替代处置需要独立回执 producer 与受信解析器；未在同一 HEAD 的真实回执上完成端到端核验前保持 **BLOCKED**。生命周期合同要求回执绑定 PR 编号、HEAD、main、snapshot、操作与回执身份，并核验对应测试、语义和主线复验；AI Review workflow success、机器人评论或 `ci_passed` 不能替代这些证据。
 
 PR 年龄只触发按 HEAD 与风险类型去重的积压提醒，评论读取失败不得当作未提醒；首次提醒改变 inventory 后仍需统一刷新。旧按年龄关闭入口不再发起关闭；hygiene 仅报告或在明确授权下维护提醒标签，不关闭 PR 或删除分支。子 PR 的有效改动只有进入指定集成目标、通过独立核验并在 main 复验后，才具备后续关闭依据；进入父 PR 的记录不能冒充主线完成。删除规则见[分支生命周期](#分支生命周期策略branch-lifecycle)。
 

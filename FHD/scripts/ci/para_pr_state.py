@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations
@@ -94,7 +95,14 @@ def pull_identity(pull: dict) -> list:
         pull["base"]["ref"],
         pull["state"],
         pull.get("draft"),
-        pull.get("updated_at"),
+        snapshot_digest(
+            {
+                "title": pull.get("title"),
+                "body": pull.get("body"),
+                "author": (pull.get("user") or {}).get("id"),
+                "assignees": sorted(row["login"] for row in pull.get("assignees") or []),
+            }
+        ),
         (pull["base"].get("repo") or {}).get("id"),
         (pull["head"].get("repo") or {}).get("id"),
         pull["head"].get("ref"),
@@ -147,7 +155,8 @@ def protection_rules(read, required):
         result["protection"] = policy
         if required_checks({"protected": True, "protection": policy}) != required:
             raise SnapshotBlocked("full protection required checks changed")
-        reviews = policy["required_pull_request_reviews"]
+        # The complete branch-protection document omits disabled review rules.
+        reviews = policy.get("required_pull_request_reviews")
         count = 0 if reviews is None else reviews["required_approving_review_count"]
         if type(count) is not int or count < 0:
             raise ValueError("unknown required approval count")
@@ -386,7 +395,45 @@ def dependency_graph(pulls):
     }
 
 
-def integration_readiness(snapshot, pull) -> None:
+CI_DECISION_FIELDS = (
+    "head_sha",
+    "base_sha",
+    "source_pr",
+    "pull_request_number",
+    "failed",
+    "missing",
+    "pending",
+)
+
+
+def ci_decision_facts(evidence):
+    """Project CI evidence onto the facts that decide readiness.
+
+    Run/job IDs, timestamps and observation telemetry advance independently of
+    a PR's HEAD.  Comparing the full observation made every concurrent CI
+    progress look like an authorization change; only these outcome facts can
+    change a decision.
+    """
+    if not isinstance(evidence, dict):
+        raise SnapshotBlocked("CI decision evidence must be an object")
+    return {field: evidence.get(field) for field in CI_DECISION_FIELDS}
+
+
+_RESOLVED_SOURCE_RECEIPT: ContextVar[dict | None] = ContextVar(
+    "resolved_tested_source_receipt", default=None
+)
+
+
+def validate_resolved_integration(snapshot, pull, receipt: dict) -> None:
+    """Bind an independently resolved receipt to one live readiness check."""
+    token = _RESOLVED_SOURCE_RECEIPT.set(receipt)
+    try:
+        integration_readiness(snapshot, pull)
+    finally:
+        _RESOLVED_SOURCE_RECEIPT.reset(token)
+
+
+def integration_readiness(snapshot, pull, receipt=None) -> None:
     """Additional live-fact gate; independent lifecycle receipts remain required."""
     validate_snapshot(snapshot, require_complete=True)
     rules = snapshot.get("rules") or {}
@@ -399,7 +446,7 @@ def integration_readiness(snapshot, pull) -> None:
             "complete branch protection and rulesets are required for integration"
         )
     required = required_checks({"protected": True, "protection": rules.get("protection")})
-    review_policy = rules["protection"]["required_pull_request_reviews"]
+    review_policy = rules["protection"].get("required_pull_request_reviews")
     approvals = 0 if review_policy is None else review_policy.get("required_approving_review_count")
     if (
         required != snapshot["required_checks"]
@@ -433,10 +480,11 @@ def integration_readiness(snapshot, pull) -> None:
     )
     if approved < approvals:
         raise SnapshotBlocked("current HEAD requires more eligible approvals")
+    if receipt is None:
+        receipt = _RESOLVED_SOURCE_RECEIPT.get()
     checks = pull.get("checks") or {}
     if (
-        checks.get("status") != "PASS"
-        or checks.get("head_sha") != pull["head_sha"]
+        checks.get("head_sha") != pull["head_sha"]
         or checks.get("base_sha") != pull["base_sha"]
         or checks.get("pull_request_number") != pull["number"]
         or checks.get("failed") != []
@@ -444,8 +492,18 @@ def integration_readiness(snapshot, pull) -> None:
         or checks.get("pending") != []
     ):
         raise SnapshotBlocked("current required checks are not successful")
-    # Raw API greens and caller-supplied booleans cannot attest the tested source.
-    raise SnapshotBlocked("independent tested-source receipt adapter is unavailable")
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("verified") is not True
+        or receipt.get("operation") != "READY_FOR_INTEGRATION"
+        or receipt.get("kind") != "independent_review"
+        or receipt.get("source_pr") != pull["number"]
+        or receipt.get("source_head") != pull["head_sha"]
+        or receipt.get("snapshot_id") != snapshot["snapshot_id"]
+        or receipt.get("main_sha") != snapshot["main_sha"]
+    ):
+        # Raw API greens and caller-supplied booleans cannot attest the tested source.
+        raise SnapshotBlocked("required checks lack an independent tested-source receipt adapter")
 
 
 def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, clock=None):
@@ -468,29 +526,35 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
     if {row["number"]: pull_identity(row) for row in current} != expected:
         raise SnapshotBlocked("open PR inventory changed; recollect before acting")
     pulls = {row["number"]: row for row in snapshot["pulls"]}
-    for number in numbers:
+
+    def verify_one(number):
         row = pulls[number]
         live_pull = read(f"pulls/{number}")
         if pull_identity(live_pull) != row["_identity"]:
             raise SnapshotBlocked(f"PR #{number} changed")
-        if (
-            check_evidence(
-                read,
-                row["head_sha"],
-                snapshot["required_checks"],
-                number=number,
-                base_sha=row["base_sha"],
-                pull=live_pull,
-                main_sha=snapshot["main_sha"],
-            )
-            != row["checks"]
-        ):
+        live_checks = check_evidence(
+            read,
+            row["head_sha"],
+            snapshot["required_checks"],
+            number=number,
+            base_sha=row["base_sha"],
+            pull=live_pull,
+            main_sha=snapshot["main_sha"],
+        )
+        if ci_decision_facts(live_checks) != ci_decision_facts(row["checks"]):
             raise SnapshotBlocked(f"PR #{number} CI changed independently of HEAD")
         reviews = review_evidence(read, read_threads, number)
         if any(row[key] != value for key, value in reviews.items()):
             raise SnapshotBlocked(f"PR #{number} review evidence changed")
         if pull_identity(read(f"pulls/{number}")) != row["_identity"]:
             raise SnapshotBlocked(f"PR #{number} changed during CI or review validation")
+
+    # Bound concurrent readback; all identity, CI and review vetoes remain intact.
+    selected = tuple(numbers)
+    if selected:
+        with ThreadPoolExecutor(max_workers=min(6, len(selected))) as pool:
+            list(pool.map(verify_one, selected))
+
     final_open = pages(read, "pulls?state=open&sort=created&direction=asc")
     if {row["number"]: pull_identity(row) for row in final_open} != expected:
         raise SnapshotBlocked("open PR inventory changed during validation")
@@ -736,8 +800,12 @@ def lifecycle_transition(record, target, pull, *, snapshot_id, main_sha, evidenc
 
     if target == "READY_FOR_INTEGRATION" and (
         not isinstance(pull.get("checks"), dict)
-        or pull["checks"].get("status") != "PASS"
         or pull["checks"].get("head_sha") != head
+        or pull["checks"].get("base_sha") not in (None, pull.get("base_sha"))
+        or pull["checks"].get("pull_request_number") not in (None, pull.get("number"))
+        or pull["checks"].get("failed") not in (None, [])
+        or pull["checks"].get("missing") not in (None, [])
+        or pull["checks"].get("pending") not in (None, [])
         or pull.get("unresolved_threads") != []
         or pull.get("draft") is not False
         or not isinstance(pull.get("reviews"), dict)
