@@ -146,7 +146,8 @@ def ports(monkeypatch):
     monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", catalog)
     monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", quota)
 
-    async def admission(_provider, _model, *, owner_user_id, quota_snapshot):
+    async def admission(candidates, *, owner_user_id, quota_snapshot):
+        assert candidates == [("test", "test-model")]
         assert owner_user_id == 17 and quota_snapshot == {"providers": []}
         return {
             "provider": "test",
@@ -192,7 +193,7 @@ def ports(monkeypatch):
             "content": json.dumps(decision(messages), ensure_ascii=False),
         }
 
-    monkeypatch.setattr(strategic_portfolio_usage, "planning_admission", admission)
+    monkeypatch.setattr(strategic_portfolio_usage, "select_planning_admission", admission)
     monkeypatch.setattr(strategic_portfolio_usage, "planning_usage_scope", scope)
     monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", chat)
     return store, calls, current, llm, decision
@@ -268,7 +269,7 @@ def test_unknown_platform_quota_blocks_before_call(ports, monkeypatch):
     async def unavailable(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(strategic_portfolio_usage, "planning_admission", unavailable)
+    monkeypatch.setattr(strategic_portfolio_usage, "select_planning_admission", unavailable)
     result = asyncio.run(runtime.tick_async())
     assert result["status"] == "blocked" and result["actual_tokens"] == 0
     assert not ports[1]
@@ -746,7 +747,10 @@ def test_graph_sql_lifecycle_and_platform_reservation_agree(
     )
 
     async def catalog():
-        return {"providers": [_planning_test_block("model")]}
+        block = _planning_test_block("model")
+        if company_id:
+            block["runtime_models"].insert(0, "unapproved-model")
+        return {"providers": [block]}
 
     from modstore_server import llm_runtime_route
 
@@ -769,6 +773,7 @@ def test_graph_sql_lifecycle_and_platform_reservation_agree(
     calls = []
 
     async def transport(provider, **kwargs):
+        assert kwargs["model"] == "model"
         calls.append(provider)
         with factory() as session:
             assert session.scalars(select(LlmClientRequest.state)).all() == [

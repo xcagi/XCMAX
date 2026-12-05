@@ -269,6 +269,53 @@ def test_actual_overrun_is_recorded_and_stops_company_admissions(configured):
         runtime._claim(second, 8)
 
 
+def test_planning_reads_company_policy_once_and_rechecks_before_send(configured, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from modstore_server import llm_quota_monitor, llm_runtime_route
+
+    identity = budget(configured)
+    candidates = ["unapproved-a", "model", "unapproved-b"]
+    inventory = {"provider": "test", "configured": True, "runtime_models": candidates}
+    quota = {
+        "provider": "test",
+        "state": "healthy",
+        "visibility": "exact",
+        "resources": [{"resource": "general", "remaining_percent": 95}],
+    }
+    monkeypatch.setattr(
+        llm_runtime_route,
+        "platform_model_catalog",
+        AsyncMock(return_value={"providers": [inventory]}),
+    )
+    monkeypatch.setattr(
+        llm_quota_monitor, "platform_quota_snapshot", AsyncMock(return_value={"providers": [quota]})
+    )
+    read_policy = Mock(wraps=company._policy)
+    monkeypatch.setattr(company, "_policy", read_policy)
+
+    select_model = llm_runtime_route.select_platform_planning_model
+    admission = asyncio.run(select_model(7))
+    assert (admission["model"], admission["company_budget_id"]) == ("model", identity)
+    read_policy.assert_called_once()
+
+    candidates.remove("model")
+    read_policy.reset_mock()
+    assert asyncio.run(select_model(7)) is None
+    read_policy.assert_called_once()
+
+    company.revoke_company(identity, authorizer_user_id=7, actor="admin:7", reason="stop planning")
+    transport = AsyncMock()
+    with (
+        usage.planning_usage_scope(7, admission),
+        pytest.raises(portfolio.PortfolioError, match="revoked/stopped"),
+    ):
+        asyncio.run(usage.dispatch_budgeted(transport, "test", {"model": "model"}))
+    transport.assert_not_awaited()
+    with pytest.raises(portfolio.PortfolioError, match="revoked/stopped"):
+        asyncio.run(select_model(7))
+
+
 def test_planning_is_a_real_shared_company_consumer(configured, monkeypatch):
     from modstore_server import llm_quota_monitor
 
