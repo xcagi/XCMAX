@@ -49,7 +49,7 @@
             <span class="nc-time">{{ formatTime(n.created_at) }}</span>
           </div>
           <p class="nc-desc" :class="{ 'nc-desc--clip': !expandedItems.has(n.id) }" @click.stop="toggleItem(n.id)">{{ n.content }}</p>
-          <button v-if="deliveryTicketId(n)" type="button" class="nc-btn-text" @click.stop="onItemClick(n)">打开交付跟进</button>
+          <a v-if="deliveryTicketId(n)" class="nc-btn-text" :href="`https://www.xiu-ci.com/admin/customer-service-tickets/${deliveryTicketId(n)}`" @click.stop="onItemClick(n)">打开交付跟进</a>
         </div>
 
         <button v-if="!n.is_read" type="button" class="nc-read" @click.stop="markOne(n.id)" title="标为已读">标为已读
@@ -162,11 +162,6 @@ async function onItemClick(n: NotificationItem) {
     if (!n.is_read) await notificationStore.markRead(n.id)
   } catch {
     /* ignore */
-  }
-  const ticketId = deliveryTicketId(n)
-  if (ticketId !== undefined) {
-    void router.push({ name: 'admin-customer-service', query: { xiaocDelivery: String(ticketId) } })
-    return
   }
   const data = asUnknownRecord(n.data)
   switch (n.type) {

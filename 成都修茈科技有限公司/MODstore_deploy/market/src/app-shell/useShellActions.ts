@@ -16,24 +16,13 @@ export interface ShellActionDeps {
   isWorkbenchHome: ComputedRef<boolean>
   convSwipeOffset: Record<string, number>
   convJustSwiped: Ref<boolean>
-  currentMode: Ref<'client' | 'admin'>
-  enterAdminRoute: (routeName: string) => void
 }
 
 export function useShellActions(deps: ShellActionDeps) {
-  const { router, wbSidebar, isWorkbenchHome, convSwipeOffset, convJustSwiped, currentMode, enterAdminRoute } = deps
+  const { router, wbSidebar, isWorkbenchHome, convSwipeOffset, convJustSwiped } = deps
   const authStore = useAuthStore()
   const walletStore = useWalletStore()
   const notificationStore = useNotificationStore()
-
-  function switchMode(mode: 'client' | 'admin') {
-    if (mode === 'admin') {
-      enterAdminRoute('admin-overview')
-      return
-    }
-    currentMode.value = 'client'
-    void router.push({ name: 'workbench-home' })
-  }
 
   function handleSidebarSettings() {
     const open = () => window.dispatchEvent(new CustomEvent('wb-open-settings'))
@@ -130,7 +119,6 @@ export function useShellActions(deps: ShellActionDeps) {
   }
 
   return {
-    switchMode,
     handleSidebarSettings,
     handleNewChat,
     handlePickConversation,

@@ -24,7 +24,6 @@ export interface MembershipState {
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<CurrentUser | null>(null)
-  const currentMode = ref<'client' | 'admin'>('client')
   const lastValidatedToken = ref('')
   /** 上次成功拉取 /api/auth/me 的时间，用于在路由频繁切换时避免对同一 token 永久复用陈旧的 user（例如支付后经验已入账） */
   const lastMeFetchedAt = ref(0)
@@ -197,12 +196,10 @@ export const useAuthStore = defineStore('auth', () => {
     clearAuthTokens()
     resetSession()
     clearAdminDigestUnlock()
-    currentMode.value = 'client'
   }
 
   return {
     user,
-    currentMode,
     isLoggedIn,
     isAdmin,
     hasDesktopAccess,

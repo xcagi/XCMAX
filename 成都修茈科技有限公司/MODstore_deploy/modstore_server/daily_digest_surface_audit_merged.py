@@ -372,12 +372,6 @@ def _build_pw_full_targets(
         out.append(_facade().SurfaceTarget("P-W", "网站 P-W", name, path, "desktop"))
     for name, path in _facade()._PW_ACCOUNT_PAGES:
         out.append(_facade().SurfaceTarget("P-W", "网站 P-W", name, path, "desktop"))
-    for name, path in _facade()._PW_MARKET_ADMIN_PAGES:
-        out.append(
-            _facade().SurfaceTarget(
-                "P-W", "网站 P-W", name, path, "desktop", prepare="admin_digest"
-            )
-        )
     return out
 
 
@@ -770,81 +764,6 @@ def _login_surface_audit_sync(
     }
 
 
-def _fetch_admin_digest_code_sync(auth: _facade().Dict[str, str]) -> str:
-    """从 MODstore API 拉取管理端 6 位校验码（对齐 FHD digest-identity 自签发）。"""
-    api_base = (
-        (
-            _facade().os.environ.get("MODSTORE_SURFACE_AUDIT_API_URL")
-            or _facade()._internal_api_base()
-        )
-        .strip()
-        .rstrip("/")
-    )
-    headers = {"Accept": "application/json", "User-Agent": "MODstore-surface-audit/1.0"}
-    token = str(auth.get("access_token") or "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    csrf = str(auth.get("csrf_token") or "").strip()
-    if csrf:
-        headers["X-CSRF-Token"] = csrf
-    try:
-        req = _facade().urllib.request.Request(
-            f"{api_base}/api/xcmax/admin/digest-identity", headers=headers, method="GET"
-        )
-        with _facade().urllib.request.urlopen(req, timeout=30) as resp:
-            body = _facade().json.loads(resp.read().decode("utf-8", errors="replace"))
-        data = body.get("data") if isinstance(body.get("data"), dict) else body
-        code = str(data.get("code") or "").strip().upper()
-        if len(code) == 6:
-            return code
-    except RECOVERABLE_ERRORS as exc:
-        _facade().logger.warning("surface audit: digest-identity fetch failed: %s", exc)
-    return ""
-
-
-async def _inject_admin_digest(context: _facade().Any, code: str) -> None:
-    c = str(code or "").strip().upper()
-    if not c:
-        return
-    payload = _facade().json.dumps({"code": c, "ts": int(__import__("time").time() * 1000)})
-    script = (
-        "(function(){try{localStorage.setItem('xcmax_digest_identity_code',"
-        + _facade().json.dumps(payload)
-        + ");}catch(e){}})();"
-    )
-    await context.add_init_script(script)
-
-
-async def _prepare_admin_digest(context: _facade().Any, auth: _facade().Dict[str, str]) -> None:
-    code = _facade()._fetch_admin_digest_code_sync(auth)
-    if code:
-        try:
-            api_base = (
-                (
-                    _facade().os.environ.get("MODSTORE_SURFACE_AUDIT_API_URL")
-                    or _facade()._internal_api_base()
-                )
-                .strip()
-                .rstrip("/")
-            )
-            payload = _facade().json.dumps({"code": code}).encode("utf-8")
-            headers = {"Content-Type": "application/json", "Accept": "application/json"}
-            csrf = str(auth.get("csrf_token") or "").strip()
-            if csrf:
-                headers["X-CSRF-Token"] = csrf
-            req = _facade().urllib.request.Request(
-                f"{api_base}/api/auth/verify-admin-digest-code",
-                data=payload,
-                headers=headers,
-                method="POST",
-            )
-            with _facade().urllib.request.urlopen(req, timeout=30):
-                pass
-        except RECOVERABLE_ERRORS as exc:
-            _facade().logger.warning("surface audit: verify-admin-digest-code failed: %s", exc)
-    await _facade()._inject_admin_digest(context, code)
-
-
 def _cookie_url_for_auth(target_url: str, auth: _facade().Dict[str, _facade().Any]) -> str:
     for candidate in (target_url, str(auth.get("api_base") or "")):
         try:
@@ -988,19 +907,6 @@ async def _apply_page_prepare(page: _facade().Any, prepare: str, timeout_ms: int
 
 
 async def _apply_page_prepare_step(page: _facade().Any, prepare: str, timeout_ms: int) -> None:
-    if prepare == "admin_digest":
-        try:
-            unlock_btn = page.get_by_role("button", name=_facade().re.compile("解锁管理端"))
-            if await unlock_btn.is_visible(timeout=2500):
-                await unlock_btn.click(timeout=5000)
-                await page.wait_for_timeout(1000)
-        except RECOVERABLE_ERRORS:
-            pass
-        try:
-            await page.wait_for_selector(".wb-sidebar-admin-nav, #app .app-shell", timeout=12000)
-        except RECOVERABLE_ERRORS:
-            pass
-        return
     if prepare.startswith("wb_mode:"):
         mode = prepare.split(":", 1)[1]
         labels = {"direct": "聊", "make": "做", "voice": "说"}
@@ -1341,8 +1247,6 @@ async def _capture_surface_target_async(
     try:
         if market_auth and (target.lane == "P-S" or _facade()._path_needs_market_auth(target.path)):
             await _facade()._inject_market_auth(context, market_auth, url)
-        if target.prepare == "admin_digest" and market_auth:
-            await _facade()._prepare_admin_digest(context, market_auth)
         row: _facade().Dict[str, _facade().Any] = {}
         attempts = 1 + _facade()._surface_capture_retry_count()
         for attempt in range(attempts):
@@ -1407,9 +1311,6 @@ async def _capture_surface_target_async(
         row["auth_state_ok"] = not auth_bad
         if auth_bad and (not row.get("error")):
             row["error"] = "P-S enterprise auth state invalid: landed on login/401"
-    if "/market/admin/" in str(target.path or ""):
-        row["admin"] = True
-        row["digest_unlock_ok"] = bool(not row.get("error") and int(row.get("status") or 0) < 400)
     return row
 
 

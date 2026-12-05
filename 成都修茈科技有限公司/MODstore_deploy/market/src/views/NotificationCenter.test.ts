@@ -24,7 +24,6 @@ describe('NotificationCenter', () => {
         { path: '/wallet', name: 'wallet', component: { template: '<div />' } },
         { path: '/orders/:orderId', name: 'order-detail', component: { template: '<div />' } },
         { path: '/workbench', name: 'workbench', component: { template: '<div />' } },
-        { path: '/admin/customer-service', name: 'admin-customer-service', component: { template: '<div />' } },
       ],
     })
   })
@@ -96,14 +95,9 @@ describe('NotificationCenter', () => {
     await router.push('/')
     const wrapper = mount(NotificationCenter, { global: { plugins: [router] } })
     await flushPromises()
-    const open = wrapper.findAll('button').find((button) => button.text() === '打开交付跟进')
-    expect(open).toBeDefined()
-    await open?.trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value).toMatchObject({
-      name: 'admin-customer-service',
-      query: { xiaocDelivery: '18' },
-    })
+    expect(wrapper.get('a.nc-btn-text').attributes('href')).toBe(
+      'https://www.xiu-ci.com/admin/customer-service-tickets/18',
+    )
     wrapper.unmount()
   })
 

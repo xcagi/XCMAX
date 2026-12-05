@@ -25,17 +25,14 @@ defineEmits<{
   (e: 'remove-conversation', id: string): void
   (e: 'mode-click', mode: 'direct' | 'make' | 'voice'): void
   (e: 'settings'): void
-  (e: 'admin-enter', routeName: string): void
   (e: 'logout'): void
-  (e: 'back-client'): void
 }>()
 
 const route = useRoute()
 const authStore = useAuthStore()
 const walletStore = useWalletStore()
 const wbSidebar = useWorkbenchSidebarStore()
-const isTestMode = import.meta.env.MODE === 'test'
-const { username, currentMode, levelProfile, isAdmin } = storeToRefs(authStore)
+const { username, levelProfile } = storeToRefs(authStore)
 const { balance } = storeToRefs(walletStore)
 </script>
 
@@ -62,14 +59,13 @@ const { balance } = storeToRefs(walletStore)
       >
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="0.5" y="2" width="15" height="12" rx="1.5" fill="none"/><rect x="2" y="4" width="3.5" height="8" rx="0.5" fill="currentColor"/></svg>
       </button>
-      <button v-if="currentMode !== 'admin'" type="button" class="wb-sidebar-new-chat" @click="$emit('new-chat')">
+      <button type="button" class="wb-sidebar-new-chat" @click="$emit('new-chat')">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="2" x2="8" y2="14"/><line x1="2" y1="8" x2="14" y2="8"/></svg>
         <span>新对话</span>
       </button>
-      <span v-else class="wb-sidebar-admin-label">管理端</span>
     </div>
 
-    <div class="wb-sidebar-conv-list" v-if="currentMode !== 'admin'">
+    <div class="wb-sidebar-conv-list">
       <div v-for="conv in wbSidebar.conversations" :key="conv.id" class="wb-sidebar-conv-item-wrap">
         <div class="wb-sidebar-conv-item" :class="{ 'wb-sidebar-conv-item--active': conv.id === wbSidebar.activeConversationId }" :style="{ transform: convSwipeOffset[conv.id] ? `translateX(-${convSwipeOffset[conv.id]}px)` : '' }" @click="$emit('pick-conversation', conv.id)" @touchstart.passive="$emit('conv-touchstart', $event, conv.id)" @touchmove.passive="$emit('conv-touchmove', $event, conv.id)" @touchend="$emit('conv-touchend', conv.id)" @mousedown.prevent="$emit('conv-mousedown', $event, conv.id)">
           <span class="wb-sidebar-conv-title" :title="conv.title || '新对话'">{{ conv.title || '新对话' }}</span>
@@ -81,56 +77,9 @@ const { balance } = storeToRefs(walletStore)
       </div>
     </div>
 
-    <div class="wb-sidebar-admin-nav" v-if="currentMode === 'admin' && !isTestMode">
-      <div class="wb-sidebar-admin-nav-title">管理端</div>
-      <router-link :to="{ name: 'admin-overview' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-overview' }">
-        <span>市场总览</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-database' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-database' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="4" rx="5.5" ry="2.5"/><path d="M2.5 4v8c0 1.38 2.46 2.5 5.5 2.5s5.5-1.12 5.5-2.5V4"/><path d="M2.5 8c0 1.38 2.46 2.5 5.5 2.5s5.5-1.12 5.5-2.5"/></svg>
-        <span>数据库管理</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-duty-employees' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-duty-employees' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="4.5" r="2.5"/><path d="M3 14v-1a4 4 0 018 0v1"/><path d="M12 3l1.5 1.5M12 3l1.5-1.5"/></svg>
-        <span>值班员工</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-ops-audit' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-ops-audit' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h12v10H2z"/><path d="M5 7h6M5 10h4"/></svg>
-        <span>运维审计</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-employee-autonomy' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-employee-autonomy' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1v2M8 13v2M1 8h2M13 8h2"/><circle cx="8" cy="8" r="3"/><path d="M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41"/></svg>
-        <span>员工自主决策</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-change-requests' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-change-requests' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4l3-2 3 2v4l-3 2-3-2V4z"/><path d="M8 4l3-2 3 2v4l-3 2-3-2V4z"/></svg>
-        <span>变更请求</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-yuangon-onboard' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-yuangon-onboard' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v4M8 10.5v4M1.5 8h4M10.5 8h4"/><circle cx="8" cy="8" r="2.5"/></svg>
-        <span>员工入职</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-orchestrate-jobs' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-orchestrate-jobs' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 2h5v5h-5z"/><path d="M9.5 2h5v5h-5z"/><path d="M1.5 9h5v5h-5z"/><path d="M9.5 9h5v5h-5z"/></svg>
-        <span>编排任务</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-customer-service' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-customer-service' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a5 5 0 0110 0v2a5 5 0 01-10 0V7z"/><path d="M1 10v1a2 2 0 004 0V9"/><path d="M11 9v2a2 2 0 004 0v-1"/><path d="M6 13a2 2 0 004 0"/></svg>
-        <span>客服审核</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-butler-skills' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-butler-skills' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1l1.5 3.5L13 5.3l-2.5 2.4.6 3.3L8 9.3l-3.1 1.7.6-3.3L3 5.3l3.5-.8z"/></svg>
-        <span>管家技能</span>
-      </router-link>
-      <router-link :to="{ name: 'admin-ai-accounts' }" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': route.name === 'admin-ai-accounts' }">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M2 6h12"/><circle cx="5" cy="4" r="0.5" fill="currentColor"/><circle cx="8" cy="4" r="0.5" fill="currentColor"/></svg>
-        <span>AI 账号池</span>
-      </router-link>
-    </div>
-
     <div class="wb-sidebar-divider"></div>
 
-    <div class="wb-sidebar-modes" v-if="currentMode !== 'admin'">
+    <div class="wb-sidebar-modes">
       <button type="button" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': wbSidebar.activeMode === 'direct' }" @click="$emit('mode-click', 'direct')">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4h12M2 8h8M2 12h5"/></svg>
         <span>聊</span>
@@ -147,23 +96,15 @@ const { balance } = storeToRefs(walletStore)
 
     <div class="wb-sidebar-bottom">
       <SidebarCustomerLinks
-        v-if="currentMode !== 'admin'"
         :route-name="String(route.name || '')"
         @navigate="wbSidebar.closeMobile()"
       />
-      <div class="wb-sidebar-divider" v-if="currentMode !== 'admin'"></div>
-      <button v-if="currentMode === 'admin'" type="button" class="wb-sidebar-mode-btn wb-sidebar-back-btn" @click="$emit('back-client')">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>
-        <span>返回客户端</span>
-      </button>
+      <div class="wb-sidebar-divider"></div>
       <SidebarUserMenu
-        v-if="currentMode !== 'admin'"
         :username="username || ''"
         :balance="balance"
         :level-profile="levelProfile"
-        :is-admin="isAdmin"
         @settings="$emit('settings')"
-        @admin="$emit('admin-enter', 'admin-database')"
         @logout="$emit('logout')"
       />
     </div>
