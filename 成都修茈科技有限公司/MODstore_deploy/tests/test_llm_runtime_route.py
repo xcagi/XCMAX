@@ -314,34 +314,58 @@ async def test_llm_ops_agent_can_actively_switch_in_react_loop(route_file, monke
     assert tool_calls[0][0:2] == ("deepseek", "deepseek-chat")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_exhausted", [False, True])
+async def test_planning_chooses_available_model_from_one_catalog_quota_snapshot(
+    monkeypatch, all_exhausted
+):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, Mock
 
-def test_planning_chooses_available_model_from_one_catalog_quota_snapshot(monkeypatch):
-    import asyncio
-
-    from modstore_server import llm_quota_monitor, llm_runtime_route, strategic_portfolio_usage
+    from modstore_server import (
+        llm_quota_monitor,
+        strategic_company_resources,
+        strategic_portfolio_usage,
+    )
 
     inventory = {
         "providers": [
             {"provider": "xiaomi", "configured": True, "runtime_models": ["mimo-v2.6-pro"]},
-            {"provider": "minimax", "configured": True, "runtime_models": ["MiniMax-M2.7"]},
+            {"provider": "minimax", "configured": True, "runtime_models": ["slow", "best", "tie"]},
         ]
     }
-    snapshot = {"providers": [{"provider": "xiaomi", "state": "exhausted"}]}
-
-    async def catalog():
-        return inventory
-
-    async def quota(*, catalog, isolated_http):
-        assert catalog is inventory and isolated_http
-        return snapshot
-
-    async def admission(provider, model, *, owner_user_id, quota_snapshot):
-        assert quota_snapshot is snapshot and owner_user_id == 17
-        assert (provider, model) == ("minimax", "MiniMax-M2.7")
-        return {"provider": provider, "model": model, "remaining_percent": 90}
-
-    monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", catalog)
+    snapshot = {
+        "providers": [
+            {"provider": "xiaomi", "state": "exhausted"},
+            {
+                "provider": "minimax",
+                "state": "exhausted" if all_exhausted else "healthy",
+                "visibility": "exact",
+                "resources": [
+                    {"resource": model, "remaining_percent": pct}
+                    for model, pct in [("slow", 60), ("best", 90), ("tie", 90)]
+                ],
+            },
+        ]
+    }
+    quota = AsyncMock(return_value=snapshot)
+    read_budget = Mock(return_value=None)
+    monkeypatch.setattr(
+        llm_runtime_route, "platform_model_catalog", AsyncMock(return_value=inventory)
+    )
     monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", quota)
-    monkeypatch.setattr(strategic_portfolio_usage, "planning_admission", admission)
-    chosen = asyncio.run(llm_runtime_route.select_platform_planning_model(17))
-    assert (chosen["provider"], chosen["model"]) == ("minimax", "MiniMax-M2.7")
+    monkeypatch.setattr(strategic_portfolio_usage, "get_session_factory", lambda: nullcontext)
+    monkeypatch.setattr(strategic_company_resources, "active_budget", read_budget)
+
+    chosen = await llm_runtime_route.select_platform_planning_model(17)
+    quota.assert_awaited_once_with(catalog=inventory, isolated_http=True)
+    if all_exhausted:
+        assert chosen is None
+        read_budget.assert_not_called()
+    else:
+        assert (chosen["provider"], chosen["model"], chosen["remaining_percent"]) == (
+            "minimax",
+            "best",
+            90,
+        )
+        read_budget.assert_called_once_with(None, 17)

@@ -396,36 +396,63 @@ async def planning_admission(
     owner_user_id: int | None = None,
     quota_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Use the approved company budget or verified platform quota/gateway headroom."""
+    return await select_planning_admission(
+        [(provider, model)], owner_user_id=owner_user_id, quota_snapshot=quota_snapshot
+    )
+
+
+async def select_planning_admission(
+    candidates: list[tuple[str, str]],
+    *,
+    owner_user_id: int | None,
+    quota_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate this ordered catalog against the owner's current budget once."""
     from modstore_server.llm_quota_monitor import platform_quota_snapshot
     from modstore_server.strategic_company_resources import active_budget
 
+    if not candidates:
+        return None
     if owner_user_id is not None:
         with get_session_factory()() as session:
             budget = active_budget(session, owner_user_id)
             if budget is not None:
                 row, company, _state = budget
-                if not any(
-                    (item["provider"], item["model"]) == (provider, model)
-                    for item in company["limits"]["tariffs"]
-                ):
-                    return None
-                return {
-                    "provider": provider,
-                    "model": model,
-                    "company_budget_id": row.decision_id,
-                    "budget_source": "approved_company_budget",
-                    "max_calls": 1,
-                    "max_total_tokens": min(32768, company["limits"]["tokens"]),
-                    "max_output_tokens": 1600,
-                }
+                limits = company["limits"]
+                approved = {(item["provider"], item["model"]) for item in limits["tariffs"]}
+                for provider, model in candidates:
+                    if (provider, model) in approved:
+                        return {
+                            "provider": provider,
+                            "model": model,
+                            "company_budget_id": row.decision_id,
+                            "budget_source": "approved_company_budget",
+                            "max_calls": 1,
+                            "max_total_tokens": min(32768, limits["tokens"]),
+                            "max_output_tokens": 1600,
+                        }
+                return None
 
     if quota_snapshot is None:
+        providers = dict.fromkeys(provider for provider, _ in candidates)
         quota_snapshot = await platform_quota_snapshot(
             live_probe=False,
             isolated_http=True,
-            catalog={"providers": [{"provider": provider, "configured": True}]},
+            catalog={"providers": [{"provider": name, "configured": True} for name in providers]},
         )
+    admitted = (
+        _quota_planning_admission(provider, model, quota_snapshot) for provider, model in candidates
+    )
+    return max(
+        (row for row in admitted if row is not None),
+        key=lambda row: row["remaining_percent"],
+        default=None,
+    )
+
+
+def _quota_planning_admission(
+    provider: str, model: str, quota_snapshot: dict[str, Any]
+) -> dict[str, Any] | None:
     for row in quota_snapshot.get("providers", []):
         applicable = [
             resource

@@ -1131,14 +1131,14 @@
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/strategic_portfolio_usage.py": {
       "base_file": "成都修茈科技有限公司/MODstore_deploy/modstore_server/strategic_portfolio_usage.py",
-      "base_blob": "b631c4f79831c8115f742651cdfa5919a3937e8d",
-      "head_blob": "14fe1f4c5af5fb7ccf9f6c7ddf8b3967079704d3",
-      "before_lines": 941,
-      "after_lines": 946,
-      "reason": "Reuse a single platform quota snapshot when admitting multiple catalog candidates for management planning.",
-      "boundary": "Keep the existing company budget, quota threshold, planned model binding, and settlement rules.",
-      "validation": "Exercise catalog selection under exhausted quota, existing planning reservations, and exactly one paid model request.",
-      "follow_up": "Review management cycle provider, model, and settled usage on the deployed main revision.",
+      "base_blob": "14fe1f4c5af5fb7ccf9f6c7ddf8b3967079704d3",
+      "head_blob": "249c68b05b58492276a2720be884bde1bc98d4b6",
+      "before_lines": 946,
+      "after_lines": 973,
+      "reason": "Evaluate one ordered model catalog using one active company budget read, shared with single-model planning.",
+      "boundary": "Keep model tariffs, token allowance, platform quota ranking and the live dispatch reservation on their existing authorities.",
+      "validation": "SQLite query counting, denied candidates, revoked-before-send control and XiaoX graph settlement are covered by targeted tests.",
+      "follow_up": "Review the exact base and head blobs with the query-count and dispatch regression results.",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/workflow_customer_delivery.py": {
