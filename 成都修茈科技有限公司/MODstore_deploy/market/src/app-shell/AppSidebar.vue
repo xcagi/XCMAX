@@ -25,17 +25,14 @@ defineEmits<{
   (e: 'remove-conversation', id: string): void
   (e: 'mode-click', mode: 'direct' | 'make' | 'voice'): void
   (e: 'settings'): void
-  (e: 'admin-enter', routeName: string): void
   (e: 'logout'): void
-  (e: 'back-client'): void
 }>()
 
 const route = useRoute()
 const authStore = useAuthStore()
 const walletStore = useWalletStore()
 const wbSidebar = useWorkbenchSidebarStore()
-const isTestMode = import.meta.env.MODE === 'test'
-const { username, currentMode, levelProfile, isAdmin } = storeToRefs(authStore)
+const { username, levelProfile } = storeToRefs(authStore)
 const { balance } = storeToRefs(walletStore)
 </script>
 
@@ -62,14 +59,13 @@ const { balance } = storeToRefs(walletStore)
       >
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="0.5" y="2" width="15" height="12" rx="1.5" fill="none"/><rect x="2" y="4" width="3.5" height="8" rx="0.5" fill="currentColor"/></svg>
       </button>
-      <button v-if="currentMode !== 'admin'" type="button" class="wb-sidebar-new-chat" @click="$emit('new-chat')">
+      <button type="button" class="wb-sidebar-new-chat" @click="$emit('new-chat')">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="2" x2="8" y2="14"/><line x1="2" y1="8" x2="14" y2="8"/></svg>
         <span>新对话</span>
       </button>
-      <span v-else class="wb-sidebar-admin-label">管理端</span>
     </div>
 
-    <div class="wb-sidebar-conv-list" v-if="currentMode !== 'admin'">
+    <div class="wb-sidebar-conv-list">
       <div v-for="conv in wbSidebar.conversations" :key="conv.id" class="wb-sidebar-conv-item-wrap">
         <div class="wb-sidebar-conv-item" :class="{ 'wb-sidebar-conv-item--active': conv.id === wbSidebar.activeConversationId }" :style="{ transform: convSwipeOffset[conv.id] ? `translateX(-${convSwipeOffset[conv.id]}px)` : '' }" @click="$emit('pick-conversation', conv.id)" @touchstart.passive="$emit('conv-touchstart', $event, conv.id)" @touchmove.passive="$emit('conv-touchmove', $event, conv.id)" @touchend="$emit('conv-touchend', conv.id)" @mousedown.prevent="$emit('conv-mousedown', $event, conv.id)">
           <span class="wb-sidebar-conv-title" :title="conv.title || '新对话'">{{ conv.title || '新对话' }}</span>
@@ -83,7 +79,7 @@ const { balance } = storeToRefs(walletStore)
 
     <div class="wb-sidebar-divider"></div>
 
-    <div class="wb-sidebar-modes" v-if="currentMode !== 'admin'">
+    <div class="wb-sidebar-modes">
       <button type="button" class="wb-sidebar-mode-btn" :class="{ 'wb-sidebar-mode-btn--active': wbSidebar.activeMode === 'direct' }" @click="$emit('mode-click', 'direct')">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4h12M2 8h8M2 12h5"/></svg>
         <span>聊</span>
@@ -100,23 +96,15 @@ const { balance } = storeToRefs(walletStore)
 
     <div class="wb-sidebar-bottom">
       <SidebarCustomerLinks
-        v-if="currentMode !== 'admin'"
         :route-name="String(route.name || '')"
         @navigate="wbSidebar.closeMobile()"
       />
-      <div class="wb-sidebar-divider" v-if="currentMode !== 'admin'"></div>
-      <button v-if="currentMode === 'admin'" type="button" class="wb-sidebar-mode-btn wb-sidebar-back-btn" @click="$emit('back-client')">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>
-        <span>返回客户端</span>
-      </button>
+      <div class="wb-sidebar-divider"></div>
       <SidebarUserMenu
-        v-if="currentMode !== 'admin'"
         :username="username || ''"
         :balance="balance"
         :level-profile="levelProfile"
-        :is-admin="false"
         @settings="$emit('settings')"
-        @admin="$emit('admin-enter', 'admin-database')"
         @logout="$emit('logout')"
       />
     </div>

@@ -14,9 +14,6 @@
       <FloatingAgentPanel
         v-if="isOpen"
         :handle-input="handleInput"
-        :activity-owner="props.activityOwner"
-        :activity-ticket="props.activityTicket"
-        :activity-component="XiaoCWorkActivity"
       />
     </Transition>
 
@@ -31,7 +28,7 @@
 </template>
 
 <script setup lang="ts">
-import { defineAsyncComponent, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 import { useAgentStore } from '../../stores/agent'
@@ -47,17 +44,12 @@ import FloatingAgentBall from './FloatingAgentBall.vue'
 import FloatingAgentPanel from './FloatingAgentPanel.vue'
 import ButlerProgressOverlay from './ButlerProgressOverlay.vue'
 
-const XiaoCWorkActivity = defineAsyncComponent(() => import('./XiaoCWorkActivity.vue'))
-const props = defineProps<{ maleAvatar?: boolean; activityOwner?: number; activityTicket?: number }>()
+const props = defineProps<{ maleAvatar?: boolean }>()
 
 const agentStore = useAgentStore()
 const { isOpen, showPermissionDialog, orchestrationSession } = storeToRefs(agentStore)
 const isSpeaking = ref(false)
 const { handleInput } = useAgentEngine()
-watch(() => props.activityTicket, (ticket) => {
-  if (ticket !== undefined) agentStore.openPanel()
-}, { immediate: true })
-
 const router = useRouter()
 const orchestrator = useButlerOrchestrator()
 let unsubscribeTaskBus: (() => void) | null = null

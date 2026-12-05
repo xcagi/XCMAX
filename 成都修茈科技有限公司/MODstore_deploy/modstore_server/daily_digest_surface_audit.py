@@ -80,9 +80,6 @@ from modstore_server.daily_digest_surface_audit_merged import (
     _surface_demo_account_defaults as _surface_demo_account_defaults,
     _surface_audit_login_api_base as _surface_audit_login_api_base,
     _login_surface_audit_sync as _login_surface_audit_sync,
-    _fetch_admin_digest_code_sync as _fetch_admin_digest_code_sync,
-    _inject_admin_digest as _inject_admin_digest,
-    _prepare_admin_digest as _prepare_admin_digest,
     _cookie_url_for_auth as _cookie_url_for_auth,
     _inject_market_auth as _inject_market_auth,
     _goto_with_retry as _goto_with_retry,
@@ -130,18 +127,6 @@ _STATIC_PW_PAGES: Tuple[Tuple[str, str], ...] = (
 )
 
 _PW_MARKET_ENTRY_PAGES: Tuple[Tuple[str, str], ...] = (("软件下载", "/market/workbench/download"),)
-_PW_MARKET_ADMIN_PAGES: Tuple[Tuple[str, str], ...] = (
-    ("管理端·数据库管理", "/market/admin/database"),
-    ("管理端·值班员工", "/market/admin/duty-employees"),
-    ("管理端·运维审计", "/market/admin/ops-audit"),
-    ("管理端·员工自主决策", "/market/admin/employee-autonomy"),
-    ("管理端·变更请求", "/market/admin/change-requests"),
-    ("管理端·员工入职", "/market/admin/yuangon-onboard"),
-    ("管理端·编排任务", "/market/admin/orchestrate-jobs"),
-    ("管理端·客服审核", "/market/admin/customer-service"),
-    ("管理端·管家技能", "/market/admin/butler-skills"),
-    ("管理端·AI 账号池", "/market/admin/ai-accounts"),
-)
 _PW_WB_MODE_PAGES: Tuple[Tuple[str, str], ...] = (
     ("工作台·聊", "/market/workbench/home", "direct"),
     ("工作台·做", "/market/workbench/home", "make"),

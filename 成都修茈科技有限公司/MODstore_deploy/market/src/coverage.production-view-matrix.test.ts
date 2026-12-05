@@ -86,7 +86,6 @@ import CustomerServiceView from './views/CustomerServiceView.vue'
 import AccountSettingsView from './views/AccountSettingsView.vue'
 import FloatingAgentPanel from './components/floating-agent/FloatingAgentPanel.vue'
 import PersonalSettings from './components/workbench/PersonalSettings.vue'
-import AdminOrchestrateJobsView from './views/AdminOrchestrateJobsView.vue'
 import ButlerProgressOverlay from './components/floating-agent/ButlerProgressOverlay.vue'
 import CustomerServiceActionCard from './components/customer-service/CustomerServiceActionCard.vue'
 import VibeCodeSkillPanel from './components/workbench/VibeCodeSkillPanel.vue'
@@ -97,7 +96,6 @@ import UnifiedWorkbenchView from './views/UnifiedWorkbenchView.vue'
 import AgentChatHistory from './components/floating-agent/AgentChatHistory.vue'
 import ScriptWorkflowDetailView from './views/ScriptWorkflowDetailView.vue'
 import RightPanel from './components/workbench/RightPanel.vue'
-import AdminOpsAuditView from './views/AdminOpsAuditView.vue'
 import MyStoreView from './views/MyStoreView.vue'
 import DirectChatView from './components/workbench/direct/DirectChatView.vue'
 import { defaultPersonalSettings } from './utils/personalSettings'
@@ -142,7 +140,6 @@ const surfaces = [
   ['account settings', AccountSettingsView, {}],
   ['floating agent panel', FloatingAgentPanel, { handleInput: vi.fn(async () => undefined) }],
   ['personal settings', PersonalSettings, { open: true, modelValue: defaultPersonalSettings() }],
-  ['orchestration jobs', AdminOrchestrateJobsView, {}],
   ['butler progress', ButlerProgressOverlay, {}],
   [
     'customer action card',
@@ -168,7 +165,6 @@ const surfaces = [
   ['agent history', AgentChatHistory, {}],
   ['script workflow detail', ScriptWorkflowDetailView, {}],
   ['right panel', RightPanel, { visible: true, panelType: 'make' }],
-  ['admin ops audit', AdminOpsAuditView, {}],
   ['my store', MyStoreView, {}],
   ['direct chat', DirectChatView, {}],
 ] as const

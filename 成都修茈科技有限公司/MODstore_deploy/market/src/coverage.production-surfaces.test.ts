@@ -74,7 +74,6 @@ async function makeRouter(path: string) {
       { path: '/workflow', name: 'workflow', component: page },
       { path: '/workbench/workflow', name: 'workbench-workflow', component: page },
       { path: '/workbench/workflow/:id/edit', name: 'workflow-v2-editor', component: page },
-      { path: '/admin/database', name: 'admin-database', component: page },
       { path: '/:pathMatch(.*)*', component: page },
     ],
   })

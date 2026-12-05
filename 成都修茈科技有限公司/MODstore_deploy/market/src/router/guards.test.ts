@@ -103,22 +103,6 @@ describe('auth router guards', () => {
     })
   })
 
-  it('sends non-admin users away from admin routes', async () => {
-    localStorage.setItem(ACCESS_TOKEN_KEY, 'token-1')
-    vi.mocked(api.me).mockResolvedValue({ id: 1, username: 'user', is_admin: false })
-    const guard = installAndGetGuard()
-
-    await expect(
-      guard({
-        name: 'admin-database',
-        hash: '',
-        meta: { admin: true },
-        query: {},
-        fullPath: '/admin/database',
-      }),
-    ).resolves.toEqual({ name: 'home' })
-  })
-
   it('consumes the original software handoff before continuing with the selected account plan', async () => {
     const target = '/plans?plan=saas-permanent-standard&source=fhd'
     const code = 'a'.repeat(43)

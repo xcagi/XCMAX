@@ -289,7 +289,6 @@ describe('useActionExecutor', () => {
   it('管理端 L1 与状态读取失败都不能执行本地页面工具', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     const read = vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue({ scope: 'enterprise', level: 1 } as XiaoCLifeState)
     const executor = useActionExecutor()
     expect((await executor.navigate({ name: 'plans' })).success).toBe(false)
@@ -306,7 +305,6 @@ describe('useActionExecutor', () => {
   it('旧点击确认卡在另一个窗口降为 L1 后不能继续执行', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     let confirm!: (value: boolean) => void
     mocks.requestAction.mockReturnValue(new Promise<boolean>((resolve) => { confirm = resolve }))
     const read = vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue({ scope: 'enterprise', level: 2 } as XiaoCLifeState)
@@ -325,7 +323,6 @@ describe('useActionExecutor', () => {
   it('停止或清空原轮后，尚未返回的 L2 权限读取不能再触发页面动作', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     let finish!: (state: XiaoCLifeState) => void
     vi.spyOn(xiaocLifeApi, 'read').mockReturnValue(
       new Promise((resolve) => {
@@ -343,7 +340,6 @@ describe('useActionExecutor', () => {
   it('暂停后台仍允许 L2 的明确单步请求，L2 不允许发起改写编排', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue({ scope: 'enterprise', level: 2, paused: true } as XiaoCLifeState)
     const executor = useActionExecutor()
     expect((await executor.navigate({ name: 'plans' })).success).toBe(true)
@@ -391,7 +387,6 @@ describe('useActionExecutor', () => {
   it('清空后迟到的 L2 权限读取不能导航、滚动或读取新页面', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     const store = useAgentStore()
     const reads: ((value: XiaoCLifeState) => void)[] = []
     vi.spyOn(xiaocLifeApi, 'read').mockImplementation(() => new Promise((resolve) => { reads.push(resolve) }))
@@ -409,7 +404,6 @@ describe('useActionExecutor', () => {
   it('小 C 不得通过页面工具修改自己的等级或消费授权', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue({ scope: 'enterprise', level: 6 } as XiaoCLifeState)
     const controls = document.createElement('section')
     controls.dataset.xiaocControlPlane = ''

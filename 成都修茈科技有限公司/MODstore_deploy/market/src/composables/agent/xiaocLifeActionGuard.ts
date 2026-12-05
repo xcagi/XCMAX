@@ -7,7 +7,7 @@ export async function checkXiaoCLifeAction(requiredLevel = 2, isCurrent = () => 
   const cancelled = { success: false, message: '原会话已停止或变化，本次工具未执行。' }
   if (!isCurrent()) return cancelled
   const auth = useAuthStore()
-  if (!auth.isAdmin && auth.currentMode !== 'admin') return null
+  if (!auth.isAdmin) return null
   const actor = auth.user?.id
   try {
     const state = await xiaocLifeApi.read()

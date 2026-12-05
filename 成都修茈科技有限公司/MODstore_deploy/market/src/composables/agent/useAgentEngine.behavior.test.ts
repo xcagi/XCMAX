@@ -86,7 +86,6 @@ describe('useAgentEngine behavior', () => {
   it('管理端 L2 拒绝多工具批次，L1 也不能经离线技能绕过限制', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     const read = vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue({ scope: 'enterprise', level: 2 } as XiaoCLifeState)
     mocks.agentButlerChat.mockResolvedValue({ tool_calls: [tool('navigate', { name: 'plans' }), tool('click', { selector: '#buy' })] })
     const engine = useAgentEngine()
@@ -357,7 +356,6 @@ describe('useAgentEngine behavior', () => {
   it('allows a real L1 conversation when a keyword also matches a page skill', async () => {
     const auth = useAuthStore()
     auth.user = { id: 11, username: 'admin', is_admin: true }
-    auth.currentMode = 'admin'
     vi.spyOn(xiaocLifeApi, 'read').mockResolvedValue({ scope: 'enterprise', level: 1 } as XiaoCLifeState)
     const execute = vi.fn(async () => ({ success: true, message: 'must not execute' }))
     mocks.matchByIntent.mockReturnValue({ id: 'builtin:navigate', execute } as unknown as AgentSkill)
