@@ -243,6 +243,24 @@ def _blocked(grant: Any, reason: str, status: str, error: str, **extra: Any) -> 
     }
 
 
+def public_request(req: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: req.get(k)
+        for k in (
+            "request_id",
+            "employee_id",
+            "mode",
+            "title",
+            "workspace_root",
+            "repo_url",
+            "branch",
+            "device_id",
+            "report_only",
+            "execution_budget",
+        )
+    }
+
+
 def summarize_para_response(body: Any) -> dict[str, Any]:
     if not isinstance(body, dict):
         return {"raw": str(body)[:1000]}

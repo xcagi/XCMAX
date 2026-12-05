@@ -40,7 +40,6 @@ from modstore_server.para_delegate_handler_merged import (
     _project_root as _project_root,
     _mode_for_employee as _mode_for_employee,
     _build_request as _build_request,
-    _public_request as _public_request,
     _write_outbox as _write_outbox,
     _outbox_response as _outbox_response,
     _allow_local_workdir as _allow_local_workdir,
@@ -94,6 +93,7 @@ from modstore_server.para_delegate_handler_merged import (
     PreparedTaskGroup as PreparedTaskGroup,
 )
 from modstore_server.para_delegate_task_payloads import (
+    public_request as _public_request,
     summarize_para_response as _summarize_para_response,
 )
 

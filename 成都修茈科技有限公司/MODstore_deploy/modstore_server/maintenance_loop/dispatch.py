@@ -14,6 +14,7 @@ from modstore_server import (
 )
 from modstore_server.customer_issue_delivery_contract import execution_requires_reconciliation
 from modstore_server.employee_executor_policies import execution_blocks_redispatch
+from modstore_server.mac_control_delegate import maintenance_dispatch
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
 from . import config, para_client, results, review, store
@@ -54,22 +55,8 @@ def _execute_employee_task_with_retries(
     bench_override = _loop_platform_bench_override()
     result: Dict[str, Any] = {}
     for attempt in range(1, attempts + 1):
-        device_wait = (
-            {"online": True}
-            if input_data.get("para_task_id")
-            else para_client._wait_for_para_device_online()
-        )
-        if not device_wait.get("online"):
-            config.logger.warning(
-                "self-maintenance para device not online before dispatch attempt=%s/%s",
-                attempt,
-                attempts,
-            )
         result = employee_executor.execute_employee_task(
-            employee_id,
-            task_text,
-            input_data,
-            user_id=user_id,
+            employee_id, task_text, input_data, user_id=user_id,
             bench_llm_override=bench_override,
         )
         if results._employee_result_ok(result):
@@ -129,14 +116,28 @@ def _run_step_with_inner_retries(
     marker_retry_rounds = 0
     for attempt in range(1, inner_max + 1):
         input_data = _base_para_input(extra)
-        result = _execute_employee_task_with_retries(
-            employee_id, last_task_text, input_data, user_id=user_id
+        resume_only = bool(extra.get("mac_control_resume"))
+        route_mac = resume_only or not input_data.get("para_task_id")
+        ref = input_data.get("review_target_branch") or input_data.get("branch") or "main"
+        binding = maintenance_dispatch.set(
+            (
+                employee_id, user_id, "code" if step_name == "code" else "review", resume_only,
+                str(input_data.get("request_id") or ""), str(ref),
+            ) if route_mac else None
         )
+        try:
+            result = _execute_employee_task_with_retries(
+                employee_id, last_task_text, input_data, user_id=user_id
+            )
+        finally:
+            maintenance_dispatch.reset(binding)
         ok = results._employee_result_ok(result)
         para_meta = results._extract_para_meta(result)
         report_excerpt = results._extract_report_excerpt(result)
-        para_report_excerpt = para_client._fetch_para_task_report_excerpt(
-            para_meta.get("task_id"), para_meta.get("subtask_id")
+        para_report_excerpt = (
+            "" if para_meta.get("control_task_id") else para_client._fetch_para_task_report_excerpt(
+                para_meta.get("task_id"), para_meta.get("subtask_id")
+            )
         )
         if para_report_excerpt:
             report_excerpt = (report_excerpt + "\n" + para_report_excerpt)[-10000:]

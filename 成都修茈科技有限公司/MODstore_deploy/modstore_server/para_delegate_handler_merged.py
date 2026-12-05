@@ -145,26 +145,6 @@ def _build_request(*, task: str, input_data: dict[str, Any], employee_id: str) -
     )
 
 
-def _public_request(
-    req: _facade().Dict[str, _facade().Any],
-) -> _facade().Dict[str, _facade().Any]:
-    return {
-        k: req.get(k)
-        for k in (
-            "request_id",
-            "employee_id",
-            "mode",
-            "title",
-            "workspace_root",
-            "repo_url",
-            "branch",
-            "device_id",
-            "report_only",
-            "execution_budget",
-        )
-    }
-
-
 def _write_outbox(req: _facade().Dict[str, _facade().Any]) -> _facade().Path:
     out = (
         _facade()._outbox_dir()
@@ -1664,10 +1644,13 @@ def dispatch_para_delegate(
             "ok": False,
             "error": "MODSTORE_PARA_DELEGATE_ENABLED=0",
         }
-    if _facade().os.environ.get("MODSTORE_MAC_CONTROL_EMPLOYEE_DISPATCH") == "1" and not (
-        input_data or {}
-    ).get("github_workspace"):
-        from modstore_server.mac_control_delegate import accept_employee
+    from modstore_server.mac_control_delegate import accept_employee, dispatch_maintenance, maintenance_dispatch
+
+    if (
+        maintenance_dispatch.get() is None
+        and _facade().os.environ.get("MODSTORE_MAC_CONTROL_EMPLOYEE_DISPATCH") == "1"
+        and not (input_data or {}).get("github_workspace")
+    ):
 
         return accept_employee(task, dict(input_data or {}), employee_id)
     req = _facade()._build_request(
@@ -1689,7 +1672,10 @@ def dispatch_para_delegate(
                 "execution_budget": budget,
                 "requested_execution_budget": budget,
             }
-    result = _facade()._post_webhook(req)
+    result = (
+        dispatch_maintenance(_facade()._build_para_prompt(req), req, employee_id)
+        if maintenance_dispatch.get() is not None else _facade()._post_webhook(req)
+    )
     if budget and isinstance(result, dict):
         result["requested_execution_budget"] = budget
     return result

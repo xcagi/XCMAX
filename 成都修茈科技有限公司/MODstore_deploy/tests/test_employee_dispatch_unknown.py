@@ -73,7 +73,6 @@ def test_maintenance_transport_retry_does_not_resubmit_unknown(monkeypatch, rece
         return result
 
     monkeypatch.setattr(employee_executor, "execute_employee_task", execute)
-    monkeypatch.setattr(para_client, "_wait_for_para_device_online", lambda: {"online": True})
     monkeypatch.setattr(dispatch, "_loop_platform_bench_override", lambda: None)
     monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_STEP_RETRIES", "2")
     returned = dispatch._execute_employee_task_with_retries("worker", "repair", {}, user_id=1)
