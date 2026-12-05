@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from modstore_server.maintenance_loop import store
@@ -214,3 +216,39 @@ def test_fresh_completed_run_reconciles_without_resume_candidate(monkeypatch):
     assert memory["completed_merge_reconciliations"] == ["older-run", "fresh-run"]
     assert memory["open_items"] == []
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "error, status_code",
+    [("service_token_invalid", 401), ("service_token_invalid", None), ("upstream_timeout", 503)],
+)
+def test_resume_requires_receipt_of_definite_rejection(monkeypatch, tmp_path, error, status_code):
+    from tests.test_self_maintenance_runtime_composition import RuntimeHarness
+
+    outbox = tmp_path / "para_outbox"
+    outbox.mkdir()
+    monkeypatch.setenv("MODSTORE_PARA_OUTBOX_DIR", str(outbox))
+    harness = RuntimeHarness("durable")
+    req = "a" * 32
+    employee = "vibe-coding-maintainer"
+    harness.memory["pending_execution"] = {
+        "user_id": 7, "request_id": req, "run_id": "original", "employee_id": employee,
+        "step": "code", "steps": [], "scope_steps": ["code", "review", "qa"],
+        "state": "waiting_reconciliation", "task_id": "",
+    }
+    (outbox / f"2026-12-02-{req}.json").write_text(json.dumps({
+        "request_id": req, "employee_id": employee, "raw_input": {"request_id": req},
+        "para_payload": {"title": "original"},
+        "para_response": {"error": error, **({"http_status": status_code} if status_code else {})},
+    }))
+
+    result = harness.runtime.run(force=True)
+
+    assert harness.calls == []
+    if error == "service_token_invalid" and status_code == 401:
+        assert result["steps"][0]["para"]["request_id"] == req
+        assert result["status"] == "failed"
+        assert "pending_execution" not in harness.memory
+    else:
+        assert result["status"] == "waiting_reconciliation"
+        assert harness.memory["pending_execution"]["request_id"] == req

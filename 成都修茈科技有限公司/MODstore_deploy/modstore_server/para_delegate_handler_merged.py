@@ -21,6 +21,7 @@ from modstore_server.para_delegate_task_payloads import (
     build_request,
     _independent_check_plan as _independent_check_plan,
     prepare_task_group,
+    service_auth_rejection,
     task_payload_options,
     validated_check_units,
 )
@@ -302,26 +303,6 @@ def _get_para_token(
     return {"token": guest_token, "source": "guest"}
 
 
-def _summarize_para_response(body: _facade().Any) -> _facade().Dict[str, _facade().Any]:
-    if not isinstance(body, dict):
-        return {"raw": str(body)[:1000]}
-    task = body.get("task") if isinstance(body.get("task"), dict) else {}
-    subtask = body.get("subtask") if isinstance(body.get("subtask"), dict) else {}
-    if not subtask:
-        subtasks = task.get("subTasks") if isinstance(task.get("subTasks"), list) else []
-        subtask = subtasks[0] if subtasks and isinstance(subtasks[0], dict) else {}
-    return {
-        "task_id": task.get("id"),
-        "task_status": task.get("status"),
-        "subtask_id": subtask.get("id"),
-        "subtask_status": subtask.get("status"),
-        "progress": subtask.get("progress"),
-        "subtask_branch": subtask.get("branch_name"),
-        "device_name": subtask.get("device_name"),
-        "error": body.get("error") or body.get("detail") or "",
-    }
-
-
 def _resolve_max_attempts(req: _facade().Dict[str, _facade().Any]) -> int:
     if bool(req.get("report_only")):
         return 1
@@ -470,7 +451,12 @@ def _dev_tool() -> str:
 _TICKET_EVENT = "ops.intake.customer_ticket"
 # 与执行器无关的配置/前置失败：换下一跳结果相同，不转交。
 _TICKET_NO_HANDOFF_STATUSES = frozenset(
-    {"awaiting_para_dispatcher", "blocked_missing_repo_url", "blocked_git_preflight"}
+    {
+        "awaiting_para_dispatcher",
+        "blocked_missing_repo_url",
+        "blocked_git_preflight",
+        "blocked_para_service_auth",
+    }
 )
 
 
@@ -1149,6 +1135,7 @@ from modstore_server.dot_ticket_dispatch import prepare_dolt_ticket_payload
 from modstore_server.para_delegate_task_payloads import (
     PreparedTaskGroup,
     prepare_task_group,
+    service_auth_rejection,
     task_payload_options,
     validated_check_units,
 )
@@ -1356,6 +1343,9 @@ def _post_para_api_once(
                             else resp.text[:500]
                         )
                         response = h._summarize_para_response(body)
+                        response["http_status"] = resp.status_code
+                        if rejection := service_auth_rejection(grant, resp.status_code, response):
+                            return rejection
                         rejected = h._outbox_response(
                             {**req, "para_payload": payload, "para_response": response},
                             status="para_api_rejected_outboxed",

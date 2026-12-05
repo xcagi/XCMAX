@@ -467,6 +467,29 @@ def test_post_para_api_tier_one_discovers_local(monkeypatch):
     assert client.posted_tasks[0]["max_attempts"] == 3
 
 
+def test_service_auth_rejection_does_not_enter_the_para_outbox(monkeypatch, tmp_path):
+    _integ_env(monkeypatch)
+    monkeypatch.setenv("MODSTORE_PARA_OUTBOX_DIR", str(tmp_path))
+    client = _IntegClient([_online_codex("p1", isPrimary=True)])
+    monkeypatch.setattr(h.httpx, "Client", lambda *a, **k: client)
+    monkeypatch.setattr(
+        client, "post", lambda *a, **k: _IntegResp({"error": "service_token_invalid"}, 401)
+    )
+
+    result = h.dispatch_para_delegate(task="检查回执", input_data={}, employee_id="x")
+
+    assert result["status"] == "blocked_para_service_auth"
+    assert result["queued"] is False and result["accepted"] is False
+    assert not list(tmp_path.rglob("*.json"))
+
+    monkeypatch.setattr(
+        client, "post", lambda *a, **k: _IntegResp({"error": "unavailable"}, 503)
+    )
+    result = h.dispatch_para_delegate(task="检查回执", input_data={}, employee_id="x")
+    assert result["requires_reconciliation"] is True
+    assert len(list(tmp_path.rglob("*.json"))) == 1
+
+
 def test_post_para_api_tier_two_fans_out(monkeypatch):
     _integ_env(monkeypatch)
     client = _IntegClient([_online_codex("w1"), _online_codex("w2"), _online_codex("w3")])

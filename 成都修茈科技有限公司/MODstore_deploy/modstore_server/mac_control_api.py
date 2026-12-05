@@ -25,7 +25,7 @@ from modstore_server.mac_control_store import (
     transition,
     view,
 )
-from modstore_server.mac_control_transport import stale_window
+from modstore_server.mac_control_transport import mac_control_enabled, stale_window
 from modstore_server.models import User
 
 router = APIRouter(prefix="/api/admin/mac-control", tags=["mac-control"])
@@ -50,7 +50,7 @@ def create_task(
     user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    if os.environ.get("MODSTORE_MAC_CONTROL_ENABLED") != "1":
+    if not mac_control_enabled():
         raise HTTPException(503, "Mac 主控尚未启用，原有入口不受影响")
     if not os.environ.get("XCMAX_FACTORY_CAPABILITY_TOKEN"):
         raise HTTPException(503, "工厂执行能力尚未配置")
@@ -176,7 +176,7 @@ def fleet(user: User = Depends(require_admin), db: Session = Depends(get_db)):
     age = now - row.observed_at if row and row.observed_at else None
     return {
         "success": True,
-        "enabled": os.environ.get("MODSTORE_MAC_CONTROL_ENABLED") == "1",
+        "enabled": mac_control_enabled(),
         "controller": "mac",
         "primary_device_id": os.environ.get("MODSTORE_PARA_DEVICE_ID", ""),
         "source": "para:/api/devices",

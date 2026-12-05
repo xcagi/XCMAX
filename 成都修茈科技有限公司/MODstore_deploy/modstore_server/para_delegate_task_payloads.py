@@ -1,4 +1,4 @@
-"""Prepare and validate a complete Para task group before its first submission."""
+"""Validate Para task submissions and interpret their receipts."""
 
 from __future__ import annotations
 
@@ -241,6 +241,45 @@ def _blocked(grant: Any, reason: str, status: str, error: str, **extra: Any) -> 
         "error": error,
         **extra,
     }
+
+
+def summarize_para_response(body: Any) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        return {"raw": str(body)[:1000]}
+    task = body.get("task") if isinstance(body.get("task"), dict) else {}
+    subtask = body.get("subtask") if isinstance(body.get("subtask"), dict) else {}
+    if not subtask:
+        subtasks = task.get("subTasks") if isinstance(task.get("subTasks"), list) else []
+        subtask = subtasks[0] if subtasks and isinstance(subtasks[0], dict) else {}
+    return {
+        "task_id": task.get("id"),
+        "task_status": task.get("status"),
+        "subtask_id": subtask.get("id"),
+        "subtask_status": subtask.get("status"),
+        "progress": subtask.get("progress"),
+        "subtask_branch": subtask.get("branch_name"),
+        "device_name": subtask.get("device_name"),
+        "error": body.get("error") or body.get("detail") or "",
+    }
+
+
+def service_auth_rejection(
+    grant: Any, status_code: int, response: dict[str, Any]
+) -> dict[str, Any] | None:
+    if (
+        status_code == 401
+        and response.get("error") == "service_token_invalid"
+        and not response.get("task_id")
+        and not response.get("subtask_id")
+    ):
+        return _blocked(
+            grant,
+            "para_service_auth_rejected",
+            "blocked_para_service_auth",
+            "service_token_invalid",
+            status_code=status_code,
+        )
+    return None
 
 
 def prepare_task_group(

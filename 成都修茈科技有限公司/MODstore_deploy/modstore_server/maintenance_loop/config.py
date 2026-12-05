@@ -151,19 +151,6 @@ def _env_bool(name: str, default: bool) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _env_flag_enabled(name: str) -> bool:
-    """Master switches that default OFF when unset (dry-run 等显式危险开关)。"""
-    return _env_bool(name, False)
-
-
-def _auto_dispatch_deploy_enabled() -> bool:
-    """staging 自动部署主开关：未设置时默认开启；显式 0/false/off 关闭。"""
-    raw = os.environ.get("MODSTORE_SELF_MAINTENANCE_AUTO_DISPATCH_DEPLOY")
-    if raw is None or not str(raw).strip():
-        return True
-    return _env_bool("MODSTORE_SELF_MAINTENANCE_AUTO_DISPATCH_DEPLOY", True)
-
-
 def _env_list(name: str, default: List[str]) -> List[str]:
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
