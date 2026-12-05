@@ -1224,11 +1224,6 @@ def test_employee_dispatch_retries_report_only_cursor_tls_failure(monkeypatch):
         {"result": {"ok": True}},
     ]
     monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_STEP_RETRIES", "2")
-    monkeypatch.setattr(
-        _maintenance_para_client,
-        "_wait_for_para_device_online",
-        lambda: {"online": True},
-    )
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
         _maintenance_employee_executor,
@@ -1246,33 +1241,6 @@ def test_employee_dispatch_retries_report_only_cursor_tls_failure(monkeypatch):
     assert result["self_maintenance_retry_attempts"] == 2
     assert result["result"]["ok"] is True
     assert attempts == []
-
-
-def test_device_diagnostic_logging_redacts_employee_and_device_details(monkeypatch, caplog):
-    monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_STEP_RETRIES", "0")
-    monkeypatch.setattr(
-        _maintenance_para_client,
-        "_wait_for_para_device_online",
-        lambda: {"online": False, "detail": "private-device-response"},
-    )
-    monkeypatch.setattr(
-        _maintenance_employee_executor,
-        "execute_employee_task",
-        lambda *_args, **_kwargs: {"result": {"ok": True}},
-    )
-
-    with caplog.at_level(logging.WARNING, logger=_maintenance_config.logger.name):
-        result = _maintenance_dispatch._execute_employee_task_with_retries(
-            "private-employee-id",
-            "safe task",
-            {},
-            user_id=0,
-        )
-
-    assert result["result"]["ok"] is True
-    assert "private-employee-id" not in caplog.text
-    assert "private-device-response" not in caplog.text
-    assert "attempt=1/1" in caplog.text
 
 
 def test_ledger_append_keeps_records_and_restricts_file_permissions(tmp_path, monkeypatch):
@@ -5967,37 +5935,3 @@ def test_run_cmd_excerpt_raises_on_nonzero_when_truncated():
             [sys.executable, "-c", script],
             max_chars=128,
         )
-
-
-def test_dot_mailbox_code_extra_requires_explicit_opt_in(monkeypatch):
-    from modstore_server.maintenance_loop.coordinator import _dot_mailbox_code_extra
-
-    monkeypatch.delenv("MODSTORE_SELF_MAINTENANCE_DOT_MAILBOX", raising=False)
-    monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_DEVICE_ID", "dot-device")
-    extra = {"allow_medium_risk": True}
-    assert (
-        _dot_mailbox_code_extra(extra, run_id="run-1", employee_id="vibe-coding-maintainer")
-        == extra
-    )
-
-
-def test_dot_mailbox_code_extra_adds_control_title_and_cloud_device(monkeypatch):
-    import re
-
-    from modstore_server.maintenance_loop.coordinator import _dot_mailbox_code_extra
-
-    monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_DOT_MAILBOX", "1")
-    monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_DEVICE_ID", "2f49b3dc-dot")
-    monkeypatch.setenv("MODSTORE_SELF_MAINTENANCE_TOOL", "dolt")
-    routed = _dot_mailbox_code_extra(
-        {"allow_medium_risk": True},
-        run_id="c9ec5c33-b200-47a4-941d-431839a615e8",
-        employee_id="vibe-coding-maintainer",
-    )
-    assert routed["allow_medium_risk"] is True
-    assert routed["device_id"] == "2f49b3dc-dot"
-    assert routed["tool_name"] == "dolt"
-    assert re.match(
-        r"^\[xcmax:[0-9a-f]{32}:[0-9a-f]{32}\] vibe-coding-maintainer$", routed["title"]
-    )
-    assert "c9ec5c33b20047a4" in routed["title"]

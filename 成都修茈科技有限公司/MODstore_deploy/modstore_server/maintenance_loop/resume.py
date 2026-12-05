@@ -13,6 +13,7 @@ from modstore_server import (
     self_maintenance_remediation_lineage,
 )
 from modstore_server import self_maintenance_retort_remediation as retort_remediation
+from modstore_server.mac_control_delegate import maintenance_control_exists
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
 from . import config
@@ -121,9 +122,12 @@ def _pending_execution_candidate(memory: Dict[str, Any], user_id: int) -> Option
         row.get("ok") is not True for row in (steps[:-1] if settled else steps)
     ):
         raise ValueError("pending_execution_predecessor_mismatch")
-    if (not settled or steps[-1].get("ok") is True) and not str(
-        pending.get("task_id") or ""
-    ).strip():
+    mac_resume = not settled and pending.get("mac_control") is True
+    if (not settled or steps[-1].get("ok") is True) and not (
+        pending.get("task_id") or (
+            mac_resume and maintenance_control_exists(pending["employee_id"], pending["request_id"], user_id)
+        )
+    ):
         raise ValueError("pending_execution_task_unavailable")
     code_step = next((row for row in steps if row.get("step") == "code"), None)
     if code_step is not None:
@@ -216,7 +220,7 @@ def _pending_execution_candidate(memory: Dict[str, Any], user_id: int) -> Option
         "para_task_id": pending.get("code_task_id"),
         "confirmed_steps": steps,
         "scope_steps": scope,
-        "pending_execution": None if settled else pending,
+        "pending_execution": None if settled else {**pending, "mac_control_resume": mac_resume},
         "settled_execution": settled,
     }
 

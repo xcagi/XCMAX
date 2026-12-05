@@ -286,8 +286,9 @@ def _extract_para_meta(
     subtasks = para_result.get("subtasks")
     first_subtask = subtasks[0] if isinstance(subtasks, list) and subtasks else {}
     return {
-        "branch": first_subtask.get("branch") or first_subtask.get("branchName"),
+        "branch": first_subtask.get("branch") or first_subtask.get("branchName") or first_subtask.get("branch_name"),
         "completed_at": para_result.get("completed_at"),
+        "control_task_id": output.get("control_task_id") if isinstance(output, dict) else None,
         "error": output.get("error") if isinstance(output, dict) else None,
         "para_status": para_result.get("task_status") or para_result.get("status"),
         "subtask_id": first_subtask.get("id") or response.get("subtaskId"),

@@ -607,9 +607,6 @@ def test_durable_request_identity_never_replays_inner_dispatch(
     for kind in ("STEP", "CODE_FIX", "MARKER"):
         monkeypatch.setenv(f"MODSTORE_SELF_MAINTENANCE_{kind}_RETRIES", "2")
     monkeypatch.setattr(_maintenance_dispatch, "_loop_platform_bench_override", lambda: None)
-    monkeypatch.setattr(
-        _maintenance_para_client, "_wait_for_para_device_online", lambda: {"online": True}
-    )
     monkeypatch.setattr(_maintenance_para_client, "_fetch_para_task_report_excerpt", lambda *a: "")
     monkeypatch.setattr(
         _maintenance_dispatch.time, "sleep", lambda _: pytest.fail("durable attempt replayed")
@@ -641,11 +638,6 @@ def test_durable_request_identity_never_replays_inner_dispatch(
 def test_reconciliation_reads_original_task_once_without_waiting_for_idle_device(monkeypatch):
     calls = []
     monkeypatch.setattr(_maintenance_dispatch, "_loop_platform_bench_override", lambda: None)
-    monkeypatch.setattr(
-        _maintenance_para_client,
-        "_wait_for_para_device_online",
-        lambda: pytest.fail("readback must not wait to dispatch new work"),
-    )
     monkeypatch.setattr(_maintenance_para_client, "_fetch_para_task_report_excerpt", lambda *a: "")
 
     def execute(employee_id, task, input_data, **kwargs):

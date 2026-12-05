@@ -239,3 +239,46 @@ def test_employee_ticket_link_uses_business_owner_not_supplied_customer(tmp_path
         assert request["ticket_id"] == ticket_id and request["customer_id"] == owner
         assert db.query(MacControlTask).count() == 1
     engine.dispose()
+
+@pytest.mark.parametrize("mode", ["code", "review"])
+def test_self_maintenance_uses_same_mac_control_request_on_resume(tmp_path, monkeypatch, mode):
+    from modstore_server import customer_ticket_github as github
+    from modstore_server import mac_control_delegate as delegate
+    from modstore_server.db.mac_control import MacControlTask
+
+    engine = create_engine("sqlite:///" + str(tmp_path / "maintenance.db"))
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(delegate, "get_session_factory", lambda: lambda: Session(engine))
+    monkeypatch.setenv("MODSTORE_MAC_CONTROL_ENABLED", "1")
+    lookups = []
+    monkeypatch.setattr(github, "configuration", lambda: {"repository": "xcagi/XCMAX"})
+    monkeypatch.setattr(github, "github", lambda method, path: lookups.append((method, path)) or {"sha": SOURCE})
+    employee, request_id = "vibe-coding-maintainer", "1" * 32
+
+    def dispatch(*, resume, identity=request_id):
+        token = delegate.maintenance_dispatch.set((employee, 7, mode, resume, request_id, "main"))
+        try:
+            return delegate.dispatch_maintenance("approved step", {"request_id": identity}, employee)
+        finally:
+            delegate.maintenance_dispatch.reset(token)
+
+    assert dispatch(resume=True)["status"] == "maintenance_control_receipt_missing"
+    assert dispatch(resume=False, identity="2" * 32)["status"] == "blocked_maintenance_identity"
+    initial = dispatch(resume=False)
+    assert initial["queued"] is True
+    assert initial["task_id"] == ""
+    with Session(engine) as db:
+        row = db.get(MacControlTask, initial["control_task_id"])
+        details = json.loads(row.request_json)
+        assert (details["mode"], details["source_sha"], details["source_id"]) == (mode, SOURCE, request_id)
+        row.para_task_id, row.state = "original-para-task", "execution_completed"
+        row.snapshot_json = json.dumps({"reports": [{"report": "returned by Mac"}]})
+        db.commit()
+    assert delegate.maintenance_control_exists(employee, request_id, 7)
+    result = dispatch(resume=True)
+    assert result["task_id"] == "original-para-task"
+    assert result["control_task_id"] == initial["control_task_id"]
+    assert result["ok"] is True
+    assert result["para_result"]["reports"] == [{"report": "returned by Mac"}]
+    assert lookups == [("GET", "/repos/xcagi/XCMAX/commits/main")]
+    engine.dispose()
